@@ -8,13 +8,11 @@ name: Auto-merge
 # Bugbot is not a gate. A factory reviewer verdict marker for the current head
 # SHA is. cursor/* pull requests fail closed until that marker exists.
 #
-# A GITHUB_TOKEN merge does not start push workflows or pull_request: closed.
-# After a squash merge, run.js dispatches deploy.yml (mode=production) and
-# preview.yml (action=cleanup, target=pr) on main. Deploy is skipped when a
-# workflow_dispatch for that merge SHA is already queued or has succeeded.
-# A failed preview dispatch warns and leaves the merge in place.
-# Linked closingIssuesReferences that are still open in this repo are closed
-# with state_reason completed. A failed close warns and leaves the merge.
+# Eligible pull requests get GitHub native auto-merge (squash, pinned SHA).
+# GitHub performs the merge when the branch ruleset checks pass. Post-merge
+# linked-issue close and Discord "merged" run from automerge-post-merge.yml.
+# Push and pull_request closed events start Validate, Deploy, and Preview
+# cleanup without workflow dispatches from this job.
 
 #
 # Ready pings (pr-ready) require green CI and a passing factory review
@@ -39,8 +37,6 @@ on:
   issue_comment:
     types:
       - created
-  schedule:
-    - cron: '*/15 * * * *'
   workflow_dispatch:
 
 permissions: {}
@@ -59,7 +55,7 @@ concurrency:
 
 jobs:
   automerge:
-    name: Evaluate and squash-merge
+    name: Evaluate and enable native auto-merge
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -91,6 +87,6 @@ jobs:
             ).href
             const loaded = await import(href)
             const result = await loaded.default({ github, context, core })
-            const merged =
-              result && Array.isArray(result.merged) ? result.merged : []
-            core.setOutput('merged', JSON.stringify(merged))
+            const enabled =
+              result && Array.isArray(result.enabled) ? result.enabled : []
+            core.setOutput('enabled', JSON.stringify(enabled))

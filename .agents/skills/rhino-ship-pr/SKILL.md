@@ -2,7 +2,8 @@
 name: rhino-ship-pr
 description: >
   Shepherd a cameron-nye/rhino pull request until Validate is green and the
-  factory reviewer has passed the head SHA, then let automerge squash-merge it.
+  factory reviewer has passed the head SHA, then let automerge enable native
+  auto-merge on it.
   Bugbot is not a gate. File leftover friction on this fork. Use when a pull
   request in this fork needs to be finished. Never call Kent's ship-pr package
   or post to Discord.
@@ -55,6 +56,7 @@ on the new SHA.
 
 ## After the merge
 
-The workflow squash-merges with the head SHA pinned. It closes issues linked
-from the pull request body, then dispatches production deploy and preview
-cleanup. A `GITHUB_TOKEN` merge does not start those workflows by itself.
+GitHub squash-merges with the head SHA pinned when ruleset checks pass.
+`automerge-post-merge.yml` closes issues linked from the pull request body and
+posts the merged Discord notice. Push and `pull_request` closed start Validate,
+Deploy, and preview cleanup.
