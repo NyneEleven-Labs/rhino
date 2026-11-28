@@ -20,14 +20,6 @@ const LINKED_QUERY = `query($owner:String!,$name:String!,$number:Int!,$cursor:St
 
 const REVIEWS_QUERY = `query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviews(first:100,after:$cursor){pageInfo{hasNextPage endCursor}nodes{author{login}body state submittedAt lastEditedAt}}}}}`
 
-const ACTIVE_DEPLOY = new Set([
-	'queued',
-	'in_progress',
-	'waiting',
-	'pending',
-	'requested',
-])
-
 function repositoryOf(context) {
 	const repo = context?.repo
 	if (repo && typeof repo === 'object' && repo.owner && repo.repo) {
@@ -192,48 +184,6 @@ function mapReview(node) {
 
 function fullName(owner, repo) {
 	return `${owner}/${repo}`
-}
-
-async function closeLinked(github, owner, repo, number, issues, core) {
-	const repoName = fullName(owner, repo)
-	for (const issue of issues) {
-		const issueNumber = issue.number
-		if (!/^\d+$/.test(String(issueNumber))) {
-			core.warning(`Skipping an unexpected linked issue id on #${number}.`)
-			continue
-		}
-		const issueRepo = issue.repository?.nameWithOwner
-		if (issueRepo !== repoName) {
-			core.info(
-				`Skipping linked issue ${issueRepo || 'unknown'}#${issueNumber}: not in ${repoName}.`,
-			)
-			continue
-		}
-		const state = String(issue.state ?? '').toLowerCase()
-		if (state !== 'open') {
-			core.info(
-				`Linked issue #${issueNumber} is already ${state || 'unknown'}.`,
-			)
-			continue
-		}
-		try {
-			await github.request(
-				'PATCH /repos/{owner}/{repo}/issues/{issue_number}',
-				{
-					owner,
-					repo,
-					issue_number: Number(issueNumber),
-					state: 'closed',
-					state_reason: 'completed',
-				},
-			)
-			core.info(`Closed #${issueNumber} from squash-merge of #${number}.`)
-		} catch {
-			core.warning(
-				`Failed to close #${issueNumber} from #${number}. The squash merge stands.`,
-			)
-		}
-	}
 }
 
 function webhookVariable(state) {
@@ -494,7 +444,49 @@ async function gather(github, owner, repo, pr, config, core) {
 	}
 }
 
-async function mergePull(
+const ENABLE_AUTO_MERGE = `mutation($pullRequestId: ID!, $head: GitObjectID!) {
+  enablePullRequestAutoMerge(input: {
+    pullRequestId: $pullRequestId,
+    mergeMethod: SQUASH,
+    expectedHeadOid: $head
+  }) {
+    pullRequest { number }
+  }
+}`
+
+const DISABLE_AUTO_MERGE = `mutation($pullRequestId: ID!) {
+  disablePullRequestAutoMerge(input: { pullRequestId: $pullRequestId }) {
+    pullRequest { number }
+  }
+}`
+
+function autoMergeHeadSha(pull) {
+	const queued = pull?.auto_merge?.commit_sha
+	return typeof queued === 'string' ? queued : null
+}
+
+function autoMergeEnabled(pull) {
+	return autoMergeHeadSha(pull) != null
+}
+
+async function disableAutoMerge(github, pull, number, core) {
+	const pullRequestId = pull?.node_id
+	if (typeof pullRequestId !== 'string' || pullRequestId.length === 0) {
+		core.warning(`#${number}: could not disable auto-merge (missing node_id).`)
+		return
+	}
+	try {
+		await github.request('POST /graphql', {
+			query: DISABLE_AUTO_MERGE,
+			variables: { pullRequestId },
+		})
+		core.info(`Disabled native auto-merge on #${number}.`)
+	} catch {
+		core.warning(`#${number}: disabling native auto-merge failed.`)
+	}
+}
+
+async function enableNativeAutoMerge(
 	github,
 	owner,
 	repo,
@@ -520,95 +512,47 @@ async function mergePull(
 		return { state: 'wait', reasons: [reason] }
 	}
 	if (!/^[0-9a-f]{40}$/.test(expectedSha)) {
-		core.warning(`Refusing to merge #${number}: head SHA is invalid.`)
+		core.warning(`Refusing to enable auto-merge on #${number}: head SHA is invalid.`)
 		return { state: 'wait', reasons: ['head SHA is invalid'] }
 	}
+	const pullRequestId = latest?.node_id
+	if (typeof pullRequestId !== 'string' || pullRequestId.length === 0) {
+		core.warning(`#${number}: missing pull request node_id.`)
+		return { state: 'wait', reasons: ['missing node_id'] }
+	}
+	const queuedSha = autoMergeHeadSha(latest)
+	if (queuedSha === expectedSha) {
+		core.info(
+			`#${number} already has native auto-merge enabled for ${expectedSha}.`,
+		)
+		return { state: 'enabled', sha: expectedSha }
+	}
+	if (queuedSha != null) {
+		await disableAutoMerge(github, latest, number, core)
+	}
 	try {
-		const response = await github.rest.pulls.merge({
-			owner,
-			repo,
-			pull_number: number,
-			merge_method: 'squash',
-			sha: expectedSha,
+		await github.request('POST /graphql', {
+			query: ENABLE_AUTO_MERGE,
+			variables: {
+				pullRequestId,
+				head: expectedSha,
+			},
 		})
-		const merged = response?.data
-		if (merged?.merged !== true || !/^[0-9a-f]{40}$/.test(merged.sha ?? '')) {
-			throw new Error(
-				`Merge API did not report a squash commit for #${number}.`,
-			)
-		}
-		core.info(`Squash-merged #${number} as ${merged.sha}.`)
-		return { state: 'merged', sha: merged.sha }
+		core.info(`Enabled native auto-merge on #${number} for ${expectedSha}.`)
+		return { state: 'enabled', sha: expectedSha }
 	} catch (error) {
 		const status = error?.status
-		if (status === 405 || status === 409) {
-			core.warning(`Skipping #${number}: merge was refused (${status}).`)
-			return { state: 'wait', reasons: [`merge refused (${status})`] }
+		if (status === 405 || status === 422 || status === 409) {
+			core.warning(
+				`Skipping #${number}: native auto-merge was refused (${status ?? 'unknown'}).`,
+			)
+			return {
+				state: 'wait',
+				reasons: [`auto-merge refused (${status ?? 'unknown'})`],
+			}
 		}
 		throw error
 	}
-}
-
-async function dispatchPreview(github, owner, repo, number, core) {
-	try {
-		await github.request(
-			'POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches',
-			{
-				owner,
-				repo,
-				workflow_id: 'preview.yml',
-				ref: 'main',
-				inputs: {
-					action: 'cleanup',
-					target: 'pr',
-					pr_number: String(number),
-				},
-			},
-		)
-		core.info(
-			`Dispatched preview.yml cleanup on main (action=cleanup, target=pr) for #${number}.`,
-		)
-	} catch {
-		core.warning(
-			`Failed to dispatch preview cleanup for #${number}. The squash merge stands.`,
-		)
-	}
-}
-
-async function dispatchDeploy(github, owner, repo, mergeSha, core) {
-	if (!/^[0-9a-f]{40}$/.test(mergeSha)) {
-		throw new Error('Refusing to dispatch deploy: merge SHA is invalid.')
-	}
-	const response = await github.request(
-		'GET /repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs',
-		{
-			owner,
-			repo,
-			workflow_id: 'deploy.yml',
-			event: 'workflow_dispatch',
-			head_sha: mergeSha,
-			per_page: 5,
-		},
-	)
-	const runs = response?.data?.workflow_runs ?? []
-	const covered = runs.some(
-		(run) => ACTIVE_DEPLOY.has(run.status) || run.conclusion === 'success',
-	)
-	if (covered) {
-		core.info(`Production deploy already queued or succeeded for ${mergeSha}.`)
-		return
-	}
-	await github.request(
-		'POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches',
-		{
-			owner,
-			repo,
-			workflow_id: 'deploy.yml',
-			ref: 'main',
-			inputs: { mode: 'production' },
-		},
-	)
-	core.info(`Dispatched deploy.yml on main (mode=production) for ${mergeSha}.`)
 }
 
 function loadConfig() {
@@ -641,8 +585,7 @@ export default async function run({ github, context, core, now }) {
 		)
 	}
 	const pulls = openPulls.items
-	const merged = []
-	const mergeShas = []
+	const enabled = []
 	const clock =
 		typeof now === 'string' && now.length > 0 ? now : new Date().toISOString()
 
@@ -653,7 +596,7 @@ export default async function run({ github, context, core, now }) {
 			gathered = await gather(github, owner, repo, pull, config, core)
 		} catch {
 			core.warning(
-				`Skipping #${pull?.number ?? '?'}: the pull request data was incomplete, so it was not merged.`,
+				`Skipping #${pull?.number ?? '?'}: the pull request data was incomplete, so auto-merge was not updated.`,
 			)
 			continue
 		}
@@ -668,9 +611,9 @@ export default async function run({ github, context, core, now }) {
 			`#${pull.number} ${decision.decision}${decision.reasons.length ? `: ${decision.reasons.join('; ')}` : ''}`,
 		)
 		if (decision.decision === 'merge') {
-			let mergeResult = null
+			let enableResult = null
 			try {
-				mergeResult = await mergePull(
+				enableResult = await enableNativeAutoMerge(
 					github,
 					owner,
 					repo,
@@ -681,33 +624,21 @@ export default async function run({ github, context, core, now }) {
 				)
 			} catch {
 				core.warning(
-					`#${pull.number}: the merge request failed, so it was not merged.`,
+					`#${pull.number}: enabling native auto-merge failed.`,
 				)
 				continue
 			}
-			if (mergeResult?.state === 'wait') {
+			if (enableResult?.state === 'wait') {
 				core.info(
-					`#${pull.number} wait: ${(mergeResult.reasons ?? []).join('; ')}`,
+					`#${pull.number} wait: ${(enableResult.reasons ?? []).join('; ')}`,
 				)
 				continue
 			}
-			const mergeSha = mergeResult?.sha
-			if (!mergeSha) continue
-			await closeLinked(github, owner, repo, pull.number, gathered.issues, core)
-			await notify(
-				github,
-				owner,
-				repo,
-				gathered.snapshot,
-				'merged',
-				['squash merge'],
-				gathered.comments,
-				core,
-			)
-			await dispatchPreview(github, owner, repo, pull.number, core)
-			merged.push(pull.number)
-			mergeShas.push(mergeSha)
+			if (enableResult?.state === 'enabled') enabled.push(pull.number)
 			continue
+		}
+		if (autoMergeEnabled(pull)) {
+			await disableAutoMerge(github, pull, pull.number, core)
 		}
 		if (decision.discordState) {
 			await notify(
@@ -723,11 +654,5 @@ export default async function run({ github, context, core, now }) {
 		}
 	}
 
-	const dispatched = new Set()
-	for (const mergeSha of mergeShas) {
-		if (dispatched.has(mergeSha)) continue
-		dispatched.add(mergeSha)
-		await dispatchDeploy(github, owner, repo, mergeSha, core)
-	}
-	return { merged }
+	return { enabled }
 }

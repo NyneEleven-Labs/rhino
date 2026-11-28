@@ -19,7 +19,7 @@ test('automerge runs the default-branch policy and does not check out pull reque
 	expect(workflow).toContain("- 'Auto-merge signal'")
 	expect(workflow).toContain('pull_request_target:')
 	expect(workflow).toContain('issue_comment:')
-	expect(workflow).toContain("cron: '*/15 * * * *'")
+	expect(workflow).not.toContain("cron: '*/15 * * * *'")
 	expect(workflow).toContain('workflow_dispatch:')
 	expect(workflow).not.toContain('check_run:')
 	expect(workflow).not.toContain('Cursor Bugbot')
@@ -40,6 +40,7 @@ test('automerge runs the default-branch policy and does not check out pull reque
 	expect(workflow).toContain('DISCORD_WEBHOOK_PR_READY')
 	expect(workflow).toContain('DISCORD_WEBHOOK_PR_MERGED')
 	expect(workflow).toContain('.github/automerge/run.js')
+	expect(workflow).toContain('Evaluate and enable native auto-merge')
 })
 
 test('the review signal workflow has no permissions and no checkout', () => {
@@ -53,43 +54,26 @@ test('the review signal workflow has no permissions and no checkout', () => {
 	expect(signal).toContain('timeout-minutes: 2')
 })
 
-test('preview cleanup and production deploy use the previous dispatch contract', () => {
-	expect(runner).toContain("workflow_id: 'preview.yml'")
-	expect(runner).toContain("workflow_id: 'deploy.yml'")
-	expect(runner).toContain("action: 'cleanup'")
-	expect(runner).toContain("target: 'pr'")
-	expect(runner).toContain('pr_number: String(number)')
-	expect(runner).toContain("ref: 'main'")
-	expect(runner).toContain("mode: 'production'")
-	expect(runner).toContain("event: 'workflow_dispatch'")
-	expect(runner).toContain('per_page: 5')
-	expect(runner).toContain('already queued or succeeded')
-	expect(runner).toContain('The squash merge stands.')
-	expect(runner).not.toContain('exit 1')
-	const preview = runner.slice(
-		runner.indexOf('async function dispatchPreview'),
-		runner.indexOf('async function dispatchDeploy'),
-	)
-	expect(preview).toContain('core.warning')
-	expect(preview).not.toContain('throw error')
+test('run.js enables GitHub native auto-merge instead of squash-merging in Actions', () => {
+	expect(runner).toContain('enablePullRequestAutoMerge')
+	expect(runner).toContain('disablePullRequestAutoMerge')
+	expect(runner).toContain('mergeMethod: SQUASH')
+	expect(runner).toContain('expectedHeadOid')
+	expect(runner).not.toContain('pulls.merge')
+	expect(runner).not.toContain("workflow_id: 'deploy.yml'")
+	expect(runner).not.toContain("workflow_id: 'preview.yml'")
 })
 
-// Pull request 22 linked issue 18 from the body. The squash commit did not
-// repeat that keyword, and the merge token had no issues permission, so the
-// issue stayed open. Copying the body into the merge API would replace
-// GitHub's default squash message, so the close uses the recorded references.
-test('automerge closes issues linked from the pull request body', () => {
-	expect(runner).not.toContain('commit_message')
-	expect(runner).not.toContain('commit_title')
-	expect(runner).toContain("merge_method: 'squash'")
-	expect(runner).toContain('closingIssuesReferences')
-	expect(runner).toContain("state_reason: 'completed'")
-	expect(runner).toContain("state: 'closed'")
-	expect(runner).toContain('The squash merge stands.')
-	const squash = runner.indexOf('Squash-merged #${number}')
-	const close = runner.indexOf('await closeLinked(', squash)
-	const preview = runner.indexOf('await dispatchPreview(', squash)
-	expect(squash).toBeGreaterThan(-1)
-	expect(close).toBeGreaterThan(squash)
-	expect(preview).toBeGreaterThan(close)
+const postMerge = readFileSync(
+	new URL('../../.github/automerge/post-merge.js', import.meta.url),
+	'utf8',
+)
+
+test('post-merge closes linked issues and posts merged Discord notices', () => {
+	expect(postMerge).toContain('closingIssuesReferences')
+	expect(postMerge).toContain("state_reason: 'completed'")
+	expect(postMerge).toContain("state: 'closed'")
+	expect(postMerge).toContain('DISCORD_WEBHOOK_PR_MERGED')
+	expect(postMerge).toContain('native auto-merge')
+	expect(postMerge).not.toContain('workflow_id')
 })

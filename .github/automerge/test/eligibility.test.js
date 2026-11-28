@@ -11,6 +11,7 @@ import {
 	notifyMarker,
 	preMergeCheck,
 } from '../eligibility.js'
+import runPostMerge from '../post-merge.js'
 import run, { LOOKUP_PAGE_LIMIT } from '../run.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -649,15 +650,15 @@ test('the workflow config block equals the fixture config', () => {
 	assert.equal(source.includes(SECRET_MARK), false)
 	assert.match(source, /DISCORD_WEBHOOK_PR_READY/)
 	assert.match(source, /DISCORD_WEBHOOK_PR_MERGED/)
-	assert.match(source, /merge_method: 'squash'/)
-	assert.match(source, /workflow_id: 'deploy\.yml'/)
-	assert.match(source, /workflow_id: 'preview\.yml'/)
-	assert.match(source, /mode: 'production'/)
-	assert.match(source, /action: 'cleanup'/)
-	assert.match(source, /target: 'pr'/)
-	assert.match(source, /state_reason: 'completed'/)
-	assert.equal(source.includes('commit_title'), false)
-	assert.equal(source.includes('commit_message'), false)
+	assert.match(source, /enablePullRequestAutoMerge/)
+	assert.match(source, /disablePullRequestAutoMerge/)
+	assert.match(source, /mergeMethod: SQUASH/)
+	assert.match(source, /expectedHeadOid/)
+	assert.equal(source.includes('pulls.merge'), false)
+	assert.equal(source.includes('workflow_id'), false)
+	const postMerge = readFileSync(join(root, '.github/automerge/post-merge.js'), 'utf8')
+	assert.match(postMerge, /state_reason: 'completed'/)
+	assert.match(postMerge, /closingIssuesReferences/)
 })
 
 test('Discord titles drop @ and backticks', () => {
@@ -688,6 +689,7 @@ function exclusive(work) {
 function githubPull(overrides = {}) {
 	return {
 		number: 22,
+		node_id: 'PR_kwDOExampleNode',
 		state: 'open',
 		draft: false,
 		title: 'Ship @the `change`',
@@ -700,6 +702,7 @@ function githubPull(overrides = {}) {
 			repo: { full_name: 'cameron-nye/rhino' },
 		},
 		base: { ref: 'main', sha: OTHER },
+		auto_merge: null,
 		...overrides,
 	}
 }
@@ -882,6 +885,37 @@ function createHarness(options = {}) {
 		}
 		if (route === 'POST /graphql') {
 			const query = String(params.query ?? '')
+			if (query.includes('enablePullRequestAutoMerge')) {
+				if (options.enableFail) {
+					throw Object.assign(new Error('enable failed'), { status: 422 })
+				}
+				pr.auto_merge = {
+					commit_sha: params.variables?.head ?? pr.head.sha,
+				}
+				return {
+					data: {
+						data: {
+							enablePullRequestAutoMerge: {
+								pullRequest: { number: pr.number },
+							},
+						},
+					},
+					headers: {},
+				}
+			}
+			if (query.includes('disablePullRequestAutoMerge')) {
+				pr.auto_merge = null
+				return {
+					data: {
+						data: {
+							disablePullRequestAutoMerge: {
+								pullRequest: { number: pr.number },
+							},
+						},
+					},
+					headers: {},
+				}
+			}
 			if (query.includes('reviews(')) {
 				if (options.reviewsError) {
 					throw Object.assign(new Error('reviews failed'), { status: 500 })
@@ -974,18 +1008,6 @@ function createHarness(options = {}) {
 		if (route === 'GET /repos/{owner}/{repo}/pulls') {
 			return { data: pr.state === 'open' ? [pr] : [], headers: {} }
 		}
-		if (route === 'PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge') {
-			if (options.mergeStatus) {
-				throw Object.assign(new Error('refused'), {
-					status: options.mergeStatus,
-				})
-			}
-			pr.state = 'closed'
-			return {
-				data: { merged: true, sha: options.mergeSha ?? MERGE },
-				headers: {},
-			}
-		}
 		if (route === 'PATCH /repos/{owner}/{repo}/issues/{issue_number}') {
 			if (options.patchFail) {
 				throw Object.assign(new Error('nope'), { status: 500 })
@@ -1052,17 +1074,8 @@ function createHarness(options = {}) {
 			pull_number: params.pull_number,
 		})
 	}
-	async function pullsMerge(params) {
-		return request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge', {
-			owner: params.owner,
-			repo: params.repo,
-			pull_number: params.pull_number,
-			merge_method: params.merge_method,
-			sha: params.sha,
-		})
-	}
 	return {
-		github: { request, rest: { pulls: { get: pullsGet, merge: pullsMerge } } },
+		github: { request, rest: { pulls: { get: pullsGet } } },
 		context: { repo: { owner: 'cameron-nye', repo: 'rhino' } },
 		core,
 		calls,
@@ -1140,104 +1153,26 @@ function dispatch(calls, workflowId, method) {
 	)
 }
 
-test('run.js squash-merges the pinned SHA, closes the linked issue, and dispatches', async () => {
+test('run.js enables native auto-merge for the pinned SHA without dispatching deploy', async () => {
 	await exclusive(() =>
 		withSecrets(async () => {
-			const outcome = await execute({
-				linkedPages: {
-					'': {
-						pageInfo: { hasNextPage: true, endCursor: 'p2' },
-						nodes: [
-							{
-								number: 18,
-								state: 'OPEN',
-								body: '',
-								repository: { nameWithOwner: 'cameron-nye/rhino' },
-							},
-							{
-								number: 23,
-								state: 'CLOSED',
-								body: '',
-								repository: { nameWithOwner: 'cameron-nye/rhino' },
-							},
-							{
-								number: 7,
-								state: 'OPEN',
-								body: '',
-								repository: { nameWithOwner: 'octo-org/octo-repo' },
-							},
-							{
-								number: 'nope',
-								state: 'OPEN',
-								body: '',
-								repository: { nameWithOwner: 'cameron-nye/rhino' },
-							},
-						],
-					},
-					p2: {
-						pageInfo: { hasNextPage: false, endCursor: null },
-						nodes: [
-							{
-								number: 24,
-								state: 'open',
-								body: '',
-								repository: { nameWithOwner: 'cameron-nye/rhino' },
-							},
-						],
-					},
-				},
-			})
-			assert.deepEqual(outcome.result.merged, [22])
-			const merge = outcome.calls.find((call) => call.route.startsWith('PUT '))
-			assert.equal(merge.params.sha, SHA)
-			assert.equal(merge.params.merge_method, 'squash')
-			assert.equal(merge.params.commit_title, undefined)
-			assert.equal(merge.params.commit_message, undefined)
-			const patches = outcome.calls.filter((call) =>
-				call.route.startsWith('PATCH '),
+			const outcome = await execute({})
+			assert.deepEqual(outcome.result.enabled, [22])
+			const enable = outcome.calls.find(
+				(call) =>
+					call.route === 'POST /graphql' &&
+					String(call.params.query).includes('enablePullRequestAutoMerge'),
 			)
-			assert.deepEqual(
-				patches.map((call) => call.params.issue_number),
-				[18, 24],
+			assert.equal(enable.params.variables.head, SHA)
+			assert.equal(
+				dispatch(outcome.calls, 'deploy.yml', 'POST ').length,
+				0,
 			)
-			for (const call of patches) {
-				assert.equal(call.params.state, 'closed')
-				assert.equal(call.params.state_reason, 'completed')
-			}
-			assert.equal(outcome.stats.fetchCount, 1)
-			assert.equal(outcome.stats.fetchMatched, 1)
-			const body = JSON.parse(outcome.fetchBodies[0])
-			assert.deepEqual(body.allowed_mentions, { parse: [] })
-			assert.match(body.content, /auto-merged/)
-			assert.match(body.content, /cameron-nye\/rhino/)
-			assert.match(body.content, /#22 Ship the change/)
-			assert.match(
-				body.content,
-				/https:\/\/github.com\/cameron-nye\/rhino\/pull\/22/,
+			assert.equal(
+				dispatch(outcome.calls, 'preview.yml', 'POST ').length,
+				0,
 			)
-			assert.equal(body.content.includes('@'), false)
-			assert.equal(body.content.includes('`'), false)
-			const preview = dispatch(outcome.calls, 'preview.yml', 'POST ')
-			assert.equal(preview.length, 1)
-			assert.equal(preview[0].params.ref, 'main')
-			assert.deepEqual(preview[0].params.inputs, {
-				action: 'cleanup',
-				target: 'pr',
-				pr_number: '22',
-			})
-			const deploy = dispatch(outcome.calls, 'deploy.yml', 'POST ')
-			assert.equal(deploy.length, 1)
-			assert.equal(deploy[0].params.ref, 'main')
-			assert.deepEqual(deploy[0].params.inputs, { mode: 'production' })
-			const deployReads = dispatch(outcome.calls, 'deploy.yml', 'GET ')
-			assert.equal(deployReads.length, 1)
-			assert.equal(deployReads[0].params.event, 'workflow_dispatch')
-			assert.equal(deployReads[0].params.head_sha, MERGE)
-			assert.equal(deployReads[0].params.per_page, 5)
-			assert.match(
-				outcome.comments[0].body,
-				/state=merged sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/,
-			)
+			assert.equal(outcome.stats.fetchCount, 0)
 			assertNoSecret(outcome.blob)
 		}),
 	)
@@ -1317,8 +1252,8 @@ test('one Discord post per pull request, SHA, and state', async () => {
 					context: harness.context,
 					core: harness.core,
 				})
-				assert.deepEqual(first.merged, [])
-				assert.deepEqual(second.merged, [])
+				assert.deepEqual(first.enabled, [])
+				assert.deepEqual(second.enabled, [])
 				assert.equal(harness.stats().fetchCount, 1)
 				assert.equal(harness.comments.length, 1)
 				assert.equal(harness.comments[0].user.login, NOTIFY_LOGIN)
@@ -1338,7 +1273,7 @@ test('a missing Discord secret only warns and still writes the marker', async ()
 				const outcome = await execute({
 					pull: { labels: [{ name: 'no-automerge' }] },
 				})
-				assert.deepEqual(outcome.result.merged, [])
+				assert.deepEqual(outcome.result.enabled, [])
 				assert.equal(outcome.stats.fetchCount, 0)
 				assert.ok(
 					outcome.logs.some(
@@ -1371,86 +1306,73 @@ test('a Discord failure does not write the marker and a thrown URL is not logged
 				refused.logs.some((entry) => entry.message.includes('HTTP 503')),
 			)
 			assertNoSecret(refused.blob)
-			const thrown = await execute({ fetchThrow: true })
-			assert.deepEqual(thrown.result.merged, [22])
-			assert.equal(thrown.comments.length, 0)
-			assert.ok(
-				thrown.logs.some((entry) =>
-					entry.message.includes('failed before a response'),
-				),
-			)
-			assertNoSecret(thrown.blob)
 		}),
 	)
 })
 
-test('deploy is skipped when that merge SHA is already queued or successful', async () => {
+test('post-merge closes linked issues and posts the merged Discord notice', async () => {
 	await exclusive(() =>
 		withSecrets(async () => {
-			for (const deployRuns of [
-				[{ status: 'completed', conclusion: 'success' }],
-				[{ status: 'queued', conclusion: null }],
-			]) {
-				const outcome = await execute({ deployRuns })
-				assert.deepEqual(outcome.result.merged, [22])
-				assert.equal(dispatch(outcome.calls, 'deploy.yml', 'POST ').length, 0)
-				assert.equal(dispatch(outcome.calls, 'preview.yml', 'POST ').length, 1)
-				assert.ok(
-					outcome.logs.some((entry) =>
-						entry.message.includes('already queued or succeeded'),
-					),
+			const harness = createHarness({})
+			try {
+				const outcome = await runPostMerge({
+					github: harness.github,
+					context: harness.context,
+					core: harness.core,
+					payload: {
+						pull_request: {
+							merged: true,
+							number: 22,
+							title: 'Ship the change',
+							head: { sha: SHA },
+						},
+					},
+				})
+				assert.equal(outcome.handled, true)
+				const patches = harness.calls.filter((call) =>
+					call.route.startsWith('PATCH '),
 				)
-				assertNoSecret(outcome.blob)
+				assert.deepEqual(patches.map((call) => call.params.issue_number), [18])
+				assert.equal(harness.stats().fetchCount, 1)
+				assert.match(
+					harness.comments[0].body,
+					/state=merged sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/,
+				)
+				assertNoSecret(harness.blob())
+			} finally {
+				harness.restore()
 			}
 		}),
 	)
 })
 
-test('a failed preview dispatch or linked-issue close does not undo the merge', async () => {
-	await exclusive(() =>
-		withSecrets(async () => {
-			const preview = await execute({ previewFail: true })
-			assert.deepEqual(preview.result.merged, [22])
-			assert.equal(dispatch(preview.calls, 'deploy.yml', 'POST ').length, 1)
-			assert.ok(
-				preview.logs.some((entry) =>
-					entry.message.includes('The squash merge stands.'),
-				),
-			)
-			const closed = await execute({ patchFail: true })
-			assert.deepEqual(closed.result.merged, [22])
-			assert.ok(
-				closed.logs.some((entry) =>
-					entry.message.includes('Failed to close #18'),
-				),
-			)
-		}),
-	)
-})
-
-function mergedCount(outcome) {
-	return outcome.calls.filter((call) => call.route.startsWith('PUT ')).length
+function enableCount(outcome) {
+	return outcome.calls.filter(
+		(call) =>
+			call.route === 'POST /graphql' &&
+			String(call.params?.query ?? '').includes('enablePullRequestAutoMerge'),
+	).length
 }
 
 test('a pass marker from another user or an issue comment does not merge', async () => {
 	await exclusive(() =>
 		withSecrets(async () => {
 			const otherUser = await execute({ reviewAuthor: 'octocat' })
-			assert.equal(mergedCount(otherUser), 0)
+			assert.equal(enableCount(otherUser), 0)
 			assert.ok(
 				otherUser.logs.some((entry) => entry.message.includes('#22 wait')),
 			)
 			assertNoSecret(otherUser.blob)
 			const comment = await execute({ noReview: true, commentVerdict: true })
-			assert.equal(mergedCount(comment), 0)
+			assert.equal(enableCount(comment), 0)
 			assert.ok(
 				comment.logs.some((entry) => entry.message.includes('#22 wait')),
 			)
 			assertNoSecret(comment.blob)
 			const edited = await execute({ reviewEdited: true })
-			assert.equal(mergedCount(edited), 0)
+			assert.equal(enableCount(edited), 0)
 			const dismissed = await execute({ reviewState: 'DISMISSED' })
-			assert.equal(mergedCount(dismissed), 0)
+			assert.equal(enableCount(dismissed), 0)
 		}),
 	)
 })
@@ -1478,8 +1400,8 @@ test('a failed or truncated eligibility lookup does not merge', async () => {
 			]
 			for (const options of cases) {
 				const outcome = await execute(options)
-				assert.equal(mergedCount(outcome), 0, JSON.stringify(options))
-				assert.equal(outcome.result.merged.length, 0, JSON.stringify(options))
+				assert.equal(enableCount(outcome), 0, JSON.stringify(options))
+				assert.equal(outcome.result.enabled.length, 0, JSON.stringify(options))
 				assert.ok(
 					outcome.logs.some((entry) =>
 						entry.message.includes('lookup incomplete'),
@@ -1506,7 +1428,7 @@ test('a failed or truncated eligibility lookup does not merge', async () => {
 					},
 				],
 			})
-			assert.equal(mergedCount(stuck), 0)
+			assert.equal(enableCount(stuck), 0)
 			assert.ok(stuck.logs.some((entry) => entry.message.includes('#22 stuck')))
 			assert.equal(stuck.stats.fetchCount, 1)
 			assertNoSecret(stuck.blob)
@@ -1592,23 +1514,8 @@ test('a label, a moved head, or a failed re-read blocks the merge', async () => 
 			]
 			for (const options of cases) {
 				const outcome = await execute(options)
-				assert.equal(mergedCount(outcome), 0, options.reason)
-				assert.equal(outcome.result.merged.length, 0, options.reason)
-				assert.equal(
-					outcome.calls.filter((call) => call.route.startsWith('PUT ')).length,
-					0,
-					options.reason,
-				)
-				assert.equal(
-					dispatch(outcome.calls, 'deploy.yml', 'POST ').length,
-					0,
-					options.reason,
-				)
-				assert.equal(
-					dispatch(outcome.calls, 'preview.yml', 'POST ').length,
-					0,
-					options.reason,
-				)
+				assert.equal(enableCount(outcome), 0, options.reason)
+				assert.equal(outcome.result.enabled.length, 0, options.reason)
 				assert.ok(
 					outcome.logs.some((entry) => entry.message.includes(options.reason)),
 					options.reason,

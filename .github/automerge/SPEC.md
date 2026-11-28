@@ -26,7 +26,9 @@
 7. No `no-automerge` label. Immediately before the merge, re-read the pull
    request. Refuse when the re-read failed, the head SHA changed, the pull
    request is not open, it is a draft, or `no-automerge` or
-   `factory-fixup-running` is present. Otherwise squash merge with `sha=<head>`.
+   `factory-fixup-running` is present. Otherwise enable GitHub native auto-merge
+   (squash, `expectedHeadOid=<head>`). GitHub merges when branch ruleset checks
+   pass.
 8. If CI has not concluded, or no verdict exists, 60 minutes after the head was
    pushed (first workflow run `created_at` for the SHA, else the commit date),
    don't merge; post one "stuck or failed" notice per head SHA. A
@@ -61,8 +63,8 @@ changes.
 - `pull_request_target`: opened, reopened, synchronize, labeled, unlabeled,
   ready_for_review, edited.
 - `issue_comment` created.
-- `schedule` every 15 minutes, as the timeout sweep.
 - `workflow_dispatch`.
+- No `schedule` cron (stuck notices retry on the next event).
 
 Reviews arrive as `pull_request_review`, so a tiny `automerge-signal.yml` (no
 permissions, no checkout) exists only to fire `workflow_run`. Each run evaluates
@@ -89,10 +91,12 @@ cancel-in-progress.
 ## 5. After merge
 
 - Dedupe markers are trusted only from `github-actions[bot]`.
-- Close linked issues (closingIssuesReferences that are still OPEN) with
-  state_reason completed. A failed close only warns.
-- A GITHUB_TOKEN merge doesn't start push workflows, so dispatch deploy.yml and
-  the preview cleanup as described in the Rhino binding below.
+- `automerge-post-merge.yml` on `pull_request` `closed` (merged) closes linked
+  issues (closingIssuesReferences that are still OPEN) with state_reason
+  completed and posts the merged Discord notice. A failed close only warns.
+- Native auto-merge starts push and `pull_request` closed, so production deploy
+  and preview cleanup use the normal Validate / Preview workflows (no dispatch
+  from the Auto-merge job).
 
 ## 6. Acceptance tests (node:test)
 
@@ -119,15 +123,15 @@ cancel-in-progress.
 - New-dependency and major-bump detection.
 - The workflow's config block equals the fixture config.
 - run.js against a fake GitHub:
-  - the merge is pinned to the SHA, with squash
-  - the linked issue gets closed
-  - one Discord post per PR + SHA + state. A forged non-bot marker still posts,
-    and the bot's own marker dedupes on the next run
-  - a label added, a moved head, or a failed re-read immediately before the
-    merge does not merge
+  - native auto-merge is enabled for the pinned SHA (squash)
+  - one Discord post per PR + SHA + state for ready/stuck (not merged in run.js)
+  - a label added, a moved head, or a failed re-read immediately before enable
+    does not enable auto-merge
   - a missing secret only warns
   - the webhook URL never appears anywhere
-  - deploy and preview dispatches fire after a merge
+- post-merge.js against a fake GitHub:
+  - the linked issue gets closed
+  - one merged Discord post per PR + SHA with dedupe markers
 
 ## 9. Hardening acceptance tests
 
@@ -162,24 +166,13 @@ Checkout is `actions/checkout@v6.0.2` (the pin Validate already uses) of
 Validate's other scripts use (`v8.0.0`). The draft's floating `checkout@v4` and
 `github-script@v7` tags are not used.
 
-Post-merge dispatch is the previous `rhino-automerge.yml` contract, called from
-`run.js` so the fake-client tests can see it:
+Enable auto-merge with GraphQL `enablePullRequestAutoMerge` (`mergeMethod: SQUASH`,
+`expectedHeadOid: <head>`). Disable with `disablePullRequestAutoMerge` when a
+pull request becomes ineligible while auto-merge is queued.
 
-- `POST /repos/{owner}/{repo}/actions/workflows/deploy.yml/dispatches` with
-  `{ ref: "main", inputs: { mode: "production" } }`.
-- Before that, `GET /repos/{owner}/{repo}/actions/workflows/deploy.yml/runs`
-  with `event=workflow_dispatch`, `head_sha=<merge sha>`, `per_page=5`. Skip
-  when any run is `queued`, `in_progress`, `waiting`, `pending`, `requested`, or
-  `conclusion=success`.
-- `POST /repos/{owner}/{repo}/actions/workflows/preview.yml/dispatches` with
-  `{ ref: "main", inputs: { action: "cleanup", target: "pr", pr_number } }`.
-  `pr_number` is a string. A failed preview dispatch warns and does not fail the
-  job.
-- The squash call is `PUT /repos/{owner}/{repo}/pulls/{n}/merge` with
-  `merge_method=squash` and `sha=<head>`. No `commit_title` or `commit_message`,
-  so GitHub keeps the default squash message.
-- Open linked issues in this repository are `PATCH`ed with `state=closed` and
-  `state_reason=completed`.
+Post-merge linked-issue close and merged Discord run from
+`automerge-post-merge.yml` (`pull_request` `closed`, merged). Open linked issues
+in this repository are `PATCH`ed with `state=closed` and `state_reason=completed`.
 
 `manualPaths` adds real Rhino directories that were not in the first list:
 `packages/worker/src/api-tokens/**`, `packages/worker/src/webhooks/**`,
