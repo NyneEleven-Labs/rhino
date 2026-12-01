@@ -175,7 +175,7 @@ export const uiVerifyTargets: UiVerifyTarget[] = [
 		visual: { kind: 'page', mask: ['[data-testid="onboarding-agent-picker"]'] },
 		ready: async (page) => {
 			await expect(
-				page.getByRole('heading', { name: /Get started with\s*Kody/i }),
+				page.getByRole('heading', { name: /Get started with\s*Rhino/i }),
 			).toBeVisible()
 		},
 	},
