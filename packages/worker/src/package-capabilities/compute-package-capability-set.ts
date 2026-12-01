@@ -1,3 +1,7 @@
+import {
+	loadPackageAppProfileGrantNeeds,
+	loadPackageAppProfileSiteRoleNeed,
+} from '#worker/package-runtime/package-app-profile.ts'
 import type { OwnerId } from '@kody-internal/shared/owner-person-ids.ts'
 import { getAppBaseUrl } from '#worker/app-base-url.ts'
 import { listSecrets } from '#mcp/secrets/service.ts'
@@ -130,6 +134,8 @@ export async function computePackageCapabilitySet(input: {
 	sourceId: string
 	requestUrl: string
 	publishedCommit: string
+	/** The root's credential needs when its stored needs are not this commit's. */
+	rootCredentialNeeds?: ReadonlyArray<CredentialNeed>
 }): Promise<PackageCapabilityComputeResult> {
 	const baseUrl = getAppBaseUrl({
 		env: input.env,
@@ -167,17 +173,20 @@ export async function computePackageCapabilitySet(input: {
 		loadReachableCredentials,
 		// The root runs its whole published closure, inherited needs included,
 		// and its mappings are stored against those keys on the root package.
-		needs: await loadPublishedCredentialNeeds({
-			env: input.env,
-			userId: input.ownerUserId,
-			sourceId: input.sourceId,
-		}),
+		needs:
+			input.rootCredentialNeeds ??
+			(await loadPublishedCredentialNeeds({
+				env: input.env,
+				userId: input.ownerUserId,
+				sourceId: input.sourceId,
+			})),
 	})
 
 	await appendAnonymousRealtimeEntry({
 		env: input.env,
 		ownerUserId: input.ownerUserId,
 		sourceId: input.sourceId,
+		publishedCommit: input.publishedCommit,
 		baseUrl,
 		via: viaRoot,
 		entries,
@@ -198,6 +207,7 @@ export async function computePackageCapabilitySet(input: {
 		// Only recorded packageId participates in capability union. Legacy
 		// artifacts without packageId still appear in the snapshot pin, but
 		// runtime grants require bundler provenance packageId.
+		// Permanent: stored data or clients from before this change still exist.
 		const packageId = dependency.packageId?.trim()
 		if (!packageId) continue
 		// Artifact dependency lists are flat (no parent chain). Provenance is
@@ -215,6 +225,43 @@ export async function computePackageCapabilitySet(input: {
 			entries,
 			declarations,
 			loadReachableCredentials,
+		})
+	}
+
+	const profileGrants = await loadPackageAppProfileGrantNeeds({
+		db: input.env.APP_DB,
+		orgId: input.ownerUserId,
+		packageId: input.packageId,
+		commit: input.publishedCommit,
+	})
+	const siteRole = await loadPackageAppProfileSiteRoleNeed({
+		db: input.env.APP_DB,
+		orgId: input.ownerUserId,
+		packageId: input.packageId,
+		commit: input.publishedCommit,
+	})
+	if (siteRole) {
+		entries.push({
+			kind: 'profile-grant',
+			hosts: [],
+			via: viaRoot,
+			profileGrant: {
+				resourceType: 'site_role',
+				resourceId: siteRole,
+				permissions: [siteRole],
+			},
+		})
+	}
+	for (const grant of profileGrants ?? []) {
+		entries.push({
+			kind: 'profile-grant',
+			hosts: [],
+			via: viaRoot,
+			profileGrant: {
+				resourceType: grant.resourceType,
+				resourceId: grant.resourceId,
+				permissions: [...grant.permissions],
+			},
 		})
 	}
 
@@ -261,6 +308,7 @@ async function resolveDependencySnapshot(input: {
 		baseUrl: input.baseUrl,
 		userId: input.ownerUserId,
 		sourceId: input.sourceId,
+		commit: input.publishedCommit,
 	})
 	const hasApp = Boolean(rootManifest.manifest.kody.app?.entry?.trim())
 	const fromArtifact = await loadDependenciesFromPublishedArtifact({
@@ -283,6 +331,7 @@ async function resolveDependencySnapshot(input: {
 		env: input.env,
 		ownerUserId: input.ownerUserId,
 		sourceId: input.sourceId,
+		publishedCommit: input.publishedCommit,
 		baseUrl: input.baseUrl,
 		rootPackageName: rootManifest.manifest.name,
 	})
@@ -348,6 +397,7 @@ async function walkDeclaredKodyDependencies(input: {
 	env: Env
 	ownerUserId: OwnerId
 	sourceId: string
+	publishedCommit: string
 	baseUrl: string
 	rootPackageName: string
 }): Promise<Array<BundleArtifactDependency>> {
@@ -365,6 +415,9 @@ async function walkDeclaredKodyDependencies(input: {
 			baseUrl: input.baseUrl,
 			userId: input.ownerUserId,
 			sourceId: next.sourceId,
+			...(next.sourceId === input.sourceId
+				? { commit: input.publishedCommit }
+				: {}),
 		})
 		const names = listKodyPackageDependencyNames(
 			loaded.manifest.kody.dependencies,
@@ -420,6 +473,7 @@ async function appendAnonymousRealtimeEntry(input: {
 	env: Env
 	ownerUserId: OwnerId
 	sourceId: string
+	publishedCommit: string
 	baseUrl: string
 	via: Array<string>
 	entries: Array<CapabilitySetEntry>
@@ -429,6 +483,7 @@ async function appendAnonymousRealtimeEntry(input: {
 		baseUrl: input.baseUrl,
 		userId: input.ownerUserId,
 		sourceId: input.sourceId,
+		commit: input.publishedCommit,
 	})
 	if (!loaded.manifest.kody.app?.entry?.trim()) return
 	const mode = getPackageAppAnonymousRealtimeMode(loaded.manifest)
@@ -463,6 +518,7 @@ async function appendPackageCapabilityEntries(input: {
 			baseUrl: input.baseUrl,
 			userId: input.ownerUserId,
 			sourceId: input.sourceId,
+			commit: input.publishedCommit,
 		}),
 		publishedPackageUsesStorage({
 			env: input.env,

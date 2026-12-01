@@ -180,18 +180,18 @@ test('account export includes newsletter consent and never-chosen defaults', asy
 	const { sqlite, db } = createMigratedDbWithUser()
 	const initial = await exportFor({ APP_DB: db } as Env)
 	expect(d1Table(initial, 'users').rows[0]).toMatchObject({
-		whats_new_email_opt_in: 0,
-		whats_new_email_opt_in_updated_at: null,
-		whats_new_email_opt_in_source: null,
+		marketing_email_opt_in: 0,
+		marketing_email_opt_in_updated_at: null,
+		marketing_email_opt_in_source: null,
 	})
 	sqlite.exec(
-		`UPDATE users SET whats_new_email_opt_in = 1, whats_new_email_opt_in_updated_at = '2026-11-14T00:00:00.000Z', whats_new_email_opt_in_source = 'email_link'`,
+		`UPDATE users SET marketing_email_opt_in = 1, marketing_email_opt_in_updated_at = '2026-11-14T00:00:00.000Z', marketing_email_opt_in_source = 'email_link'`,
 	)
 	const updated = await exportFor({ APP_DB: db } as Env)
 	expect(d1Table(updated, 'users').rows[0]).toMatchObject({
-		whats_new_email_opt_in: 1,
-		whats_new_email_opt_in_updated_at: '2026-11-14T00:00:00.000Z',
-		whats_new_email_opt_in_source: 'email_link',
+		marketing_email_opt_in: 1,
+		marketing_email_opt_in_updated_at: '2026-11-14T00:00:00.000Z',
+		marketing_email_opt_in_source: 'email_link',
 	})
 })
 
@@ -771,4 +771,35 @@ test('distinct personal org resolves export identity and splits oauth vs invento
 	expect(oauthSection.items).toEqual([
 		{ id: 'grant-person-1', clientId: 'client' },
 	])
+})
+
+test('account export includes own recap monthly rollups only', async () => {
+	const { sqlite, db } = createMigratedDbWithUser()
+	const insert = sqlite.prepare(
+		`INSERT INTO recap_monthly_rollups (user_id, subject_kind, month, source, executes)
+		VALUES (?, ?, ?, 'events', ?)`,
+	)
+	insert.run('user-aaa', 'user', '2026-12', 4)
+	insert.run('user-aaa', 'org', '2026-12', 9)
+	insert.run('user-bbb', 'user', '2026-12', 1)
+	const env = { APP_DB: db } as Env
+
+	const rows = d1Table(await exportFor(env), 'recap_monthly_rollups').rows
+	expect(rows).toHaveLength(2)
+	expect(rows).toEqual(
+		expect.arrayContaining([
+			expect.objectContaining({ subject_kind: 'user', executes: 4 }),
+			expect.objectContaining({ subject_kind: 'org', executes: 9 }),
+		]),
+	)
+
+	const page = await readAccountExportSection({
+		env,
+		dbUserId: 1,
+		mcpUserId: ownerIdFromStored('user-aaa'),
+		section: 'd1_table',
+		table: 'recap_monthly_rollups',
+	})
+	expect(page.warnings ?? []).toEqual([])
+	expect(page.items).toHaveLength(2)
 })

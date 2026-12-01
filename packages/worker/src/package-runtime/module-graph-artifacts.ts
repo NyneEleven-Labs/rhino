@@ -2,6 +2,7 @@ import {
 	normalizePackageExportKey,
 	normalizePackageWorkspacePath,
 } from '#worker/package-registry/manifest.ts'
+import { bytesToSnapshotString } from '#universal/package-file-media.ts'
 import type { WorkerLoaderModules } from '#worker/worker-loader-types.ts'
 import { packageBindingRewriteVersion } from './pre-binding-artifact-repair.ts'
 import {
@@ -23,6 +24,7 @@ import {
 	collectLiteralImportSpecifiers,
 	getBarePackageNameFromSpecifier,
 	isBarePackageImportSpecifier,
+	isKodyVirtualImportSpecifier,
 } from './import-specifiers.ts'
 import {
 	createPackageSpecifierFromProxyPath,
@@ -48,10 +50,15 @@ export function includeDynamicDependenciesWhenPresent(
 	return dynamicDependencies.length > 0 ? { dynamicDependencies } : {}
 }
 
-function collectUnresolvedBareImports(modules: WorkerLoaderModules) {
+async function collectUnresolvedImports(modules: WorkerLoaderModules) {
 	const unresolved = new Map<string, Set<string>>()
+	const kodyVirtual = new Set<string>()
 	for (const [modulePath, source] of iterateModuleSourceTexts(modules)) {
-		for (const specifier of collectLiteralImportSpecifiers(source)) {
+		for (const specifier of await collectLiteralImportSpecifiers(source)) {
+			if (isKodyVirtualImportSpecifier(specifier)) {
+				kodyVirtual.add(`${modulePath}: "${specifier}"`)
+				continue
+			}
 			if (!isBarePackageImportSpecifier(specifier)) continue
 			// Match the pre-bundle check: unprefixed Node builtins stay external
 			// under nodejs_compat (e.g. fflate's `import … from "module"`). Prefixed
@@ -66,15 +73,18 @@ function collectUnresolvedBareImports(modules: WorkerLoaderModules) {
 			existing.add(specifier)
 		}
 	}
-	return [...unresolved.entries()].map(([modulePath, specifiers]) => ({
-		modulePath,
-		specifiers: [...specifiers].sort((left, right) =>
-			left.localeCompare(right),
-		),
-	}))
+	return {
+		kodyVirtual: [...kodyVirtual].sort(),
+		bare: [...unresolved.entries()].map(([modulePath, specifiers]) => ({
+			modulePath,
+			specifiers: [...specifiers].sort((left, right) =>
+				left.localeCompare(right),
+			),
+		})),
+	}
 }
 
-export function assertBundleHasNoUnresolvedBareImports(input: {
+export async function assertBundleHasNoUnresolvedBareImports(input: {
 	modules: WorkerLoaderModules
 	bundleLabel: string
 	resolutionHint?: string
@@ -86,7 +96,15 @@ export function assertBundleHasNoUnresolvedBareImports(input: {
 	 */
 	sourceFiles?: Record<string, string>
 }) {
-	const unresolved = collectUnresolvedBareImports(input.modules)
+	const { kodyVirtual, bare: unresolved } = await collectUnresolvedImports(
+		input.modules,
+	)
+	if (kodyVirtual.length > 0) {
+		// Not caller-fixable: the build should have rewritten these.
+		throw new Error(
+			`${input.bundleLabel} still imports Kody virtual modules after bundling (${kodyVirtual.join('; ')}). The build did not rewrite them to modules Kody supplies at load time, so the bundle would fail to load.`,
+		)
+	}
 	if (unresolved.length === 0) return
 	const details = unresolved
 		.map(
@@ -127,12 +145,26 @@ function materializeArtifactModuleSource(input: {
 	if (input.module.json !== undefined) {
 		return JSON.stringify(input.module.json)
 	}
+	if (input.module.wasm !== undefined) {
+		// Latin1, the encoding binary source files use, so the bytes survive
+		// the string graph and the Wasm plugin or attach step reads them back.
+		return bytesToSnapshotString(
+			new Uint8Array(input.module.wasm),
+			input.modulePath,
+		)
+	}
 	throw new Error(
 		`Saved package published bundle module "${input.modulePath}" uses an unsupported artifact module shape for import composition.`,
 	)
 }
 
-export function materializePublishedArtifactModules(input: {
+export function hasWasmArtifactModules(modules: WorkerLoaderModules) {
+	return Object.values(modules).some(
+		(module) => typeof module !== 'string' && module.wasm !== undefined,
+	)
+}
+
+export async function materializePublishedArtifactModules(input: {
 	artifactPrefix: string
 	modules: WorkerLoaderModules
 	/**
@@ -151,9 +183,9 @@ export function materializePublishedArtifactModules(input: {
 			})
 	}
 	if (input.omitRuntimeModules) return materializedModules
-	return refreshKodyRuntimeModules(materializedModules, {
+	return (await refreshKodyRuntimeModules(materializedModules, {
 		includeDefaultRuntimePath: false,
-	}) as Record<string, string>
+	})) as Record<string, string>
 }
 
 const linkedArtifactsRoot = joinPath(linkedPackageImportPrefix, 'artifacts')
@@ -187,7 +219,7 @@ export function linkedArtifactPrefix(input: {
  * artifact's own prefix when composing a load graph, so every module stays
  * under its package's prefix.
  */
-export function materializeDependencyArtifactModules(input: {
+export async function materializeDependencyArtifactModules(input: {
 	artifactPrefix: string
 	modules: WorkerLoaderModules
 	linkedRoot: string
@@ -202,7 +234,7 @@ export function materializeDependencyArtifactModules(input: {
 	const marker = `/${linkedArtifactsRoot}/`
 	const materialized: Record<string, string> = {}
 	for (const [modulePath, source] of Object.entries(
-		materializePublishedArtifactModules(input),
+		await materializePublishedArtifactModules(input),
 	)) {
 		const relative = modulePath.slice(rootPrefix.length)
 		const nested = `/${relative}`.lastIndexOf(marker)
@@ -313,7 +345,7 @@ export function collectDynamicKodyDependenciesFromModules(
 	)
 }
 
-export function installDynamicPackageArtifactModules(input: {
+export async function installDynamicPackageArtifactModules(input: {
 	modules: WorkerLoaderModules
 	modulePath: string
 	specifier: string
@@ -327,7 +359,7 @@ export function installDynamicPackageArtifactModules(input: {
 		),
 	)
 	for (const [artifactModulePath, module] of Object.entries(
-		materializePublishedArtifactModules({
+		await materializePublishedArtifactModules({
 			artifactPrefix,
 			modules: input.artifact.modules,
 		}),

@@ -1,4 +1,6 @@
 /** @jsxImportSource @emotion/react */
+import { Field } from '../components/field.tsx'
+import { Button } from '../components/button.tsx'
 import { createUiFeedback, type UiFeedback } from '#client/ui-feedback.ts'
 import {
 	setAdminGlobalFeatureFlag,
@@ -22,13 +24,10 @@ import {
 	descriptionCss,
 	fieldCss,
 	fieldLabelCss,
-	getDangerPillCss,
-	getGhostButtonCss,
-	getPillButtonCss,
-	getSelectCss,
 } from '#universal/styles/style-primitives.ts'
 import { colors, mq, spacing, typography } from '#universal/styles/tokens.ts'
-import { useState, type FormEvent } from 'react'
+import { Stack, stackCss } from '../components/layout.tsx'
+import { useState, type FormEvent, type ReactNode } from 'react'
 import { renderAdminFeatureFlagAudienceField } from '../components/admin-feature-flag-audience-field.tsx'
 import { formatNullableTimestamp } from '../components/local-timestamp.tsx'
 import { useMutation } from '@tanstack/react-query'
@@ -42,9 +41,9 @@ import {
 	IdValue,
 	MetadataGrid,
 	TimestampValue,
-	accountInputCss,
 } from './account-management-components.tsx'
-const selectCss = getSelectCss()
+import { Input, Select } from '../components/input.tsx'
+import { Checkbox } from '../components/choice-controls.tsx'
 type ActionState =
 	| 'idle'
 	| 'saving-global'
@@ -113,6 +112,33 @@ function summarizeEffectiveSource(flag: AdminFeatureFlag): string {
 	}
 	return `on for ${flag.global.rolloutPercent}% of users${audienceSuffix}`
 }
+const cappedListLimit = 10
+
+function CappedList<Item>(props: {
+	items: Array<Item>
+	render: (item: Item) => ReactNode
+}) {
+	const [showAll, setShowAll] = useState(false)
+	const visible = showAll ? props.items : props.items.slice(0, cappedListLimit)
+	return (
+		<>
+			{visible.map(props.render)}
+			{props.items.length > cappedListLimit ? (
+				<Button
+					type="button"
+					variant="secondary"
+					size="sm"
+					aria-expanded={showAll}
+					onClick={() => setShowAll((value) => !value)}
+					css={{ justifySelf: 'start' }}
+				>
+					{showAll ? 'Show fewer' : `Show all (${props.items.length})`}
+				</Button>
+			) : null}
+		</>
+	)
+}
+
 export function AdminFeatureFlagsPage({
 	payload,
 	currentHref,
@@ -275,9 +301,6 @@ export function AdminFeatureFlagsPage({
 			if (ok) form.reset()
 		})
 	}
-	const primaryButtonCss = getPillButtonCss({ size: 'sm' })
-	const secondaryButtonCss = getGhostButtonCss({ size: 'sm' })
-	const dangerButtonCss = getDangerPillCss({ size: 'sm' })
 	const isMutating = actionState !== 'idle'
 	const registryFlags = featureFlags.filter((flag) => !flag.stale)
 	const staleFlags = featureFlags.filter((flag) => flag.stale)
@@ -298,19 +321,13 @@ export function AdminFeatureFlagsPage({
 					{message}
 				</AccountManagementMessage>
 			) : null}
-			<div css={{ display: 'grid', gap: spacing.lg }}>
+			<Stack gap="lg">
 				{registryFlags.map((flag) => (
 					<section
 						key={`${flag.key}:${flag.global?.updatedAt ?? 'none'}:${flag.global?.audience ?? 'everyone'}:${flag.overrides.length}:${flag.orgOverrides.length}`}
-						css={cardCss}
+						css={[cardCss, stackCss('lg')]}
 					>
-						<div
-							css={{
-								display: 'grid',
-								gap: spacing.sm,
-								marginBottom: spacing.md,
-							}}
-						>
+						<Stack gap="sm">
 							<div
 								css={{
 									display: 'flex',
@@ -338,7 +355,7 @@ export function AdminFeatureFlagsPage({
 							<p css={descriptionCss}>
 								{flag.description ?? 'No description provided.'}
 							</p>
-						</div>
+						</Stack>
 						{flag.successMetric ? (
 							<div
 								data-testid={`success-metric-${flag.key}`}
@@ -346,7 +363,6 @@ export function AdminFeatureFlagsPage({
 									border: `1px solid ${colors.borderSubtle}`,
 									borderRadius: '0.75rem',
 									padding: spacing.md,
-									marginBottom: spacing.lg,
 									display: 'grid',
 									gap: spacing.sm,
 								}}
@@ -437,7 +453,6 @@ export function AdminFeatureFlagsPage({
 								data-testid={`success-metric-notice-${flag.key}`}
 								css={{
 									margin: 0,
-									marginBottom: spacing.lg,
 									padding: spacing.sm,
 									border: `1px solid ${colors.borderSubtle}`,
 									borderRadius: '0.75rem',
@@ -455,7 +470,6 @@ export function AdminFeatureFlagsPage({
 							css={{
 								display: 'grid',
 								gap: spacing.md,
-								marginBottom: spacing.lg,
 							}}
 						>
 							<div
@@ -481,9 +495,8 @@ export function AdminFeatureFlagsPage({
 									}}
 								>
 									<span css={fieldLabelCss}>Enabled</span>
-									<input
+									<Checkbox
 										name="enabled"
-										type="checkbox"
 										defaultChecked={flag.global?.enabled ?? false}
 										disabled={isMutating}
 										css={{
@@ -493,10 +506,8 @@ export function AdminFeatureFlagsPage({
 										}}
 									/>
 								</label>
-								<label css={fieldCss}>
-									<span css={fieldLabelCss}>Rollout %</span>
-									<input
-										data-field-ring
+								<Field label="Rollout %">
+									<Input
 										name="rolloutPercent"
 										type="number"
 										min="0"
@@ -509,33 +520,25 @@ export function AdminFeatureFlagsPage({
 												: String(flag.global.rolloutPercent)
 										}
 										disabled={isMutating}
-										css={accountInputCss}
 									/>
-								</label>
+								</Field>
 								{renderAdminFeatureFlagAudienceField({
 									audience:
 										flag.global?.audience ?? flag.defaultAudience ?? undefined,
 									disabled: isMutating,
 								})}
-								<label css={fieldCss}>
-									<span css={fieldLabelCss}>Note</span>
-									<input
-										data-field-ring
+								<Field label="Note">
+									<Input
 										name="note"
 										type="text"
 										placeholder="Optional operator note"
 										defaultValue={flag.global?.note ?? ''}
 										disabled={isMutating}
-										css={accountInputCss}
 									/>
-								</label>
-								<button
-									type="submit"
-									disabled={isMutating}
-									css={primaryButtonCss}
-								>
+								</Field>
+								<Button type="submit" disabled={isMutating} variant="primary">
 									{actionState === 'saving-global' ? 'Saving…' : 'Save'}
-								</button>
+								</Button>
 							</div>
 							{flag.global ? (
 								<MetadataGrid
@@ -593,40 +596,26 @@ export function AdminFeatureFlagsPage({
 								</p>
 							) : (
 								<div css={{ display: 'grid', gap: spacing.sm }}>
-									{flag.orgOverrides.map((orgOverride) => (
-										<div
-											key={`${flag.key}:org:${orgOverride.slug}`}
-											css={{
-												display: 'flex',
-												justifyContent: 'space-between',
-												gap: spacing.md,
-												flexWrap: 'wrap',
-												alignItems: 'center',
-												border: `1px solid ${colors.borderSubtle}`,
-												borderRadius: '0.75rem',
-												padding: spacing.sm,
-											}}
-										>
-											<div>
-												<strong>
-													{orgOverride.displayName ?? `@${orgOverride.slug}`}
-												</strong>
-												<p
-													css={{
-														margin: 0,
-														color: colors.textMuted,
-														fontSize: typography.fontSize.sm,
-													}}
-												>
-													@{orgOverride.slug}
-													{orgOverride.personal
-														? ' · personal'
-														: ' · team'} ·{' '}
-													{orgOverride.enabled ? 'Forced on' : 'Forced off'} ·
-													updated{' '}
-													{formatNullableTimestamp(orgOverride.updatedAt)}
-												</p>
-												{orgOverride.note ? (
+									<CappedList
+										items={flag.orgOverrides}
+										render={(orgOverride) => (
+											<div
+												key={`${flag.key}:org:${orgOverride.slug}`}
+												css={{
+													display: 'flex',
+													justifyContent: 'space-between',
+													gap: spacing.md,
+													flexWrap: 'wrap',
+													alignItems: 'center',
+													border: `1px solid ${colors.borderSubtle}`,
+													borderRadius: '0.75rem',
+													padding: spacing.sm,
+												}}
+											>
+												<div>
+													<strong>
+														{orgOverride.displayName ?? `@${orgOverride.slug}`}
+													</strong>
 													<p
 														css={{
 															margin: 0,
@@ -634,33 +623,50 @@ export function AdminFeatureFlagsPage({
 															fontSize: typography.fontSize.sm,
 														}}
 													>
-														{orgOverride.note}
+														@{orgOverride.slug}
+														{orgOverride.personal
+															? ' · personal'
+															: ' · team'} ·{' '}
+														{orgOverride.enabled ? 'Forced on' : 'Forced off'} ·
+														updated{' '}
+														{formatNullableTimestamp(orgOverride.updatedAt)}
 													</p>
-												) : null}
+													{orgOverride.note ? (
+														<p
+															css={{
+																margin: 0,
+																color: colors.textMuted,
+																fontSize: typography.fontSize.sm,
+															}}
+														>
+															{orgOverride.note}
+														</p>
+													) : null}
+												</div>
+												<Button
+													type="button"
+													disabled={isMutating}
+													onClick={() =>
+														void submitAdminAction(
+															() =>
+																clearOrgOverrideMutation.mutateAsync({
+																	data: {
+																		key: flag.key,
+																		orgSlug: orgOverride.slug,
+																	},
+																}),
+															`Removed org override for @${orgOverride.slug}.`,
+														)
+													}
+													variant="secondary"
+												>
+													{actionState === 'clearing-org-override'
+														? 'Removing…'
+														: 'Remove'}
+												</Button>
 											</div>
-											<button
-												type="button"
-												disabled={isMutating}
-												onClick={() =>
-													void submitAdminAction(
-														() =>
-															clearOrgOverrideMutation.mutateAsync({
-																data: {
-																	key: flag.key,
-																	orgSlug: orgOverride.slug,
-																},
-															}),
-														`Removed org override for @${orgOverride.slug}.`,
-													)
-												}
-												css={secondaryButtonCss}
-											>
-												{actionState === 'clearing-org-override'
-													? 'Removing…'
-													: 'Remove'}
-											</button>
-										</div>
-									))}
+										)}
+									/>
 								</div>
 							)}
 							<form
@@ -674,59 +680,45 @@ export function AdminFeatureFlagsPage({
 										'minmax(0, 1fr) minmax(0, 8rem) minmax(0, 1fr) auto',
 									gap: spacing.md,
 									alignItems: 'end',
-									marginTop: spacing.md,
 									[mq.mobile]: {
 										gridTemplateColumns: 'minmax(0, 1fr)',
 										alignItems: 'stretch',
 									},
 								}}
 							>
-								<label css={fieldCss}>
-									<span css={fieldLabelCss}>Organization handle</span>
-									<input
-										data-field-ring
+								<Field label="Organization handle">
+									<Input
 										name="orgSlug"
 										type="text"
 										required
 										placeholder="org-handle"
 										disabled={isMutating}
-										css={accountInputCss}
 									/>
-								</label>
-								<label css={fieldCss}>
-									<span css={fieldLabelCss}>State</span>
-									<select
-										data-field-ring
+								</Field>
+								<Field label="State">
+									<Select
 										name="enabled"
 										defaultValue="true"
 										disabled={isMutating}
-										css={selectCss}
 									>
 										<option value="true">On</option>
 										<option value="false">Off</option>
-									</select>
-								</label>
-								<label css={fieldCss}>
-									<span css={fieldLabelCss}>Note</span>
-									<input
-										data-field-ring
+									</Select>
+								</Field>
+								<Field label="Note">
+									<Input
 										name="note"
 										type="text"
 										maxLength={500}
 										placeholder="Why this org has the flag"
 										disabled={isMutating}
-										css={accountInputCss}
 									/>
-								</label>
-								<button
-									type="submit"
-									disabled={isMutating}
-									css={primaryButtonCss}
-								>
+								</Field>
+								<Button type="submit" disabled={isMutating} variant="primary">
 									{actionState === 'saving-org-override'
 										? 'Adding…'
 										: 'Add org override'}
-								</button>
+								</Button>
 							</form>
 						</AccountManagementPanel>
 						<AccountManagementPanel
@@ -739,56 +731,60 @@ export function AdminFeatureFlagsPage({
 								</p>
 							) : (
 								<div css={{ display: 'grid', gap: spacing.sm }}>
-									{flag.overrides.map((override) => (
-										<div
-											key={`${flag.key}:${override.stableUserId}`}
-											css={{
-												display: 'flex',
-												justifyContent: 'space-between',
-												gap: spacing.md,
-												flexWrap: 'wrap',
-												alignItems: 'center',
-												border: `1px solid ${colors.borderSubtle}`,
-												borderRadius: '0.75rem',
-												padding: spacing.sm,
-											}}
-										>
-											<div>
-												<strong>{override.username}</strong>
-												<p
-													css={{
-														margin: 0,
-														color: colors.textMuted,
-														fontSize: typography.fontSize.sm,
-													}}
-												>
-													{override.enabled ? 'Forced on' : 'Forced off'} ·
-													updated {formatNullableTimestamp(override.updatedAt)}
-												</p>
-											</div>
-											<button
-												type="button"
-												disabled={isMutating}
-												onClick={() =>
-													void submitAdminAction(
-														() =>
-															clearOverrideMutation.mutateAsync({
-																data: {
-																	key: flag.key,
-																	stableUserId: override.stableUserId,
-																},
-															}),
-														`Removed override for ${override.username}.`,
-													)
-												}
-												css={secondaryButtonCss}
+									<CappedList
+										items={flag.overrides}
+										render={(override) => (
+											<div
+												key={`${flag.key}:${override.stableUserId}`}
+												css={{
+													display: 'flex',
+													justifyContent: 'space-between',
+													gap: spacing.md,
+													flexWrap: 'wrap',
+													alignItems: 'center',
+													border: `1px solid ${colors.borderSubtle}`,
+													borderRadius: '0.75rem',
+													padding: spacing.sm,
+												}}
 											>
-												{actionState === 'clearing-override'
-													? 'Removing…'
-													: 'Remove'}
-											</button>
-										</div>
-									))}
+												<div>
+													<strong>{override.username}</strong>
+													<p
+														css={{
+															margin: 0,
+															color: colors.textMuted,
+															fontSize: typography.fontSize.sm,
+														}}
+													>
+														{override.enabled ? 'Forced on' : 'Forced off'} ·
+														updated{' '}
+														{formatNullableTimestamp(override.updatedAt)}
+													</p>
+												</div>
+												<Button
+													type="button"
+													disabled={isMutating}
+													onClick={() =>
+														void submitAdminAction(
+															() =>
+																clearOverrideMutation.mutateAsync({
+																	data: {
+																		key: flag.key,
+																		stableUserId: override.stableUserId,
+																	},
+																}),
+															`Removed override for ${override.username}.`,
+														)
+													}
+													variant="secondary"
+												>
+													{actionState === 'clearing-override'
+														? 'Removing…'
+														: 'Remove'}
+												</Button>
+											</div>
+										)}
+									/>
 								</div>
 							)}
 							<form
@@ -799,123 +795,115 @@ export function AdminFeatureFlagsPage({
 									gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 8rem) auto',
 									gap: spacing.md,
 									alignItems: 'end',
-									marginTop: spacing.md,
 									[mq.mobile]: {
 										gridTemplateColumns: 'minmax(0, 1fr)',
 										alignItems: 'stretch',
 									},
 								}}
 							>
-								<label css={fieldCss}>
-									<span css={fieldLabelCss}>Username</span>
-									<input
-										data-field-ring
+								<Field label="Username">
+									<Input
 										name="username"
 										type="text"
 										required
 										placeholder="username"
 										disabled={isMutating}
-										css={accountInputCss}
 									/>
-								</label>
-								<label css={fieldCss}>
-									<span css={fieldLabelCss}>State</span>
-									<select
-										data-field-ring
+								</Field>
+								<Field label="State">
+									<Select
 										name="enabled"
 										defaultValue="true"
 										disabled={isMutating}
-										css={selectCss}
 									>
 										<option value="true">On</option>
 										<option value="false">Off</option>
-									</select>
-								</label>
-								<button
-									type="submit"
-									disabled={isMutating}
-									css={primaryButtonCss}
-								>
+									</Select>
+								</Field>
+								<Button type="submit" disabled={isMutating} variant="primary">
 									{actionState === 'saving-override'
 										? 'Adding…'
 										: 'Add override'}
-								</button>
+								</Button>
 							</form>
 						</AccountManagementPanel>
 					</section>
 				))}
-			</div>
-			{staleFlags.length > 0 ? (
-				<section css={{ ...cardCss, marginTop: spacing.lg }}>
-					<h2
-						css={{
-							fontSize: typography.fontSize.lg,
-							fontWeight: typography.fontWeight.semibold,
-							margin: 0,
-						}}
-					>
-						Stale flags
-					</h2>
-					<p css={descriptionCss}>
-						These keys have database rows but are absent from the code registry.
-					</p>
-					<div css={{ display: 'grid', gap: spacing.md }}>
-						{staleFlags.map((flag) => (
-							<article
-								key={flag.key}
-								css={{
-									border: `1px solid ${colors.borderSubtle}`,
-									borderRadius: '0.75rem',
-									padding: spacing.md,
-									display: 'grid',
-									gap: spacing.md,
-								}}
-							>
-								<div
+				{staleFlags.length > 0 ? (
+					<section css={cardCss}>
+						<h2
+							css={{
+								fontSize: typography.fontSize.lg,
+								fontWeight: typography.fontWeight.semibold,
+								margin: 0,
+							}}
+						>
+							Stale flags
+						</h2>
+						<p css={descriptionCss}>
+							These keys have database rows but are absent from the code
+							registry.
+						</p>
+						<div css={{ display: 'grid', gap: spacing.md }}>
+							{staleFlags.map((flag) => (
+								<article
+									key={flag.key}
 									css={{
-										display: 'flex',
-										justifyContent: 'space-between',
+										border: `1px solid ${colors.borderSubtle}`,
+										borderRadius: '0.75rem',
+										padding: spacing.md,
+										display: 'grid',
 										gap: spacing.md,
-										flexWrap: 'wrap',
-										alignItems: 'center',
 									}}
 								>
-									<div>
-										<code>{flag.key}</code>
-										<p css={{ margin: 0, color: colors.textMuted }}>
-											{summarizeEffectiveSource(flag)}
-											{flag.orgOverrides.length > 0
-												? ` · ${flag.orgOverrides.length} org override(s)`
-												: ''}
-											{flag.overrides.length > 0
-												? ` · ${flag.overrides.length} override(s)`
-												: ''}
-										</p>
-									</div>
-									<button
-										type="button"
-										disabled={isMutating}
-										onClick={() =>
-											void submitAdminAction(
-												() =>
-													deleteStaleMutation.mutateAsync({
-														data: {
-															key: flag.key,
-														},
-													}),
-												`Deleted stale flag ${flag.key}.`,
-											)
-										}
-										css={dangerButtonCss}
+									<div
+										css={{
+											display: 'flex',
+											justifyContent: 'space-between',
+											gap: spacing.md,
+											flexWrap: 'wrap',
+											alignItems: 'center',
+										}}
 									>
-										{actionState === 'deleting-stale' ? 'Deleting…' : 'Delete'}
-									</button>
-								</div>
-							</article>
-						))}
-					</div>
-				</section>
-			) : null}
+										<div>
+											<code>{flag.key}</code>
+											<p css={{ margin: 0, color: colors.textMuted }}>
+												{summarizeEffectiveSource(flag)}
+												{flag.orgOverrides.length > 0
+													? ` · ${flag.orgOverrides.length} org override(s)`
+													: ''}
+												{flag.overrides.length > 0
+													? ` · ${flag.overrides.length} override(s)`
+													: ''}
+											</p>
+										</div>
+										<Button
+											type="button"
+											disabled={isMutating}
+											onClick={() =>
+												void submitAdminAction(
+													() =>
+														deleteStaleMutation.mutateAsync({
+															data: {
+																key: flag.key,
+															},
+														}),
+													`Deleted stale flag ${flag.key}.`,
+												)
+											}
+											variant="danger"
+										>
+											{actionState === 'deleting-stale'
+												? 'Deleting…'
+												: 'Delete'}
+										</Button>
+									</div>
+								</article>
+							))}
+						</div>
+					</section>
+				) : null}
+			</Stack>
 		</AccountManagementShell>
 	)
 }

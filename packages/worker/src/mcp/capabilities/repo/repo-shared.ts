@@ -2,6 +2,10 @@ import { z } from 'zod'
 import { repoCheckKinds } from '#worker/repo/checks.ts'
 import { credentialNeedChangeSchema } from '#mcp/capabilities/packages/shared.ts'
 import {
+	heldForApprovalStatusDescription,
+	heldForApprovalStatusShape,
+} from '#mcp/capabilities/packages/held-for-approval-publish-status.ts'
+import {
 	packageIdLookupDescription,
 	packageKodyIdRequiredInput,
 } from '#worker/package-registry/package-name.ts'
@@ -654,6 +658,15 @@ export const repoPublishSessionOutputSchema = z.discriminatedUnion('status', [
 		package_shaped: z.boolean().optional(),
 		notice: z.string().nullable().optional(),
 	}),
+	z
+		.object({
+			status: z.literal('held_for_approval'),
+			session_id: z.string(),
+			published_commit: z.null(),
+			...heldForApprovalStatusShape,
+			notice: z.string().nullable().optional(),
+		})
+		.describe(heldForApprovalStatusDescription),
 	z.object({
 		status: z.literal('checks_outdated'),
 		session_id: z.string(),

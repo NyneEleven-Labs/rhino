@@ -1,4 +1,5 @@
 import { approvedCommitCache } from './approved-commit-cache.ts'
+import { releaseHeldServingCommit } from './serving-commit-advance.ts'
 import { optionalOrgAuditWriter } from '#worker/orgs/org-audit.ts'
 import type { OwnerId } from '@kody-internal/shared/owner-person-ids.ts'
 import {
@@ -36,6 +37,7 @@ import {
 	type PackageApprovalRequest,
 } from './approval-requests-repo.ts'
 import { enqueueWentPublicApproval } from './went-public-approval.ts'
+import { PackageAppProfileGrantsMissingError } from '#worker/package-runtime/package-app-profile.ts'
 
 export type CapabilityApprovalSummary = {
 	capabilitySet: CapabilitySet
@@ -169,6 +171,29 @@ export async function approvePackageCapabilitySet(input: {
 		)
 	}
 
+	// Keyed on recorded grant needs for the published commit, not on the
+	// serving release, so a held release that adds an app is covered too.
+	const { applyApprovedPackageAppProfileGrants } =
+		await import('#worker/package-runtime/package-app-profile-publish.ts')
+	const applied = await applyApprovedPackageAppProfileGrants({
+		env: input.env,
+		orgId: input.ownerUserId,
+		packageId: input.savedPackage.id,
+		commit: summary.publishedCommit,
+		approvedByUserId: input.actorUserId,
+	})
+	if (applied.status === 'missing') {
+		throw new CapabilityApprovalError(
+			new PackageAppProfileGrantsMissingError({ missing: applied.missing })
+				.message,
+		)
+	}
+	if (applied.status === 'unavailable') {
+		throw new CapabilityApprovalError(
+			"This app's publisher can no longer act for it, so its access cannot be approved. Publish it again as the person the app should act as, then approve.",
+		)
+	}
+
 	const existing = await findPackageCapabilityApprovalByFingerprint(
 		input.env.APP_DB,
 		{
@@ -235,6 +260,13 @@ export async function approvePackageCapabilitySet(input: {
 		throw new CapabilityApprovalError('Could not record capability approval.')
 	}
 	approvedCommitCache.delete(input.savedPackage.id)
+	// Approving a held republish moves everyone to it now.
+	await releaseHeldServingCommit({
+		env: input.env,
+		sourceId: input.savedPackage.sourceId,
+		userId: input.ownerUserId,
+		actorUserId: input.actorUserId,
+	})
 
 	// Going public pauses on the shared approval queue (`went_public`). The
 	// owner Approves that request to flip internet-visible. Re-approving an
@@ -302,6 +334,15 @@ export async function clearInternetVisible(input: {
 			userId: input.actorUserId ?? null,
 		}),
 	})
+	// Only internet-visible apps hold a republish for approval.
+	if (changed) {
+		await releaseHeldServingCommit({
+			env: input.env,
+			sourceId: live.sourceId,
+			userId: live.userId,
+			actorUserId: input.actorUserId,
+		})
+	}
 	// Package missing → false. Already-off with a superseded pending → true so
 	// MCP/settings can cancel a went_public without requiring the flag on.
 	return changed || pending != null

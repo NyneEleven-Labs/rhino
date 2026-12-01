@@ -15,7 +15,6 @@ import {
 	formatCliErrorJson,
 	packagePublishParams,
 	resolvePackagePublishTarget,
-	parseApiParamsJson,
 	positionalModuleFile,
 	resolveApiToken,
 	resolveCommand,
@@ -135,7 +134,7 @@ test('packagePublishParams maps positional UUID vs kody_id; --params wins', () =
 	assert.deepEqual(
 		packagePublishParams({
 			positional: '@acme/pkg',
-			paramsJson: '{"kody_id":"@other/x","allow_force":true}',
+			params: { kody_id: '@other/x', allow_force: true },
 		}),
 		{ kody_id: '@other/x', allow_force: true },
 	)
@@ -292,14 +291,6 @@ test('runCli --json prints sent:false on connect-phase Open API failures', async
 	assert.equal(body.error, true)
 	assert.equal(body.sent, false)
 	assert.match(body.message, /The request was not sent/)
-})
-
-test('parseApiParamsJson requires a flat object', () => {
-	assert.deepEqual(parseApiParamsJson(undefined), {})
-	assert.deepEqual(parseApiParamsJson('{"query":"email"}'), { query: 'email' })
-	assert.throws(() => parseApiParamsJson('['), /valid JSON/)
-	assert.throws(() => parseApiParamsJson('[]'), /JSON object/)
-	assert.throws(() => parseApiParamsJson('"x"'), /JSON object/)
 })
 
 test('resolveCommand parses execute --local flags', () => {
@@ -705,6 +696,18 @@ test('--org selects an org for org-scoped commands and rejects a blank slug', as
 			})
 			assert.equal(wrongCommand, 1)
 			assert.match(stderr, /`--org` is not used with `kody install`/)
+
+			for (const command of ['secret', 'run']) {
+				stderr = ''
+				const orgScoped = await runCli([command, '--org', 'acme'], {
+					stderr: (text) => {
+						stderr += text
+					},
+				})
+				assert.equal(orgScoped, 1)
+				assert.doesNotMatch(stderr, /is not used with/)
+				assert.match(stderr, new RegExp(`Usage: kody ${command}`))
+			}
 		})
 	} finally {
 		if (previousMcpUrl === undefined) delete process.env.KODY_MCP_URL
@@ -1180,7 +1183,7 @@ test('buildExecuteToolArgs mints invoke into code and keeps params', () => {
 	assert.deepEqual(
 		buildExecuteToolArgs({
 			invoke: '@acme/skills#skill-get',
-			paramsJson: '{"name":"demo"}',
+			params: { name: 'demo' },
 			conversationId: 'conv-1',
 		}),
 		{

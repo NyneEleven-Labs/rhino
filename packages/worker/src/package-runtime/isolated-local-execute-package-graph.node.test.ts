@@ -1,3 +1,4 @@
+import { serialize } from 'node:v8'
 import { ownerIdFromStored } from '@kody-internal/shared/owner-person-ids.ts'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { createMemoryKvNamespace } from '#worker/test-support/memory-kv.ts'
@@ -5,6 +6,9 @@ import { durableObjectIsolateMemoryResetMessage } from '#worker/sentry-options.t
 import type * as LocalExecutePackageGraphModule from './local-execute-package-graph.ts'
 import type * as PackageImportResolutionModule from './package-import-resolution.ts'
 import {
+	assertPackageGraphWithinServedLimit,
+	measurePackageGraphModules,
+	maxServedGraphBytes,
 	runIsolatedLocalExecutePackageGraphBuild,
 	serveLocalExecutePackageGraph,
 	type IsolatedLocalExecutePackageGraphRequest,
@@ -22,6 +26,9 @@ const mocks = vi.hoisted(() => ({
 	listArtifacts: vi.fn(),
 }))
 
+vi.mock('#worker/package-app-public-url.ts', () => ({
+	resolvePackageAppRunLocations: async () => ({}),
+}))
 vi.mock('./local-execute-package-graph.ts', async () => {
 	const actual = await vi.importActual<typeof LocalExecutePackageGraphModule>(
 		'./local-execute-package-graph.ts',
@@ -112,9 +119,22 @@ function importsIn(code: string) {
 	return [...code.matchAll(/from '(kody:@[^']+)'/g)].map((match) => match[1]!)
 }
 
+const rpcValueLimitBytes = 32 * 1024 * 1024
+
+/** Durable Object RPC structured-clones each value and refuses one over 32 MiB. */
+function crossRpc<T>(value: T): T {
+	const size = serialize(value).byteLength
+	if (size > rpcValueLimitBytes) {
+		throw new Error(
+			`Serialized RPC arguments or return values are limited to 32MiB, but the size of this value was: ${size} bytes.`,
+		)
+	}
+	return structuredClone(value)
+}
+
 /**
- * `REPO_SESSION` stand-in: every `get` is a separate isolate whose input
- * crosses a structured-clone boundary like Durable Object RPC.
+ * `REPO_SESSION` stand-in: every `get` is a separate isolate whose input and
+ * result cross a structured-clone boundary like Durable Object RPC.
  */
 function createEnv(
 	isolate?: (
@@ -138,16 +158,27 @@ function createEnv(
 					async buildIsolatedLocalExecutePackageGraph(
 						input: IsolatedLocalExecutePackageGraphRequest,
 					) {
-						const cloned = structuredClone(input)
-						return isolate
-							? await isolate(cloned)
-							: await runIsolatedLocalExecutePackageGraphBuild(env, cloned)
+						const cloned = crossRpc(input)
+						return crossRpc(
+							isolate
+								? await isolate(cloned)
+								: await runIsolatedLocalExecutePackageGraphBuild(
+										isolateEnv,
+										cloned,
+									),
+						)
 					},
 				}
 			},
 		},
 	} as unknown as Env
-	return { env, store, isolateNames }
+	// The builder runs elsewhere, with its own view of KV.
+	const isolateKv = createMemoryKvNamespace()
+	const isolateEnv = {
+		...env,
+		BUNDLE_ARTIFACTS_KV: isolateKv.kv,
+	} as unknown as Env
+	return { env, store, isolateStore: isolateKv.store, isolateNames }
 }
 
 function serve(env: Env, code: string, actorUserId: string | null = 'actor-1') {
@@ -210,14 +241,16 @@ export default async () => hub()`
 
 test('a cache hit serves the stored graph without rebuilding it', async () => {
 	addPackage('@acme/hub')
-	const { env, store, isolateNames } = createEnv()
+	const { env, store, isolateStore, isolateNames } = createEnv()
 
 	const first = await serve(env, hubCode, 'actor-1')
 	const second = await serve(env, hubCode, 'actor-2')
 
 	expect(mocks.buildUnsigned).toHaveBeenCalledTimes(1)
 	expect(isolateNames).toHaveLength(1)
+	// Stored where the next request reads it, not from the builder.
 	expect(store.size).toBe(1)
+	expect(isolateStore.size).toBe(0)
 	expect(second.modules).toEqual(
 		first.modules.map((module) =>
 			module.name === runtimeModulePath
@@ -364,6 +397,106 @@ test('a graph larger than the KV value limit is cached compressed and served on 
 	)
 	expect(store.size).toBe(1)
 	expect(mocks.buildUnsigned).toHaveBeenCalledTimes(1)
+})
+
+test('a graph whose module text clones past the 32 MiB RPC cap is served and cached', async () => {
+	addPackage('@acme/hub')
+	// One non-Latin-1 character makes a string two bytes per character when
+	// cloned, so this ~20 MiB of module text clones to ~40 MiB.
+	const dependency = `export const label = "\u2713";\n${'export const row = "dependency module text";\n'.repeat(
+		Math.ceil((20 * 1024 * 1024) / 45),
+	)}`
+	mocks.buildUnsigned.mockImplementation(async (input: { code: string }) => {
+		const graph = unsignedGraphFor(importsIn(input.code))
+		graph.modules.push({
+			name: '.__kody_packages__/pkg-hub/.__published_bundle__/run/dep.js',
+			esModule: dependency,
+		})
+		return graph
+	})
+	// Returned as a plain object, this graph would fail like production did.
+	expect(() => crossRpc({ esModule: dependency })).toThrow(/limited to 32MiB/)
+	const { env, store } = createEnv()
+
+	const first = await serve(env, hubCode)
+	const second = await serve(env, hubCode)
+
+	for (const graph of [first, second]) {
+		expect(
+			graph.modules.find((module) => module.name.endsWith('/run/dep.js'))
+				?.esModule,
+		).toBe(dependency)
+	}
+	expect(mocks.buildUnsigned).toHaveBeenCalledTimes(1)
+	expect(store.size).toBe(1)
+})
+
+test('a graph over the served limit fails with a typed error that names its size and largest modules', async () => {
+	addPackage('@acme/hub')
+	// Four exports of one package, each carrying a ~9.5 MB bundle: ~38 MB.
+	const exportsImported = ['alpha', 'beta', 'gamma', 'delta']
+	const bundleFor = (name: string) =>
+		`export const name = ${JSON.stringify(name)};\n${'export const row = "bundled dependency text";\n'.repeat(
+			Math.ceil((9.5 * 1000 * 1000) / 47),
+		)}`
+	mocks.buildUnsigned.mockImplementation(async (input: { code: string }) => {
+		const graph = unsignedGraphFor(importsIn(input.code))
+		graph.modules = exportsImported.map((name) => ({
+			name: `.__kody_packages__/pkg-hub/.__published_bundle__/${name}/index.js`,
+			esModule: bundleFor(name),
+		}))
+		return graph
+	})
+	const { env, store } = createEnv()
+	const code = `${exportsImported
+		.map((name) => `import ${name} from 'kody:@acme/hub/${name}'`)
+		.join('\n')}
+export default async () => [${exportsImported.join(', ')}]`
+
+	const error = (await serve(env, code).catch(
+		(caught: unknown) => caught,
+	)) as LocalExecutePackageGraphError
+
+	expect(error).toBeInstanceOf(LocalExecutePackageGraphError)
+	expect(error.code).toBe('package_graph_too_large')
+	expect(error.message).toContain('@acme/hub')
+	expect(error.message).toContain('35.5 MiB of module text')
+	expect(error.message).toContain('(32.0 MiB of module text, 30.0 MiB gzipped)')
+	expect(error.message).toContain(
+		'.__kody_packages__/pkg-hub/.__published_bundle__/alpha/index.js (8.9 MiB)',
+	)
+	expect(error.message).not.toContain('\u2014')
+	expect(error.details).toEqual({
+		byteSize: expect.any(Number),
+		limitBytes: maxServedGraphBytes,
+		gzippedLimitBytes: 30 * 1024 * 1024,
+		largestModules: expect.arrayContaining(
+			exportsImported.map((name) => ({
+				name: `.__kody_packages__/pkg-hub/.__published_bundle__/${name}/index.js`,
+				byteSize: expect.any(Number),
+			})),
+		),
+	})
+	expect(error.details?.byteSize).toBeGreaterThan(maxServedGraphBytes)
+	expect(store.size).toBe(0)
+})
+
+test('a graph whose gzipped bytes would not fit one RPC value fails with the size error', () => {
+	addPackage('@acme/hub')
+	const graph = unsignedGraphFor(['kody:@acme/hub/run'])
+	const sizes = measurePackageGraphModules(graph)
+
+	expect(() =>
+		assertPackageGraphWithinServedLimit(graph, sizes, 30 * 1024 * 1024),
+	).not.toThrow()
+	expect(() =>
+		assertPackageGraphWithinServedLimit(graph, sizes, 31 * 1024 * 1024),
+	).toThrow(
+		expect.objectContaining({
+			code: 'package_graph_too_large',
+			details: expect.objectContaining({ gzippedByteSize: 31 * 1024 * 1024 }),
+		}),
+	)
 })
 
 test('a graph that resolved packages beyond its keyed imports is not cached', async () => {

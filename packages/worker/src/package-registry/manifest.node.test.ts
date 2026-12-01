@@ -1,3 +1,4 @@
+import { loadModuleSourceParser } from '#worker/module-source.ts'
 import { expect, test } from 'vitest'
 import {
 	buildPackageSearchProjection,
@@ -12,7 +13,46 @@ import {
 import {
 	assertKodyDescriptionLength,
 	KODY_DESCRIPTION_MAX_LENGTH,
+	packageWebhookDefinitionSchema,
 } from './types.ts'
+
+const parser = await loadModuleSourceParser()
+
+test('Standard Webhooks requires all replay headers and the fixed symmetric scheme', () => {
+	const webhook = {
+		name: 'incoming',
+		export: './incoming',
+		verification: {
+			type: 'hmac-sha256',
+			header: 'webhook-signature',
+			encoding: 'base64',
+			secretName: 'signing-key',
+			profile: 'standard-webhooks',
+		},
+		replay: {
+			deliveryIdHeader: 'webhook-id',
+			timestampHeader: 'webhook-timestamp',
+			timestampFormat: 'unix-seconds',
+		},
+	}
+	expect(packageWebhookDefinitionSchema.safeParse(webhook).success).toBe(true)
+	expect(
+		packageWebhookDefinitionSchema.safeParse({ ...webhook, replay: undefined })
+			.success,
+	).toBe(false)
+	for (const change of [
+		{ deliveryIdHeader: 'Webhook-Signature' },
+		{ toleranceSeconds: 301 },
+		{ timestampFormat: 'unix-millis' },
+	]) {
+		expect(
+			packageWebhookDefinitionSchema.safeParse({
+				...webhook,
+				replay: { ...webhook.replay, ...change },
+			}).success,
+		).toBe(false)
+	}
+})
 
 function parse(
 	name: string,
@@ -89,6 +129,34 @@ const messageIdSchema = {
 	required: ['messageId'],
 	additionalProperties: false,
 }
+
+test('kody.app.desktop declares an install icon and a menu-bar page inside the app', () => {
+	const manifest = parse('@kentcdodds/weather', {
+		app: {
+			entry: './src/app.ts',
+			desktop: {
+				icon: '/icons/icon-512.png',
+				menuBar: { path: '/menubar', tooltip: 'Weather now' },
+			},
+		},
+	})
+	expect(manifest.kody.app?.desktop).toEqual({
+		icon: '/icons/icon-512.png',
+		menuBar: { path: '/menubar', tooltip: 'Weather now' },
+	})
+	for (const desktop of [
+		{ icon: 'https://evil.example/icon.png' },
+		{ icon: '//evil.example/icon.png' },
+		{ menuBar: { path: 'menubar' } },
+		{ menuBar: { path: '/menubar', size: '360x480' } },
+		{ window: true },
+	])
+		expect(() =>
+			parse('@kentcdodds/weather', {
+				app: { entry: './src/app.ts', desktop },
+			}),
+		).toThrow()
+})
 
 test('parseAuthoredPackageJson accepts kody.app.client and kody.app.assets next to the Worker entry', () => {
 	const manifest = parse('@kentcdodds/browser-app', {
@@ -829,9 +897,10 @@ test('buildPackageSearchProjection extracts export metadata, referenced types, a
 			},
 		),
 		{
-			'src/index.ts':
-				'export const ignored = "types file should be preferred for metadata"',
-			'src/index.d.ts': `/**
+			files: {
+				'src/index.ts':
+					'export const ignored = "types file should be preferred for metadata"',
+				'src/index.d.ts': `/**
  * Look up the forecast for a city.
  */
 export declare function forecast(city: string): Promise<string>
@@ -841,6 +910,8 @@ export declare function forecast(city: string): Promise<string>
  */
 export declare const celsiusToFahrenheit: (value: number) => number
 `,
+			},
+			parser,
 		},
 	)
 
@@ -884,7 +955,8 @@ export declare const celsiusToFahrenheit: (value: number) => number
 			},
 		),
 		{
-			'src/launch-cursor-cloud-agent.d.ts': `type LaunchCursorCloudAgentInput = {
+			files: {
+				'src/launch-cursor-cloud-agent.d.ts': `type LaunchCursorCloudAgentInput = {
 	prompt: string
 	repository: RepositoryTarget
 	mode?: LaunchMode
@@ -911,6 +983,8 @@ type UnrelatedLocalType = {
  */
 export declare function launch(input: LaunchCursorCloudAgentInput): Promise<Response>
 `,
+			},
+			parser,
 		},
 	)
 
@@ -960,7 +1034,8 @@ export declare function launch(input: LaunchCursorCloudAgentInput): Promise<Resp
 			},
 		),
 		{
-			'src/index.ts': `type GenericBound = {
+			files: {
+				'src/index.ts': `type GenericBound = {
 	value: string
 }
 
@@ -984,6 +1059,8 @@ export const format = (value: string): string => value.trim()
 
 export const genericFormat = <T extends GenericBound>(input: T): string => input.value
 `,
+			},
+			parser,
 		},
 	)
 
@@ -1015,7 +1092,8 @@ export const genericFormat = <T extends GenericBound>(input: T): string => input
 			},
 		),
 		{
-			'src/index.ts': `type HugeInput = {
+			files: {
+				'src/index.ts': `type HugeInput = {
 ${oversizedFields}
 }
 
@@ -1027,6 +1105,8 @@ export function run(huge: HugeInput, small: SmallInput): string {
 	return small.value
 }
 `,
+			},
+			parser,
 		},
 	)
 	expect(
@@ -1080,13 +1160,14 @@ test('buildPackageSearchProjection follows local default-export bindings and one
 					},
 				},
 			),
-			files,
+			{ files: files, parser },
 		).exports[0]
 
 	const spotifyExport = project(
 		{
 			'src/search.ts': `import type { SearchParams } from '../lib/export-types.ts'
 import { searchCatalog } from '../lib/search-catalog.ts'
+import { loadModuleSourceParser } from '#worker/module-source.ts'
 
 /**
  * Search the Spotify catalog.
@@ -1230,4 +1311,27 @@ test('parseAuthoredPackageJson treats a missing exports field as no exports', ()
 	expect(() => parse('@acme/board', {}, { exports: null })).toThrow(
 		/Invalid package.json/,
 	)
+})
+
+test('parseAuthoredPackageJson authoring refuses leaves that break the per-app host label', () => {
+	expect(() => parse('@kentcdodds/xn')).toThrow(/reads as an internationalized/)
+	expect(parse('@kentcdodds/xn', {}, { mode: 'published' }).kody.id).toBe('xn')
+	expect(
+		parse('@kentcdodds/ai', { app: { entry: './src/app.ts' } }).kody.id,
+	).toBe('ai')
+
+	// 49 + 2 + 12 = 63 fits; one more character does not.
+	const fits = 'a'.repeat(49)
+	const tooLong = 'a'.repeat(50)
+	const app = { app: { entry: './src/app.ts' } }
+	expect(parse(`@twelve-chars/${fits}`, app).kody.id).toBe(fits)
+	expect(() => parse(`@twelve-chars/${tooLong}`, app)).toThrow(
+		/is 64 characters, over the 63 character limit.*at most 49 characters/,
+	)
+	// The limit only applies to packages that serve an app, and never to a
+	// published snapshot.
+	expect(parse(`@twelve-chars/${tooLong}`).kody.id).toBe(tooLong)
+	expect(
+		parse(`@twelve-chars/${tooLong}`, app, { mode: 'published' }).kody.id,
+	).toBe(tooLong)
 })

@@ -50,6 +50,7 @@ export function credentialSummary(entry: CapabilityEntry) {
  * Set when a need still declares the deprecated
  * `ownerCredentialForVisitors` flag, a legacy alias for supplier
  * `publisher`: apps already use the publisher's credentials for every visitor.
+ * Remove when: no published package declares `ownerCredentialForVisitors`.
  */
 export function credentialVisitorsNote(entry: CapabilityEntry) {
 	if (!entry.ownerCredentialForVisitors) return null
@@ -199,8 +200,10 @@ export function selfPublishReasonText(
 			return 'A dependency was published again since this package was. Publish this package again.'
 		case 'not_audited':
 			return 'No passing security audit is recorded for this version.'
-		case 'audit_concerns':
-			return 'The security audit for this version raised concerns.'
+		case 'audit_not_passed':
+			return reason.verdict === 'do_not_approve'
+				? 'The security audit for this version says do not approve.'
+				: 'The security audit for this version says fix first.'
 		case 'not_permitted':
 			return 'You do not have permission to publish this package.'
 		default:

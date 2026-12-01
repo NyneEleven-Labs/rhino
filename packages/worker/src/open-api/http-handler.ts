@@ -1,4 +1,14 @@
 import {
+	handleLocalExecutePackageWasmRoute,
+	isLocalExecutePackageWasmRoute,
+} from './local-execute-package-wasm-route.ts'
+import { readClientCapabilities } from './client-capabilities.ts'
+import {
+	formatServerTimingHeader,
+	pushServerTiming,
+	type ServerTimingEntry,
+} from '#worker/server-timing.ts'
+import {
 	guestClaimCapabilityName,
 	guestClaimFinishCapabilityName,
 	guestPhase,
@@ -11,6 +21,7 @@ import {
 	withAccountWriteLease,
 } from '#worker/account/deletion-state.ts'
 import { getStaticRegistry } from '#mcp/capabilities/registry.ts'
+import { isReadOnlyStorageSqlQuery } from '#worker/storage-runner.ts'
 import { redeemCliCredentialBootstrap } from '#worker/api-tokens/cli-credential-bootstrap.ts'
 import {
 	recordUsage,
@@ -56,21 +67,70 @@ import {
 	runCapabilityProxyGatewayFetchStream,
 } from './capability-proxy-gateway-fetch-stream.ts'
 import { parseNativeInput } from './native-operation-helpers.ts'
+import { nativeApiOperationDefinitions } from './native-operations.ts'
+import {
+	assertNativeOutputMatchesSchema,
+	shouldCheckNativeOutput,
+} from './native-output-check.ts'
 import {
 	apiOperationUsesQueryInputs,
 	isCapabilityProxyGatewayFetchOperation,
 	matchApiRoute,
 	type ApiOperation,
 } from './operations.ts'
+import { maxApiRequestBodyBytes } from './api-body-limits.ts'
+import { reportApiServerError } from './report-server-error.ts'
 import {
-	maxApiRequestBodyBytes,
 	mergeApiParams,
 	readJsonBody,
 	readQueryParams,
 } from './request-params.ts'
 import { bootstrapRedeemInputSchema } from './token-operations.ts'
+import { isolateMemoByKey } from '#worker/isolate-memo.ts'
 
 export const openApiDocumentPath = '/openapi.json'
+
+const readOnlyPackageHostToolNames = new Set([
+	'packageStorageGet',
+	'packageStorageList',
+	'packageSecretGet',
+	'packageSecretHas',
+])
+
+function isReadOnlyCapabilityProxyCall(
+	operationId: string,
+	params: Record<string, unknown>,
+	staticRegistry: Awaited<ReturnType<typeof getStaticRegistry>>,
+): boolean {
+	if (operationId !== 'capabilityProxyCall') return false
+	const path = params.path
+	if (!Array.isArray(path) || path.length !== 2 || path[0] !== 'kody') {
+		return false
+	}
+	const name = path[1]
+	if (typeof name !== 'string') return false
+	if (readOnlyPackageHostToolNames.has(name)) return true
+	if (name === 'packageStorageSql') {
+		const args = params.args
+		const first =
+			Array.isArray(args) && args[0] && typeof args[0] === 'object'
+				? (args[0] as { query?: unknown })
+				: null
+		return (
+			first !== null &&
+			typeof first.query === 'string' &&
+			isReadOnlyStorageSqlQuery(first.query)
+		)
+	}
+	const capability = Object.hasOwn(staticRegistry.capabilityMap, name)
+		? staticRegistry.capabilityMap[name]
+		: undefined
+	if (capability?.readOnly !== true) return false
+	return !operationNeedsAccountWriteLease({
+		readOnly: true,
+		permission: capability.orgPermission,
+	})
+}
 
 function operationNeedsAccountWriteLease(resolved: {
 	readOnly: boolean
@@ -93,23 +153,12 @@ function operationNeedsAccountWriteLease(resolved: {
  * the SHA-256 of the body, so clients revalidate by content rather than by
  * age. Built once per isolate per origin, like the document itself.
  */
-const openApiResponseMemo = new Map<
-	string,
-	Promise<{ text: string; etag: string }>
->()
-
-function openApiResponseBody(serverUrl: string) {
-	let memo = openApiResponseMemo.get(serverUrl)
-	if (!memo) {
-		memo = buildOpenApiDocument({ serverUrl }).then(async (document) => {
-			const text = JSON.stringify(document)
-			return { text, etag: `"${await sha256Hex(text)}"` }
-		})
-		memo.catch(() => openApiResponseMemo.delete(serverUrl))
-		openApiResponseMemo.set(serverUrl, memo)
-	}
-	return memo
-}
+const openApiResponseBody = isolateMemoByKey((serverUrl) =>
+	buildOpenApiDocument({ serverUrl }).then(async (document) => {
+		const text = JSON.stringify(document)
+		return { text, etag: `"${await sha256Hex(text)}"` }
+	}),
+)
 
 async function sha256Hex(text: string) {
 	const digest = await crypto.subtle.digest(
@@ -173,13 +222,14 @@ async function readOperationParams(input: {
 			readQueryParams(input.url.searchParams, input.inputSchema),
 		)
 	}
-	const body = await readJsonBody(input.request)
+	const maxBytes = maxApiRequestBodyBytes
+	const body = await readJsonBody(input.request, maxBytes)
 	switch (body.kind) {
 		case 'too_large':
 			throw new ApiError({
 				status: 413,
 				code: 'payload_too_large',
-				message: `Request body is ${body.byteLength} bytes; the maximum is ${maxApiRequestBodyBytes} bytes.`,
+				message: `Request body is ${body.byteLength} bytes; the maximum is ${maxBytes} bytes.`,
 			})
 		case 'unsupported_media_type':
 			throw new ApiError({
@@ -272,7 +322,17 @@ async function handleOperation(input: {
 				{ waitUntil: input.waitUntil },
 			),
 		)
-		return json({ ...redeemed.token, login_org: redeemed.loginOrg })
+		const result = { ...redeemed.token, login_org: redeemed.loginOrg }
+		if (shouldCheckNativeOutput(input.env)) {
+			assertNativeOutputMatchesSchema({
+				operationId: matchedOperation.operationId,
+				outputSchema:
+					nativeApiOperationDefinitions.cliCredentialBootstrapRedeem
+						.outputSchema,
+				result,
+			})
+		}
+		return json(result)
 	}
 
 	function recordCapabilityProxyObservation(observation: {
@@ -301,16 +361,22 @@ async function handleOperation(input: {
 		)
 	}
 
+	// Phases on the response, so a slow call shows where its time went.
+	const serverTiming: Array<ServerTimingEntry> = []
 	let ctx
 	try {
-		ctx = await authenticateApiRequest({
-			...input,
-			// CLI `kody login` OAuth is accepted on local-execute routes (older
-			// CLIs) and on POST /v1/tokens/device (mint a device kody_at_).
-			// Other Open API ops stay `kody_at_`-only (ADR 0053/0055).
-			allowMcpOauth: operationAllowsCliOauth(matchedOperation),
-			allowExecutionContextLease: isCapabilityProxyOperation(matchedOperation),
-		})
+		ctx = await pushServerTiming(serverTiming, 'auth', () =>
+			authenticateApiRequest({
+				...input,
+				// CLI `kody login` OAuth is accepted on local-execute routes (older
+				// CLIs) and on POST /v1/tokens/device (mint a device kody_at_).
+				// Other Open API ops stay `kody_at_`-only (ADR 0053/0055).
+				allowMcpOauth: operationAllowsCliOauth(matchedOperation),
+				allowExecutionContextLease:
+					isCapabilityProxyOperation(matchedOperation),
+				serverTiming,
+			}),
+		)
 	} catch (error) {
 		const apiError = toApiError(error)
 		if (apiError instanceof ApiError && apiError.meteringUserId) {
@@ -322,19 +388,21 @@ async function handleOperation(input: {
 		throw error
 	}
 	if (input.loopbackExports) ctx.loopbackExports = input.loopbackExports
+	ctx.serverTiming = serverTiming
 	ctx.clientIp = getRequestIp(input.request)
-	const resolved = resolveApiOperation(
-		matchedOperation,
-		await getStaticRegistry(),
-	)
+	ctx.clientCapabilities = readClientCapabilities(input.request.headers)
+	const staticRegistry = await getStaticRegistry()
+	const resolved = resolveApiOperation(matchedOperation, staticRegistry)
 	// Authorize before param parse so under-scoped tokens get 403
 	// insufficient_scope instead of 400 parse errors. CapabilityProxy
 	// preflight failures meter here (one event); invoke still meters the hop
 	// after params are accepted.
 	try {
-		await authorizeSurface(
-			{ env: ctx.env, request: ctx.callerContext.request },
-			resolved.permission,
+		await pushServerTiming(serverTiming, 'authorize', () =>
+			authorizeSurface(
+				{ env: ctx.env, request: ctx.callerContext.request },
+				resolved.permission,
+			),
 		)
 	} catch (error) {
 		const apiError = toApiError(error)
@@ -384,26 +452,44 @@ async function handleOperation(input: {
 	})
 	const userId = personalOrgIdForPerson(ctx.callerContext.user)
 	const run = () =>
-		invokeApiOperation({
-			operationId: matchedOperation.operationId,
-			params,
-			ctx,
+		pushServerTiming(serverTiming, 'operation', () =>
+			invokeApiOperation({
+				operationId: matchedOperation.operationId,
+				params,
+				ctx,
+			}),
+		)
+	const respond = (result: unknown) =>
+		json(result, {
+			headers: {
+				...deprecatedForwardHeaders(matchedOperation),
+				'Server-Timing': formatServerTimingHeader(serverTiming),
+			},
 		})
-	const deprecationHeaders = deprecatedForwardHeaders(matchedOperation)
-	const responseInit = deprecationHeaders ? { headers: deprecationHeaders } : {}
-	const writes = operationNeedsAccountWriteLease(resolved)
+	const writes =
+		operationNeedsAccountWriteLease(resolved) &&
+		!isReadOnlyCapabilityProxyCall(
+			matchedOperation.operationId,
+			params,
+			staticRegistry,
+		)
 	if (!writes) {
-		await assertAccountWritableDb(input.env.APP_DB, userId)
-		return json(await run(), responseInit)
+		await pushServerTiming(serverTiming, 'accountState', () =>
+			assertAccountWritableDb(input.env.APP_DB, userId),
+		)
+		return respond(await run())
 	}
-	const result = await withAccountWriteLease({
-		db: input.env.APP_DB,
-		stableUserId: userId,
-		holder: `api:${matchedOperation.operationId}`,
-		env: input.env,
-		write: run,
-	})
-	return json(result, responseInit)
+	return respond(
+		await pushServerTiming(serverTiming, 'write_lease', () =>
+			withAccountWriteLease({
+				db: input.env.APP_DB,
+				stableUserId: userId,
+				holder: `api:${matchedOperation.operationId}`,
+				env: input.env,
+				write: run,
+			}),
+		),
+	)
 }
 
 async function handleCapabilityProxyGatewayFetchStream(input: {
@@ -443,9 +529,12 @@ async function handleCapabilityProxyGatewayFetchStream(input: {
 	} catch (error) {
 		const apiError = toApiError(error)
 		failureCode = apiError.code
-		if (apiError.status >= 500 && !(error instanceof ApiError)) {
-			console.error('open-api-operation-failed', input.operationId, error)
-		}
+		reportApiServerError({
+			label: 'open-api-operation-failed',
+			apiError,
+			error,
+			operationId: input.operationId,
+		})
 		// Marks Kody's own error so the CLI never mistakes an upstream JSON
 		// error response for a gateway failure.
 		apiError.headers[gatewayFetchErrorHeaderName] = apiError.code
@@ -517,12 +606,18 @@ export async function handleOpenApiRequest(input: {
 		if (isPublishBuildRoute(input.request.method, url.pathname)) {
 			return await handlePublishBuildRoute({ ...input, url })
 		}
+		if (isLocalExecutePackageWasmRoute(url.pathname)) {
+			return await handleLocalExecutePackageWasmRoute({ ...input, url })
+		}
 		return await handleOperation({ ...input, url })
 	} catch (error) {
 		const apiError = toApiError(error)
-		if (apiError.status >= 500 && !(error instanceof ApiError)) {
-			console.error('open-api-request-failed', url.pathname, error)
-		}
+		reportApiServerError({
+			label: 'open-api-request-failed',
+			apiError,
+			error,
+			path: url.pathname,
+		})
 		// Auth and routing failures on the streaming gateway hop are Kody's
 		// own errors too, so mark them like the handler's.
 		if (url.pathname === '/v1/capability-proxy/gateway-fetch') {

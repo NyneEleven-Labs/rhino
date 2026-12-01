@@ -114,7 +114,9 @@ async function listComments(github, owner, repo, number) {
 		const batch = Array.isArray(response?.data) ? response.data : null
 		if (batch == null) return { items, truncated: true }
 		items.push(...batch)
-		const link = String(response?.headers?.link ?? response?.headers?.Link ?? '')
+		const link = String(
+			response?.headers?.link ?? response?.headers?.Link ?? '',
+		)
 		if (!link.includes('rel="next"')) return { items, truncated: false }
 		if (batch.length === 0 || page >= LOOKUP_PAGE_LIMIT) {
 			return { items, truncated: true }

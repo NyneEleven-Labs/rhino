@@ -9,6 +9,11 @@ import type * as PublishedRuntimeArtifactsModule from '#worker/package-runtime/p
 
 import type { advanceServingCommit } from '#worker/package-capabilities/serving-commit-advance.ts'
 
+// These fixtures have no owner or package rows, so no profile package exists.
+vi.mock('#worker/package-app-profile-host.ts', () => ({
+	hasProfilePackageApp: async () => false,
+}))
+
 vi.mock('#worker/package-capabilities/serving-commit-advance.ts', async () => {
 	const { advanceEntitySourceServingCommit } =
 		await import('#worker/repo/entity-sources.ts')
@@ -23,24 +28,30 @@ vi.mock('#worker/package-capabilities/serving-commit-advance.ts', async () => {
 })
 
 const mockModule = vi.hoisted(() => ({
+	notePackageAppPublishRequester: vi.fn(async (_input: unknown) => {}),
+	loadHeldForApproval: vi.fn(
+		async (..._args: Array<unknown>): Promise<unknown> => null,
+	),
 	getSavedPackageById: vi.fn(),
 	resolveSavedPackageRef: vi.fn(),
 	getEntitySourceByIdForUser: vi.fn(),
 	resolveArtifactSourceHead: vi.fn(),
 	publishFromExternalRef: vi.fn(),
 	takeLastCheckStep: vi.fn(async (): Promise<unknown> => null),
+	getLinkedPublishArtifactSizes: vi.fn(),
 	listPublishedPackageArtifactTargets: vi.fn(),
+	persistUploadedPublishBuild: vi.fn(),
 	rebuildPublishedPackageArtifact: vi.fn(),
 	isPublishedPackageArtifactBuiltForCommit: vi.fn(),
 	getStaticPackageDependentsSummary: vi.fn(),
 	getCommunityListingByOwnerAndPackage: vi.fn(),
-	runWithDurableEscalation: vi.fn(),
+	dispatchDurableRun: vi.fn(),
 	listPublisherEnablementGaps: vi.fn(),
 	clearPublishedPublishChecksVersion: vi.fn(
 		async (..._args: Array<unknown>) => {},
 	),
 	revertEntitySourcePublishedCommit: vi.fn(
-		async (..._args: Array<unknown>) => true,
+		async (..._args: Array<unknown>): Promise<string | null> => 'commit-old',
 	),
 	refreshSavedPackageProjection: vi.fn(async (..._args: Array<unknown>) => {}),
 }))
@@ -58,6 +69,11 @@ vi.mock(
 			mockModule.clearPublishedPublishChecksVersion(...args),
 	}),
 )
+
+vi.mock('#worker/package-capabilities/held-for-approval.ts', () => ({
+	loadHeldForApproval: (...args: Array<unknown>) =>
+		mockModule.loadHeldForApproval(...args),
+}))
 
 vi.mock('#worker/package-registry/repo.ts', () => ({
 	getSavedPackageById: (...args: Array<unknown>) =>
@@ -86,13 +102,24 @@ vi.mock('#worker/repo/artifacts.ts', () => ({
 
 vi.mock('#worker/repo/repo-session-rpc.ts', () => ({
 	repoSessionRpc: () => ({
-		publishFromExternalRef: (...args: Array<unknown>) =>
-			mockModule.publishFromExternalRef(...args),
+		publishFromExternalRef: async (...args: Array<unknown>) => {
+			const result = await mockModule.publishFromExternalRef(...args)
+			if (result?.status === 'published' && result.published_commit) {
+				mockModule.getEntitySourceByIdForUser.mockResolvedValue(
+					sourceRow(result.published_commit),
+				)
+			}
+			return result
+		},
 		listPublishedPackageArtifactTargets: (...args: Array<unknown>) =>
 			mockModule.listPublishedPackageArtifactTargets(...args),
+		persistUploadedPublishBuild: (...args: Array<unknown>) =>
+			mockModule.persistUploadedPublishBuild(...args),
 		rebuildPublishedPackageArtifact: (...args: Array<unknown>) =>
 			mockModule.rebuildPublishedPackageArtifact(...args),
 		takeLastCheckStep: () => mockModule.takeLastCheckStep(),
+		getLinkedPublishArtifactSizes: (...args: Array<unknown>) =>
+			mockModule.getLinkedPublishArtifactSizes(...args),
 	}),
 }))
 
@@ -123,14 +150,19 @@ vi.mock('#worker/repo/published-source.ts', () => ({
 	},
 }))
 
+vi.mock('#worker/package-runtime/package-app-authority.ts', () => ({
+	notePackageAppPublishRequester: (input: unknown) =>
+		mockModule.notePackageAppPublishRequester(input),
+}))
+
 vi.mock('#mcp/capabilities/durable-escalation.ts', () => ({
 	defaultDurableEscalationBudgetMs: 35_000,
 	buildCallerScopedIdempotencyKey: (input: {
 		userId: string
 		parts: ReadonlyArray<string>
 	}) => [input.userId, ...input.parts].join(':'),
-	runWithDurableEscalation: (...args: Array<unknown>) =>
-		mockModule.runWithDurableEscalation(...args),
+	dispatchDurableRun: (...args: Array<unknown>) =>
+		mockModule.dispatchDurableRun(...args),
 }))
 
 const { publishExternalPushCapability } =
@@ -138,7 +170,7 @@ const { publishExternalPushCapability } =
 
 const defaultPublishIdempotencyParts = [
 	'packagePublishExternalPush',
-	'v2',
+	'v3',
 	'{"allowForce":false,"destructiveOverwriteConfirmed":false,"newCommit":"commit-new","ownerUserId":"user-1","packageId":"package-1"}',
 ]
 const moduleTarget = {
@@ -167,6 +199,8 @@ function sourceRow(publishedCommit = 'commit-old') {
 		entity_id: 'package-1',
 		repo_id: 'package-package-1',
 		published_commit: publishedCommit,
+		serving_commit: publishedCommit,
+		held_commit: null,
 		indexed_commit: null,
 		manifest_path: 'package.json',
 		source_root: '/',
@@ -210,6 +244,7 @@ function setupDefaultMocks({
 	targets?: Array<unknown>
 } = {}) {
 	for (const mock of Object.values(mockModule)) mock.mockReset()
+	mockModule.loadHeldForApproval.mockResolvedValue(null)
 	mockModule.listPublisherEnablementGaps.mockResolvedValue([])
 	mockModule.getSavedPackageById.mockResolvedValue({
 		id: 'package-1',
@@ -241,12 +276,19 @@ function setupDefaultMocks({
 		target: moduleTarget,
 		kvKey: 'bundle-key',
 	})
-	mockModule.runWithDurableEscalation.mockImplementation(
-		async (input: { run: (signal: AbortSignal) => Promise<unknown> }) => {
-			const value = await input.run(new AbortController().signal)
-			return { kind: 'completed', value }
-		},
-	)
+	mockModule.dispatchDurableRun.mockResolvedValue({
+		kind: 'dispatched',
+		handle: dispatchedHandle,
+	})
+}
+
+const dispatchedHandle = {
+	status: 'dispatched',
+	workflow_id: 'dynwf-publish-1',
+	workflow_name: 'packagePublishExternalPush',
+	idempotency_key: 'user-1:packagePublishExternalPush',
+	run_status: 'queued',
+	message: 'dispatched',
 }
 
 function createContext(
@@ -276,16 +318,30 @@ function createContext(
 	}
 }
 
+/**
+ * A publish as its durable run executes it: the workflow step re-enters the
+ * capability in the background with the baseline stamped at dispatch. That
+ * is the only place a publish runs. Pass `interactive` for the caller's
+ * request, which only dispatches.
+ */
 function publish(
 	args: {
 		allow_force?: boolean
 		confirm_destructive_overwrite?: boolean
 		baseline_published_commit?: string | null
+		expected_head?: string
+		context?: string
 	} = {},
-	executionOrigin?: 'interactive' | 'background' | 'omit',
+	executionOrigin: 'interactive' | 'background' | 'omit' = 'background',
 ) {
 	return publishExternalPushCapability.handler(
-		{ package_id: 'package-1', ...args },
+		{
+			package_id: 'package-1',
+			...(executionOrigin === 'background'
+				? { baseline_published_commit: 'commit-old' }
+				: {}),
+			...args,
+		},
 		createContext(executionOrigin),
 	)
 }
@@ -313,7 +369,7 @@ test('publishExternalPush publishes HEAD and rebuilds bundle artifacts per targe
 	expect(publishedFirst).toEqual(
 		expect.objectContaining({
 			phase_timings: allPhaseTimings,
-			hosted_app_url: 'https://user.packages.kody.test/demo-package',
+			hosted_app_url: 'https://demo-package--user.packages.kody.test/',
 			test_hints: {
 				app: expect.stringContaining('package_id'),
 				subscriptions: [
@@ -350,7 +406,6 @@ test('publishExternalPush publishes HEAD and rebuilds bundle artifacts per targe
 		}),
 	)
 	expect(mockModule.rebuildPublishedPackageArtifact).not.toHaveBeenCalled()
-	expect(mockModule.runWithDurableEscalation).toHaveBeenCalledTimes(1)
 
 	const targets = [
 		moduleTarget,
@@ -371,6 +426,43 @@ test('publishExternalPush publishes HEAD and rebuilds bundle artifacts per targe
 		[rebuildCall('commit-new', targets[0])],
 		[rebuildCall('commit-new', targets[1])],
 	])
+})
+
+test('a publish that renames the package links the app at its new name', async () => {
+	setupDefaultMocks({ hasApp: true })
+	const savedPackage = {
+		id: 'package-1',
+		userId: ownerIdFromStored('user-1'),
+		kodyId: 'old-name',
+		name: '@user/old-name',
+		sourceId: 'source-1',
+		hasApp: true,
+	}
+	let renamed = false
+	mockModule.getSavedPackageById.mockImplementation(async () =>
+		renamed
+			? { ...savedPackage, kodyId: 'new-name', name: '@user/new-name' }
+			: savedPackage,
+	)
+	// The publish refreshes the saved package from the new package.json name.
+	mockModule.publishFromExternalRef.mockImplementation(async () => {
+		renamed = true
+		return publishedResult({
+			manifest: {
+				name: '@user/new-name',
+				kody: { app: { entry: './app.ts' } },
+			},
+		})
+	})
+
+	const result = await publish()
+
+	expect(result.status).toBe('published')
+	expect(result).toEqual(
+		expect.objectContaining({
+			hosted_app_url: 'https://new-name--user.packages.kody.test/',
+		}),
+	)
 })
 
 test('publishExternalPush includes listing hint when the public catalog pin lags the promoted commit', async () => {
@@ -399,6 +491,57 @@ test('publishExternalPush includes listing hint when the public catalog pin lags
 	})
 })
 
+test('a publish held for capability approval reports held_for_approval, never published', async () => {
+	setupDefaultMocks({ hasApp: true, publish: publishedResult() })
+	const servingCommit = 'approved0deadbeef'
+	const heldCommit = 'heldnew1cafebabe'
+	mockModule.loadHeldForApproval.mockResolvedValue({
+		servingCommit,
+		heldCommit,
+	})
+
+	const notice = await publish()
+	expect(notice.status).toBe('held_for_approval')
+	if (notice.status !== 'held_for_approval') throw new Error('expected held')
+	expect(notice).toMatchObject({
+		serving_commit: servingCommit,
+		held_commit: heldCommit,
+	})
+	expect(notice).not.toHaveProperty('published_commit')
+	const approval = new URL(notice.approval_url)
+	expect(approval.origin).toBe('https://kody.test')
+	expect(approval.pathname).toBe('/@user/demo-package/approve-capabilities')
+	expect(notice.message).toContain(servingCommit.slice(0, 7))
+	expect(notice.message).toContain(heldCommit.slice(0, 7))
+	expect(notice.message).toContain(notice.approval_url)
+	expect(mockModule.loadHeldForApproval).toHaveBeenCalledWith({
+		env: expect.anything(),
+		packageId: 'package-1',
+		ownerUserId: ownerIdFromStored('user-1'),
+	})
+})
+
+test('publishing a commit that is already held again still reports held_for_approval', async () => {
+	setupDefaultMocks({
+		head: 'commit-old',
+		hasApp: true,
+		publish: { status: 'already_published', published_commit: 'commit-old' },
+	})
+	mockModule.loadHeldForApproval.mockResolvedValue({
+		servingCommit: 'commit-approved',
+		heldCommit: 'commit-old',
+	})
+
+	const result = await publish()
+	expect(result).toMatchObject({
+		status: 'held_for_approval',
+		serving_commit: 'commit-approved',
+		held_commit: 'commit-old',
+		approval_url: 'https://kody.test/@user/demo-package/approve-capabilities',
+	})
+	expect(result).not.toHaveProperty('published_commit')
+})
+
 test('publishExternalPush handles already_published branches, stale dependents, and rebuild failures', async () => {
 	const jobTarget = {
 		kind: 'job',
@@ -420,7 +563,7 @@ test('publishExternalPush handles already_published branches, stale dependents, 
 		status: 'already_published',
 		published_commit: 'commit-old',
 		artifacts_rebuilt: true,
-		hosted_app_url: 'https://user.packages.kody.test/demo-package',
+		hosted_app_url: 'https://demo-package--user.packages.kody.test/',
 		static_dependents: noStaticDependents,
 		pending_secret_package_approvals: null,
 		allowed_packages_publish_notice: null,
@@ -543,7 +686,6 @@ test('publishExternalPush handles already_published branches, stale dependents, 
 		expect.objectContaining({
 			id: 'source-1',
 			failedCommit: 'commit-new',
-			restoreCommit: 'commit-old',
 		}),
 	)
 	expect(mockModule.refreshSavedPackageProjection).toHaveBeenCalledWith(
@@ -567,7 +709,6 @@ test('publishExternalPush handles already_published branches, stale dependents, 
 		expect.objectContaining({
 			id: 'source-1',
 			failedCommit: 'commit-new',
-			restoreCommit: 'commit-old',
 		}),
 	)
 	expect(mockModule.refreshSavedPackageProjection).toHaveBeenCalledWith(
@@ -579,6 +720,7 @@ test('publishExternalPush handles already_published branches, stale dependents, 
 		publish: alreadyPublishedOld,
 		targets: [moduleTarget],
 	})
+	mockModule.revertEntitySourcePublishedCommit.mockResolvedValueOnce(null)
 	mockModule.rebuildPublishedPackageArtifact.mockRejectedValueOnce(
 		new Error('No matching default export for import "default"'),
 	)
@@ -596,9 +738,39 @@ test('publishExternalPush handles already_published branches, stale dependents, 
 	expect(mockModule.clearPublishedPublishChecksVersion).toHaveBeenCalledWith(
 		expect.objectContaining({ publishedCommit: 'commit-old' }),
 	)
-	// A true no-op retry did not move the tip, so there is nothing to restore.
-	expect(mockModule.revertEntitySourcePublishedCommit).not.toHaveBeenCalled()
+	// The already serving commit stayed in place.
 	expect(mockModule.refreshSavedPackageProjection).not.toHaveBeenCalled()
+})
+
+test('a check Kody itself failed keeps its platform origin in the publish answer', async () => {
+	setupDefaultMocks({
+		publish: {
+			status: 'checks_failed',
+			failed_checks: [
+				{
+					kind: 'dependencies',
+					ok: false,
+					message: 'saved dependency manifest would not load',
+					failureOrigin: 'platform',
+				},
+			],
+			manifest: null,
+			run_id: 'check-attempt-1',
+		},
+	})
+	// The durable publish workflow reads failureOrigin to keep this on Sentry.
+	expect(await publish()).toEqual({
+		status: 'checks_failed',
+		failed_checks: [
+			{
+				kind: 'dependencies',
+				ok: false,
+				message: 'saved dependency manifest would not load',
+				failureOrigin: 'platform',
+			},
+		],
+		manifest: null,
+	})
 })
 
 test('force publish passes destructive confirmation through and refuses without allow_force', async () => {
@@ -615,7 +787,6 @@ test('force publish passes destructive confirmation through and refuses without 
 	expect(mockModule.publishFromExternalRef).toHaveBeenCalledWith(
 		expect.objectContaining({ allowForce: false }),
 	)
-	expect(mockModule.runWithDurableEscalation).toHaveBeenCalled()
 
 	mockModule.publishFromExternalRef.mockResolvedValue(
 		publishedResult({ published_commit: 'commit-rewrite', checks: [] }),
@@ -629,7 +800,7 @@ test('force publish passes destructive confirmation through and refuses without 
 	)
 })
 
-test('ineligible publishes return structured results without durable escalation dispatch', async () => {
+test('a publish that fails its checks returns the structured result from the run', async () => {
 	const checksFailed = {
 		status: 'checks_failed',
 		failed_checks: [{ kind: 'typecheck', ok: false, message: 'type error' }],
@@ -641,28 +812,28 @@ test('ineligible publishes return structured results without durable escalation 
 	// The RepoSession check-attempt id is not a runGet run, so it is dropped.
 	const { run_id: _checkAttemptId, ...expected } = checksFailed
 	expect(await publish()).toEqual(expected)
-	// RunLog workflow projections are scoped by acting userId; parts keep full
-	// semantic input.
-	expect(mockModule.runWithDurableEscalation.mock.calls).toEqual([
-		[
-			expect.objectContaining({
-				userId: ownerIdFromStored('user-1'),
-				idempotencyParts: defaultPublishIdempotencyParts,
-			}),
-		],
-	])
+	expect(mockModule.dispatchDurableRun).not.toHaveBeenCalled()
 })
 
-test('missing executionOrigin fails closed and background re-entry skips escalation', async () => {
-	for (const origin of ['omit', 'background'] as const) {
+test('a caller request always dispatches and never runs the publish, whatever its origin', async () => {
+	for (const origin of ['interactive', 'omit'] as const) {
 		setupDefaultMocks({ publish: publishedResult() })
-		expect((await publish({}, origin)).status).toBe('published')
-		expect(mockModule.runWithDurableEscalation).not.toHaveBeenCalled()
-		expect(mockModule.publishFromExternalRef).toHaveBeenCalledTimes(1)
+		expect((await publish({}, origin)).status).toBe('dispatched')
+		expect(mockModule.dispatchDurableRun).toHaveBeenCalledTimes(1)
+		expect(mockModule.publishFromExternalRef).not.toHaveBeenCalled()
 	}
+	// A background caller that is not the run's own step (no stamped
+	// baseline) dispatches too.
+	setupDefaultMocks({ publish: publishedResult() })
+	const nested = await publishExternalPushCapability.handler(
+		{ package_id: 'package-1' },
+		createContext('background'),
+	)
+	expect(nested.status).toBe('dispatched')
+	expect(mockModule.publishFromExternalRef).not.toHaveBeenCalled()
 })
 
-test('budget exhaustion returns a dispatched handle', async () => {
+test('an interactive publish returns the dispatched handle with the baseline stamped for the run', async () => {
 	setupDefaultMocks()
 	const handle = {
 		status: 'dispatched',
@@ -672,7 +843,7 @@ test('budget exhaustion returns a dispatched handle', async () => {
 		run_status: 'queued',
 		message: 'dispatched',
 	}
-	mockModule.runWithDurableEscalation.mockResolvedValue({
+	mockModule.dispatchDurableRun.mockResolvedValue({
 		kind: 'dispatched',
 		handle,
 	})
@@ -682,15 +853,71 @@ test('budget exhaustion returns a dispatched handle', async () => {
 		phase_timings: { total_ms: expect.any(Number) },
 	})
 	expect(mockModule.publishFromExternalRef).not.toHaveBeenCalled()
-	expect(mockModule.runWithDurableEscalation).toHaveBeenCalledWith(
+	expect(mockModule.dispatchDurableRun).toHaveBeenCalledWith(
 		expect.objectContaining({
 			userId: ownerIdFromStored('user-1'),
 			idempotencyParts: defaultPublishIdempotencyParts,
 			durableParams: expect.objectContaining({
 				baseline_published_commit: 'commit-old',
 			}),
+			// Publishing a finished commit again runs again (artifact repair).
+			rerunComplete: true,
 		}),
 	)
+	// The durable run finishes as the org, so the person who asked is noted.
+	expect(mockModule.notePackageAppPublishRequester).toHaveBeenCalledWith(
+		expect.objectContaining({
+			scope: { orgId: ownerIdFromStored('user-1'), packageId: 'package-1' },
+			personId: personIdFromStored('user-1'),
+			commit: expect.any(String),
+		}),
+	)
+})
+
+test('a publish that names a context dispatches at once and leaves the build to the run', async () => {
+	setupDefaultMocks()
+	expect((await publish({ context: 'laptop' }, 'interactive')).status).toBe(
+		'dispatched',
+	)
+	const call = mockModule.dispatchDurableRun.mock.calls.at(-1)?.[0] as {
+		durableParams: Record<string, unknown>
+		idempotencyParts: Array<string>
+	}
+	// The run routes its own build: the call carries the context, not a build.
+	expect(call.durableParams).toMatchObject({ context: 'laptop' })
+	expect(call.durableParams).not.toHaveProperty('publish_build_id')
+	// A publish on another context is a different run.
+	expect(call.idempotencyParts.at(-1)).toContain('"context":"laptop"')
+	expect(mockModule.publishFromExternalRef).not.toHaveBeenCalled()
+})
+
+test('durable re-entry rejects a Git HEAD different from the enqueued commit', async () => {
+	setupDefaultMocks({ head: 'commit-newer' })
+
+	await expect(
+		publish(
+			{ baseline_published_commit: 'commit-old', expected_head: 'commit-new' },
+			'background',
+		),
+	).rejects.toThrow(/Artifacts HEAD moved from "commit-new" to "commit-newer"/)
+	expect(mockModule.publishFromExternalRef).not.toHaveBeenCalled()
+})
+
+test('an external publish superseded during artifact rebuild cannot report success', async () => {
+	setupDefaultMocks({ publish: publishedResult(), targets: [moduleTarget] })
+	mockModule.rebuildPublishedPackageArtifact.mockImplementationOnce(
+		async () => {
+			mockModule.getEntitySourceByIdForUser.mockResolvedValue(
+				sourceRow('commit-newer'),
+			)
+			return { ok: true, target: moduleTarget, kvKey: 'bundle-key' }
+		},
+	)
+
+	await expect(publish()).rejects.toThrow(
+		/published commit moved while this publish was running/,
+	)
+	expect(mockModule.revertEntitySourcePublishedCommit).not.toHaveBeenCalled()
 })
 
 test('durable re-entry remaps RepoSession already_published to published when tip moved vs baseline', async () => {
@@ -726,7 +953,7 @@ test('durable re-entry remaps RepoSession already_published to published when ti
 		allowed_packages_publish_notice: null,
 		phase_timings: { clone_ms: 3, ...allPhaseTimings },
 	})
-	expect(mockModule.runWithDurableEscalation).not.toHaveBeenCalled()
+	expect(mockModule.dispatchDurableRun).not.toHaveBeenCalled()
 	expect(mockModule.rebuildPublishedPackageArtifact).toHaveBeenCalledWith(
 		rebuildCall('commit-new', moduleTarget),
 	)
@@ -749,7 +976,8 @@ test('durable re-entry remaps RepoSession already_published to published when ti
 		}),
 	)
 
-	// Interactive callers must not spoof baseline (null would force published).
+	// Interactive callers must not spoof baseline (null would force published):
+	// the run is stamped with the tip the request actually saw.
 	setupDefaultMocks({
 		head: 'commit-old',
 		publish: {
@@ -758,13 +986,144 @@ test('durable re-entry remaps RepoSession already_published to published when ti
 		},
 	})
 	expect(
-		await publish({ baseline_published_commit: null }, 'interactive'),
-	).toEqual(
+		(await publish({ baseline_published_commit: null }, 'interactive')).status,
+	).toBe('dispatched')
+	expect(mockModule.publishFromExternalRef).not.toHaveBeenCalled()
+	expect(mockModule.dispatchDurableRun).toHaveBeenCalledWith(
 		expect.objectContaining({
-			status: 'already_published',
-			published_commit: 'commit-old',
-			artifacts_rebuilt: false,
+			durableParams: expect.objectContaining({
+				baseline_published_commit: 'commit-old',
+			}),
 		}),
+	)
+})
+
+test('durable re-entry finalizes an uploaded build without the upload bucket binding', async () => {
+	setupDefaultMocks({
+		publish: { status: 'already_published', published_commit: 'commit-new' },
+	})
+	mockModule.getEntitySourceByIdForUser.mockResolvedValue(
+		sourceRow('commit-new'),
+	)
+	mockModule.persistUploadedPublishBuild.mockResolvedValue({
+		ok: true,
+		targetCount: 2,
+	})
+
+	const ctx = createContext('background')
+	const prepare = ctx.env.APP_DB.prepare
+	vi.spyOn(ctx.env.APP_DB, 'prepare').mockImplementation((sql) => {
+		let row: unknown
+		if (sql.includes('FROM publish_builds')) {
+			row = {
+				id: 'pb_demo',
+				package_id: 'package-1',
+				source_id: 'source-1',
+				requester_user_id: 'user-1',
+				commit_sha: 'commit-new',
+				status: 'sealed',
+				document_sha256: 'a'.repeat(64),
+				origin: 'cli',
+				context_name: null,
+			}
+		} else if (sql.includes('SELECT id FROM users')) {
+			row = { id: 1 }
+		} else if (sql.includes('FROM feature_flag_user_overrides')) {
+			row = { enabled: 1 }
+		} else if (
+			sql.includes('FROM feature_flags') ||
+			sql.includes('FROM feature_flag_org_overrides')
+		) {
+			row = null
+		} else if (sql.includes('experiments_opt_in')) {
+			row = { experiments_opt_in: 0 }
+		} else {
+			return prepare(sql)
+		}
+		return {
+			bind: () => ({
+				first: async () => row,
+				all: async () => ({ results: row ? [row] : [] }),
+			}),
+		} as unknown as D1PreparedStatement
+	})
+	// The publish-offload flag is read as one batch.
+	ctx.env.APP_DB.batch = (async (
+		statements: Array<{ all: () => Promise<unknown> }>,
+	) =>
+		await Promise.all(
+			statements.map((statement) => statement.all()),
+		)) as unknown as D1Database['batch']
+
+	const result = await publishExternalPushCapability.handler(
+		{
+			package_id: 'package-1',
+			baseline_published_commit: 'commit-old',
+			publish_build_id: 'pb_demo',
+		},
+		ctx,
+	)
+
+	expect(result).toMatchObject({
+		status: 'published',
+		previous_commit: 'commit-old',
+		published_commit: 'commit-new',
+		build_origin: { origin: 'cli' },
+	})
+	expect(mockModule.persistUploadedPublishBuild).toHaveBeenCalledWith({
+		sourceId: 'source-1',
+		userId: 'user-1',
+		publishedCommit: 'commit-new',
+		buildId: 'pb_demo',
+		diagnosticsId: expect.any(String),
+		baseUrl: 'https://kody.test',
+	})
+	expect(mockModule.rebuildPublishedPackageArtifact).not.toHaveBeenCalled()
+
+	mockModule.persistUploadedPublishBuild.mockRejectedValueOnce(
+		new TypeError("Cannot read properties of undefined (reading 'get')"),
+	)
+	await expect(
+		publishExternalPushCapability.handler(
+			{
+				package_id: 'package-1',
+				baseline_published_commit: 'commit-old',
+				publish_build_id: 'pb_demo',
+			},
+			ctx,
+		),
+	).rejects.toThrow(
+		"Failed while finalizing the uploaded build: Cannot read properties of undefined (reading 'get')",
+	)
+
+	mockModule.persistUploadedPublishBuild.mockRejectedValueOnce(
+		new Error('Durable Object exceeded its CPU time limit and was reset'),
+	)
+	mockModule.getLinkedPublishArtifactSizes.mockResolvedValueOnce({
+		count: 2,
+		largest: [
+			{ path: 'kody:@example/books/list', bytes: 400_000 },
+			{ path: 'kody:@example/books/position', bytes: 350_000 },
+		],
+	})
+	await expect(
+		publishExternalPushCapability.handler(
+			{
+				package_id: 'package-1',
+				baseline_published_commit: 'commit-old',
+				publish_build_id: 'pb_demo',
+			},
+			ctx,
+		),
+	).rejects.toSatisfy((error: Error) => {
+		expect(error.message).toContain('Finalization still runs on Kody')
+		expect(error.message).toContain('`kody:@example/books/list` (391 KiB)')
+		expect(error.message).toContain('`kody:@example/books/position` (342 KiB)')
+		expect(error.message).not.toContain('--build local')
+		return true
+	})
+	expect(mockModule.getLinkedPublishArtifactSizes).toHaveBeenCalledWith(
+		mockModule.persistUploadedPublishBuild.mock.lastCall?.[0].diagnosticsId,
 	)
 })
 
@@ -783,7 +1142,7 @@ test('durable escalation keys team-org publishes to the owning org, not the acto
 		...sourceRow(),
 		user_id: teamOrgId,
 	})
-	mockModule.runWithDurableEscalation.mockResolvedValue({
+	mockModule.dispatchDurableRun.mockResolvedValue({
 		kind: 'dispatched',
 		handle: {
 			status: 'dispatched',
@@ -827,7 +1186,7 @@ test('durable escalation keys team-org publishes to the owning org, not the acto
 		ctx,
 	)
 	expect(result.status).toBe('dispatched')
-	expect(mockModule.runWithDurableEscalation).toHaveBeenCalledWith(
+	expect(mockModule.dispatchDurableRun).toHaveBeenCalledWith(
 		expect.objectContaining({
 			userId: teamOrgId,
 		}),
@@ -863,9 +1222,14 @@ test('publishExternalPush recovers from transient Durable Object resets', async 
 		.mockRejectedValueOnce(
 			new Error('Durable Object reset because its code was updated.'),
 		)
-		.mockResolvedValueOnce({
-			status: 'already_published',
-			published_commit: 'commit-new',
+		.mockImplementationOnce(async () => {
+			mockModule.getEntitySourceByIdForUser.mockResolvedValue(
+				sourceRow('commit-new'),
+			)
+			return {
+				status: 'already_published',
+				published_commit: 'commit-new',
+			}
 		})
 	// Tip advanced during the failed attempt; remap to published vs pre-request tip.
 	expect(await publish()).toEqual({
@@ -977,29 +1341,23 @@ test('publishExternalPush returns locked with pending_commit and an approval URL
 	expect(mockModule.rebuildPublishedPackageArtifact).not.toHaveBeenCalled()
 })
 
-test('durable publish code fails the run for any outcome that did not publish', async () => {
-	const { durablePublishWorkflowCode } =
+test('a durable publish run fails for any outcome that did not publish', async () => {
+	const { durablePublishRefusalReason } =
 		await import('#worker/package-runtime/durable-publish-result.ts')
-	const runDurable = async (result: unknown) => {
-		const source = durablePublishWorkflowCode.replace(
-			"import { kody } from 'kody:runtime'",
-			'const kody = { packagePublishExternalPush: async () => globalThis.__durablePublishResult }',
-		)
-		;(
-			globalThis as { __durablePublishResult?: unknown }
-		).__durablePublishResult = result
-		const module = (await import(
-			`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
-		)) as { default: (params?: unknown) => Promise<unknown> }
-		return await module.default({})
-	}
-	const published = { status: 'published', published_commit: 'commit-new' }
-	await expect(runDurable(published)).resolves.toEqual(published)
-	await expect(
-		runDurable({ status: 'already_published', published_commit: 'c' }),
-	).resolves.toMatchObject({ status: 'already_published' })
-	await expect(
-		runDurable({
+	expect(
+		durablePublishRefusalReason({
+			status: 'published',
+			published_commit: 'commit-new',
+		}),
+	).toBeNull()
+	expect(
+		durablePublishRefusalReason({
+			status: 'already_published',
+			published_commit: 'c',
+		}),
+	).toBeNull()
+	expect(
+		durablePublishRefusalReason({
 			status: 'checks_failed',
 			failed_checks: [
 				{ kind: 'typecheck', ok: true, message: 'fine' },
@@ -1007,13 +1365,41 @@ test('durable publish code fails the run for any outcome that did not publish', 
 			],
 			manifest: null,
 		}),
-	).rejects.toThrow(
-		'kody-terminal: packagePublishExternalPush returned checks_failed: bundle: ran out of memory',
+	).toBe(
+		'packagePublishExternalPush returned checks_failed: bundle: ran out of memory',
 	)
-	await expect(
-		runDurable({ status: 'not_fast_forward', message: 'not a descendant' }),
-	).rejects.toThrow(
-		'kody-terminal: packagePublishExternalPush returned not_fast_forward: not a descendant',
+	expect(
+		durablePublishRefusalReason({
+			status: 'not_fast_forward',
+			message: 'not a descendant',
+		}),
+	).toBe(
+		'packagePublishExternalPush returned not_fast_forward: not a descendant',
+	)
+	// A held publish is built but not live, so its run does not end a success.
+	expect(
+		durablePublishRefusalReason({
+			status: 'held_for_approval',
+			serving_commit: 'a',
+			held_commit: 'b',
+			approval_url: 'https://kody.test/@user/demo/approve-capabilities',
+			message:
+				'This publish is held for approval and is not live. The owner approves it here: https://kody.test/@user/demo/approve-capabilities',
+		}),
+	).toBe(
+		'packagePublishExternalPush returned held_for_approval: This publish is held for approval and is not live. The owner approves it here: https://kody.test/@user/demo/approve-capabilities',
+	)
+	// A locked package pauses before publish starts: a different status.
+	expect(
+		durablePublishRefusalReason({
+			status: 'approval_required',
+			message: 'Owner approval required.',
+		}),
+	).toBe(
+		'packagePublishExternalPush returned approval_required: Owner approval required.',
+	)
+	expect(durablePublishRefusalReason(null)).toBe(
+		'packagePublishExternalPush returned null',
 	)
 })
 

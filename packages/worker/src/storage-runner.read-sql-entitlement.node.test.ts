@@ -50,8 +50,6 @@ vi.mock('#worker/storage-buckets/service.ts', async (importOriginal) => {
 			mockModule.recordStorageBucketEstimate(...args),
 		maybeRefreshStorageBucketEstimate: (...args: Array<unknown>) =>
 			mockModule.maybeRefreshStorageBucketEstimate(...args),
-		flushStorageBucketRegistrationsForTests: async () => undefined,
-		clearStorageBucketRegistrationDedupeForTests: () => undefined,
 		listPlatformStorageBuckets: async () => [],
 	}
 })
@@ -83,7 +81,12 @@ const { isStorageSqlReturningMutation, isStorageSqlWrite } =
 function createEstimateEnv() {
 	return {
 		APP_DB: {
-			prepare() {
+			// The limit error reads the org for its billing path. Without email
+			// nothing else in APP_DB should be queried.
+			prepare(query: string) {
+				if (/\bFROM orgs WHERE id = \?/.test(query)) {
+					return { bind: () => ({ first: async () => null }) }
+				}
 				throw new Error('APP_DB should not be queried when email is absent')
 			},
 		},
@@ -189,6 +192,15 @@ test('writable storageSql skips read-only fan-out and enforces mutating entitlem
 		['CREATE TABLE skills (id TEXT)', false],
 		['SELECT 1; CREATE TABLE skills (id TEXT)', false],
 		['', false],
+		['/* newest first */ SELECT 1', true],
+		['-- newest first\nselect 1', true],
+		['/* select */ DELETE FROM skills', false],
+		['WITH c AS (SELECT 1 AS n) SELECT n FROM c', true],
+		["SELECT :a, @b, ?1, $c::d FROM t WHERE x = ';'", true],
+		['SELECT price$usd FROM t', true],
+		[`SELECT 1${'; '.repeat(100_000)}`, true],
+		['SELECT $a(") ; DELETE FROM t; SELECT $b(")', false],
+		['WITH c AS (SELECT $a(")) DELETE FROM t WHERE 1 OR $b(")', false],
 	]
 	expect(
 		readOnlyCases.filter(
@@ -209,6 +221,8 @@ test('writable storageSql skips read-only fan-out and enforces mutating entitlem
 		["WITH c AS (SELECT 'insert' AS label) SELECT label FROM c", false],
 		['WITH c AS (SELECT 1) /* insert */ SELECT 1', false],
 		['CREATE TABLE snapshot AS SELECT * FROM source', false],
+		["WITH c AS (SELECT 'a' AS v) SELECT replace(v, 'a', 'b') FROM c", false],
+		['WITH s AS (SELECT 1 AS i) REPLACE INTO t SELECT i FROM s', true],
 	]
 	const writeCases: Array<[string, boolean]> = [
 		['CREATE TABLE snapshot AS SELECT * FROM source', true],
@@ -218,6 +232,7 @@ test('writable storageSql skips read-only fan-out and enforces mutating entitlem
 		['SELECT created FROM t', false],
 		['WITH create AS (SELECT 1) SELECT * FROM create', false],
 		['WITH drop AS (SELECT 1 AS alter) SELECT alter FROM drop', false],
+		['WITH s AS (SELECT 1 AS i) REPLACE INTO t SELECT i FROM s', true],
 	]
 	expect(
 		returningMutationCases.filter(
@@ -493,12 +508,18 @@ test('entitlement run cache drops a rejected baseline so later writes retry', as
 	expect(cache.reservedBytes).toBe(1)
 })
 
-test('only a single CREATE TABLE IF NOT EXISTS without SELECT skips the write entitlement', async () => {
+test('only a single CREATE TABLE IF NOT EXISTS that stores no rows skips the write entitlement', async () => {
 	const { isIdempotentStorageSqlDdl, storageSqlNeedsWriteEntitlement } =
 		await import('./storage-runner.ts')
+	expect(
+		storageSqlNeedsWriteEntitlement(
+			'WITH c AS (SELECT 1 AS n) SELECT n FROM c',
+		),
+	).toBe(false)
 	for (const query of [
 		'CREATE TABLE IF NOT EXISTS skills (id TEXT)',
 		'  create table if not exists notes (name text)',
+		'CREATE TABLE IF NOT EXISTS totals (a INTEGER, b INTEGER AS (a + 1))',
 	]) {
 		expect(isIdempotentStorageSqlDdl(query)).toBe(true)
 		expect(storageSqlNeedsWriteEntitlement(query)).toBe(false)
@@ -509,6 +530,9 @@ test('only a single CREATE TABLE IF NOT EXISTS without SELECT skips the write en
 		'create index if not exists by_name on notes (name)',
 		'CREATE UNIQUE INDEX IF NOT EXISTS skills_id ON skills (id)',
 		'CREATE TABLE IF NOT EXISTS copy AS SELECT * FROM skills',
+		// VALUES stores rows without the word SELECT.
+		'CREATE TABLE IF NOT EXISTS copy AS VALUES (1), (2)',
+		'create table if not exists copy as with c (a) as (values (1)) values (2)',
 		'CREATE TABLE IF NOT EXISTS a (id TEXT); INSERT INTO a VALUES (1)',
 		'CREATE TRIGGER IF NOT EXISTS t AFTER INSERT ON a BEGIN SELECT 1; END',
 		'INSERT INTO skills (id) VALUES (1)',
@@ -516,5 +540,4 @@ test('only a single CREATE TABLE IF NOT EXISTS without SELECT skips the write en
 		expect(isIdempotentStorageSqlDdl(query)).toBe(false)
 		expect(storageSqlNeedsWriteEntitlement(query)).toBe(true)
 	}
-	expect(storageSqlNeedsWriteEntitlement('SELECT 1')).toBe(false)
 })

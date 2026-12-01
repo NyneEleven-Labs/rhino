@@ -19,6 +19,7 @@ import {
 } from '#app/verify-session.ts'
 import { loadPersonalOrgIdForPerson } from '#worker/orgs/personal-org-id.ts'
 import { withAccountCreatedQuery } from '#universal/fathom-events.ts'
+import { serializeFirstTouchAttributionCookie } from '#universal/first-touch-attribution.ts'
 import { serializeReferralCookie } from '#universal/referral-cookie.ts'
 import {
 	defaultPostVerificationRedirect,
@@ -28,7 +29,7 @@ import {
 import {
 	auditDatabaseFromEnv,
 	getRequestIp,
-	logAuditEvent,
+	deferAuditEvent,
 } from '#worker/audit-log.ts'
 import { reconcileSignupWelcomeCreditsIfPending } from '#worker/billing/signup-welcome-credits.ts'
 import { touchLastActiveAt } from '#worker/identity/activation-stamps.ts'
@@ -77,7 +78,7 @@ export async function completeOauthPendingSignup({
 
 	const pending = await readOauthPendingSignup(request)
 	if (!pending) {
-		void logAuditEvent({
+		deferAuditEvent({
 			db: auditDatabaseFromEnv(env),
 			category: 'auth',
 			action: 'oauth_signup',
@@ -104,7 +105,7 @@ export async function completeOauthPendingSignup({
 				? body.pendingCsrf
 				: ''
 	if (!csrf || !(await timingSafeEqualString(csrf, pending.csrf))) {
-		void logAuditEvent({
+		deferAuditEvent({
 			db: auditDatabaseFromEnv(env),
 			category: 'auth',
 			action: 'oauth_signup',
@@ -141,7 +142,6 @@ export async function completeOauthPendingSignup({
 		providerDisplayName: pending.providerUsername ?? pending.displayName,
 		email: pending.email,
 		username,
-		attribution: pending.attribution,
 		accessToken: pending.accessToken,
 		requestIp,
 		path: url.pathname,
@@ -167,7 +167,7 @@ export async function completeOauthPendingSignup({
 				{ status: created.reason === 'username_exists' ? 409 : 400 },
 			)
 		}
-		void logAuditEvent({
+		deferAuditEvent({
 			db: auditDatabaseFromEnv(env),
 			category: 'auth',
 			action: 'oauth_signup',
@@ -210,10 +210,10 @@ export async function completeOauthPendingSignup({
 			secure,
 		)
 		appendCookies(headers, [verifyCookie, await destroyAuthCookie(secure)])
-		headers.append(
-			'Set-Cookie',
+		appendCookies(headers, [
 			serializeReferralCookie({ code: null, secure }),
-		)
+			serializeFirstTouchAttributionCookie({ attribution: null, secure }),
+		])
 		return authOperationResult(
 			{
 				ok: true as const,
@@ -241,6 +241,7 @@ export async function completeOauthPendingSignup({
 	appendCookies(headers, [
 		sessionCookie,
 		serializeReferralCookie({ code: null, secure }),
+		serializeFirstTouchAttributionCookie({ attribution: null, secure }),
 	])
 
 	return authOperationResult(

@@ -9,7 +9,11 @@ import {
 import { jobsData } from '#worker/jobs/jobs-data.ts'
 import { publishedPublishChecksAreCurrent } from '#worker/package-runtime/published-runtime-artifacts.ts'
 import { getSavedPackageByIdInAnyOrg } from '#worker/package-registry/repo.ts'
-import { resolveArtifactSourceHead } from '#worker/repo/artifacts.ts'
+import {
+	kodyPublishedBranchName,
+	resolveArtifactSourceHead,
+	resolveArtifactSourceKodyPublishedTip,
+} from '#worker/repo/artifacts.ts'
 import { getEntitySourceById } from '#worker/repo/entity-sources.ts'
 import { readPublishGitNoteFromArtifactsRepo } from '#worker/repo/publish-git-notes.ts'
 import { repoSessionRpc } from '#worker/repo/repo-session-rpc.ts'
@@ -17,6 +21,10 @@ import {
 	adminMutationCapabilityAccess,
 	auditAdminCapabilityInvocation,
 } from './admin-shared.ts'
+import {
+	outboundTimeoutMs,
+	withDeadline,
+} from '@kody-internal/shared/with-deadline.ts'
 
 const outcomeSchema = z.object({
 	packageId: z.string(),
@@ -128,9 +136,25 @@ async function resumePackage(input: {
 	if (!publishedCommit) return { ...base, outcome: 'skipped_unpublished' }
 	const withCommit = { ...base, publishedCommit }
 	try {
-		// Only the live tip is finished; the source itself is never moved.
-		const head = await resolveArtifactSourceHead(input.env, source.repo_id)
-		if (head.commit !== publishedCommit) {
+		// Only the live tip is finished; the source itself is never moved. A
+		// published-only codemod publish lives on kody-published, not HEAD.
+		const head = await withDeadline(
+			{
+				label: 'artifacts.source_head',
+				timeoutMs: outboundTimeoutMs.artifacts,
+			},
+			() => resolveArtifactSourceHead(input.env, source.repo_id),
+		)
+		const branch =
+			head.commit === publishedCommit
+				? null
+				: (await resolveArtifactSourceKodyPublishedTip(
+							input.env,
+							source.repo_id,
+					  )) === publishedCommit
+					? kodyPublishedBranchName
+					: undefined
+		if (branch === undefined) {
 			return { ...withCommit, outcome: 'skipped_head_differs' }
 		}
 		const ownerUserId = source.user_id
@@ -192,22 +216,27 @@ async function resumePackage(input: {
 			})
 			return rebuiltOutcome(state, rebuild)
 		}
-		const result = await repoSessionRpc(
-			input.env,
-			sessionId,
-		).publishFromExternalRef({
-			sessionId,
-			sourceId: source.id,
-			userId: ownerUserId,
-			newCommit: publishedCommit,
-			expectedHead: publishedCommit,
-			allowForce: false,
-			baseUrl: input.baseUrl,
-			rebuildPackageArtifacts: false,
-			requestedByUserId: null,
-			deferBundleCheckToRebuild: true,
-			resumeFinalize: true,
-		})
+		const result = await withDeadline(
+			{
+				label: 'repo_session.publish_from_external_ref',
+				timeoutMs: outboundTimeoutMs.durableObjectLongWork,
+			},
+			() =>
+				repoSessionRpc(input.env, sessionId).publishFromExternalRef({
+					sessionId,
+					sourceId: source.id,
+					userId: ownerUserId,
+					newCommit: publishedCommit,
+					...(branch ? { branch } : {}),
+					expectedHead: publishedCommit,
+					allowForce: false,
+					baseUrl: input.baseUrl,
+					rebuildPackageArtifacts: false,
+					requestedByUserId: null,
+					deferBundleCheckToRebuild: true,
+					resumeFinalize: true,
+				}),
+		)
 		if (result.status !== 'already_published') {
 			return {
 				...state,
@@ -239,7 +268,7 @@ export const adminPublishFinalizeResumeCapability = defineDomainCapability(
 		name: 'adminPublishFinalizeResume',
 		contextRuns: 'deny',
 		description:
-			'Finish an interrupted publish of the live published commit for specific saved packages: a publish that moved published_commit but died (Durable Object reset or CPU limit) before the credential stamp, package projection and job attribution, publish note, and bundle artifacts landed. Re-runs checks and those steps at the current published commit only (a sealed commit with attributed jobs and a publish note skips straight to the artifact rebuild); never moves the source or published_commit, and skips packages whose Artifacts HEAD differs. dryRun default is true (reports sealed, stale job count, whether the publish note exists, and unbuilt bundle artifact targets).',
+			'Finish an interrupted publish of the live published commit for specific saved packages: a publish that moved published_commit but died (Durable Object reset or CPU limit) before the credential stamp, package projection and job attribution, publish note, and bundle artifacts landed. Re-runs checks and those steps at the current published commit only (a sealed commit with attributed jobs and a publish note skips straight to the artifact rebuild); never moves the source or published_commit, and skips packages whose published_commit is neither the Artifacts HEAD nor the kody-published tip (published-only codemod publishes). dryRun default is true (reports sealed, stale job count, whether the publish note exists, and unbuilt bundle artifact targets).',
 		keywords: [
 			'admin',
 			'package',

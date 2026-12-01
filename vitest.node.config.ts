@@ -128,6 +128,13 @@ export default mergeConfig(
 					),
 				},
 				{
+					find: './node_modules/.kody-generated/module-source-parser.mjs',
+					replacement: resolve(
+						rootDir,
+						'packages/worker/src/module-source-parser-module.ts',
+					),
+				},
+				{
 					find: './node_modules/.kody-generated/codemode-normalize.mjs',
 					replacement: resolve(
 						rootDir,
@@ -153,6 +160,10 @@ export default mergeConfig(
 			// audit-log sink through a shared spy; see test-support/audit-log-spy.ts.
 			setupFiles: [
 				resolve(rootDir, 'packages/worker/src/test-support/audit-log-spy.ts'),
+				resolve(
+					rootDir,
+					'packages/worker/src/test-support/mail-domain-dns-stub.ts',
+				),
 				resolve(
 					rootDir,
 					'packages/worker/src/test-support/cloudflare-global-stub.ts',

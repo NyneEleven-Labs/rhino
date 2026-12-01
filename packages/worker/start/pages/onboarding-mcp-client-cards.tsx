@@ -1,14 +1,19 @@
 /** @jsxImportSource @emotion/react */
+import { TextLink } from '../components/text-link.tsx'
+import { Button } from '../components/button.tsx'
 import { publicAsset } from '../public-assets.ts'
 import type { CSSObject } from '@emotion/react'
 import type { ReactNode } from 'react'
 import { SiteLink } from '../components/site-link.tsx'
 import { CopyTextButton } from '../components/copy-text-button.tsx'
-import { colors, radius, typography } from '#universal/styles/tokens.ts'
+import {
+	colors,
+	radius,
+	typography,
+	spacing,
+} from '#universal/styles/tokens.ts'
 import {
 	getAccentCalloutCss,
-	getPillButtonCss,
-	mutedLinkCss,
 	nativeDisclosureCss,
 } from '#universal/styles/style-primitives.ts'
 import { renderHighlightedCode } from '../components/syntax-highlight.tsx'
@@ -140,13 +145,9 @@ export function AppIconCard(props: AppIconCardProps) {
 					height={256}
 					css={appIconImgCss}
 				/>
-				<SiteLink
-					href={props.src}
-					download={props.downloadName}
-					css={mutedLinkCss}
-				>
+				<TextLink tone="muted" href={props.src} download={props.downloadName}>
 					Download App Icon
-				</SiteLink>
+				</TextLink>
 				<p css={appIconHintCss}>
 					Right-click the icon and choose Save as (on a phone, long-press), then
 					upload it in ChatGPT. Icons over 10 KB are rejected.
@@ -226,15 +227,16 @@ export function PrimaryActionLink(props: {
 }) {
 	return (
 		<div css={deepLinkCss}>
-			<SiteLink
+			<Button
 				href={props.href}
 				target={props.external ? '_blank' : undefined}
 				rel={props.external ? 'noreferrer noopener' : undefined}
 				data-onboarding-connect-action="true"
-				css={deepLinkButtonCss}
+				variant="primary"
+				size="lg"
 			>
 				{props.label}
-			</SiteLink>
+			</Button>
 		</div>
 	)
 }
@@ -245,13 +247,14 @@ export function InstallDeepLink(props: {
 }) {
 	return (
 		<div css={deepLinkCss}>
-			<SiteLink
+			<Button
 				href={props.href}
 				data-onboarding-connect-action="true"
-				css={deepLinkButtonCss}
+				variant="primary"
+				size="lg"
 			>
 				{props.label}
-			</SiteLink>
+			</Button>
 			<small css={deepLinkNoteCss}>
 				Your client will still ask you to authorize access afterwards.
 			</small>
@@ -267,13 +270,14 @@ export function PluginPrimaryInstall(props: {
 }) {
 	return (
 		<div data-testid="onboarding-mcp-plugin-primary" css={deepLinkCss}>
-			<SiteLink
+			<Button
 				href={props.href}
 				data-onboarding-connect-action="true"
-				css={deepLinkButtonCss}
+				variant="primary"
+				size="lg"
 			>
 				{props.label}
-			</SiteLink>
+			</Button>
 			{props.alternativeValue ? (
 				<p
 					data-testid="onboarding-mcp-plugin-alternative"
@@ -298,11 +302,9 @@ export function PluginPrimaryInstall(props: {
 
 const deepLinkCss: CSSObject = {
 	display: 'grid',
-	gap: '0.45rem',
+	gap: spacing.sm,
 	justifyItems: 'start',
 }
-
-const deepLinkButtonCss = getPillButtonCss()
 
 const deepLinkNoteCss: CSSObject = {
 	color: colors.textMuted,
@@ -313,7 +315,7 @@ const pluginAlternativeCss: CSSObject = {
 	display: 'flex',
 	flexWrap: 'wrap' as const,
 	alignItems: 'center',
-	gap: '0.35rem 0.5rem',
+	gap: `${spacing.xs} ${spacing.sm}`,
 	margin: 0,
 	color: colors.textMuted,
 	fontSize: '0.88rem',
@@ -337,8 +339,8 @@ const snippetHeadCss: CSSObject = {
 	display: 'flex',
 	justifyContent: 'space-between',
 	alignItems: 'center',
-	gap: '0.6rem',
-	padding: '0.5rem 0.6rem 0.5rem 1.1rem',
+	gap: spacing.sm,
+	padding: `${spacing.sm} ${spacing.sm} ${spacing.sm} ${spacing.md}`,
 	borderBottom: `1px solid color-mix(in srgb, ${colors.border} 65%, ${colors.surface})`,
 	'@media (max-width: 720px)': {
 		flexWrap: 'wrap' as const,
@@ -358,18 +360,18 @@ const snippetActionCss: CSSObject = {
 	flexWrap: 'wrap' as const,
 	alignItems: 'center',
 	justifyContent: 'flex-end',
-	gap: '0.4rem',
+	gap: spacing.sm,
 	'& > button, & > a': {
 		fontSize: '0.88rem',
-		padding: '0.5rem 1rem',
+		padding: `${spacing.sm} ${spacing.md}`,
 	},
 }
 
 const appIconBodyCss: CSSObject = {
 	display: 'grid',
 	justifyItems: 'start',
-	gap: '0.75rem',
-	padding: '1rem 1.2rem',
+	gap: spacing.md,
+	padding: `${spacing.md} ${spacing.md}`,
 }
 
 const appIconImgCss: CSSObject = {
@@ -391,7 +393,7 @@ const appIconHintCss: CSSObject = {
 const snippetPreCss: CSSObject = {
 	'& pre': {
 		margin: 0,
-		padding: '1rem 1.2rem',
+		padding: `${spacing.md} ${spacing.md}`,
 		font: '500 0.92rem/1.6 ui-monospace, "SF Mono", Menlo, monospace',
 		whiteSpace: 'pre-wrap' as const,
 		wordBreak: 'break-word' as const,
@@ -415,7 +417,7 @@ function getClientNoteCss(accentColor: string) {
 	return {
 		...getAccentCalloutCss({ accentColor }),
 		margin: 0,
-		padding: '0.55rem 0.85rem',
+		padding: `${spacing.sm} ${spacing.md}`,
 		backgroundColor: `oklch(from ${accentColor} l c h / 0.08)`,
 		color: colors.textMuted,
 		fontSize: typography.fontSize.sm,
@@ -432,15 +434,15 @@ const clientCautionCss = getClientNoteCss(warningAccent)
 const mcpSetupNoteParagraphCss: CSSObject = {
 	margin: 0,
 	'& + &': {
-		marginTop: '0.4rem',
+		marginTop: spacing.sm,
 	},
 }
 
 const mcpSetupStepsCss: CSSObject = {
 	margin: 0,
-	paddingLeft: '1.35rem',
+	paddingLeft: spacing.lg,
 	display: 'grid',
-	gap: '0.35rem',
+	gap: spacing.xs,
 	color: colors.text,
 	lineHeight: 1.5,
 	maxWidth: '72ch',

@@ -15,7 +15,7 @@
   "description": "Your agents' cloud: the memory, keys, code, and automations your AI agent keeps, portable across every MCP host",
   "lint-staged": {
     "*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}": [
-      "oxlint --fix",
+      "oxlint --fix --no-error-on-unmatched-pattern",
       "oxfmt --no-error-on-unmatched-pattern"
     ],
     "*.{json,jsonc,md,css,yml,yaml}": [
@@ -78,6 +78,7 @@
     "deploy-guardrails:check": "node tools/check-deploy-guardrails.ts",
     "workflows:check": "node tools/check-workflow-refs.ts",
     "origin-production-exports:check": "node tools/check-origin-production-exports.ts",
+    "capabilities:manifest": "KODY_UPDATE_CAPABILITY_MANIFEST=1 vitest run --config vitest.node.config.ts packages/worker/src/mcp/capabilities/capability-manifest.node.test.ts",
     "worker-startup-bundles:check": "node tools/check-worker-startup-bundles.ts",
     "worker-startup-time:check": "node tools/check-worker-startup-time.ts",
     "migrations:check": "node tools/check-migrations.ts",
@@ -89,11 +90,13 @@
     "preview:manual-test": "node tools/preview-manual-test.ts",
     "control-kody": "node tools/control-kody.ts",
     "latency-bench": "node tools/latency-bench/run.ts",
+    "app-perf": "node tools/app-perf/run.ts",
     "local-execute:upload-memory": "node --import tsx tools/local-execute-upload-memory.ts",
     "maintenance-mode": "node tools/maintenance-mode.ts",
     "site-perf": "node tools/site-perf/collect.ts",
     "generate-types": "node tools/generate-worker-configuration-types.ts",
     "generate-types:check": "node tools/check-worker-configuration-types.ts",
+    "mockup": "node --env-file-if-exists=packages/worker/.env tools/mockup.ts",
     "routes:generate": "node tools/generate-start-route-tree.ts",
     "routes:generate:check": "node tools/check-start-route-tree.ts",
     "typecheck": "node tools/run-nx.ts run-many -t typecheck && npm run typecheck:start",
@@ -106,9 +109,9 @@
     "validate": "node tools/run-validate.ts",
     "validate:fix": "npm run lint:fix && npm run format",
     "test:e2e:ensure": "node tools/ensure-playwright-browser.ts",
-    "test:e2e:a11y": "playwright test e2e/a11y.spec.ts",
     "test:e2e:run": "node tools/run-nx.ts run worker:test-e2e",
     "test:e2e:ui": "playwright test --ui",
+    "ui:verify": "node tools/ui-verify.ts",
     "test:mcp": "node tools/run-nx.ts run worker:test-mcp",
     "hooks:ensure": "node tools/ensure-cloud-agent-hooks.ts",
     "prepare": "husky && node tools/ensure-cloud-agent-hooks.ts",
@@ -121,7 +124,8 @@
     "desktop:dev": "npm run build --workspace @kodycodes/cli && npm start --workspace @kodycodes/desktop",
     "desktop:pack": "npm run build --workspace @kodycodes/cli && npm run pack --workspace @kodycodes/desktop",
     "desktop:validate": "npm run validate --workspace @kodycodes/desktop",
-    "viewers:measure": "node tools/measure-file-viewers.ts"
+    "viewers:measure": "node tools/measure-file-viewers.ts",
+    "ui-audit": "node tools/ui-audit/run.ts"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.13.0",

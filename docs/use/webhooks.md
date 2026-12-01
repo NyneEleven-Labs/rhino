@@ -123,6 +123,21 @@ history also appears under [Activity](./activity.md) (`/@<slug>/-/activity` and
 the `runs` capabilities). List, mint, rotate, apply, and synthetic dispatch
 never return the credential URL.
 
+### Remove an orphaned webhook URL
+
+A minted URL whose webhook is absent from the serving manifest is orphaned. The
+[webhook handler](../../packages/worker/src/webhooks/http.ts) rejects delivery
+to it. `webhookList` returns orphaned URLs in `orphaned_endpoints`, and the
+package's settings page lists them under Webhooks as "No longer declared" with a
+Remove URL button. Remove one with `webhookEndpointDelete` (`packageId` or
+`kodyId`, plus `endpointId`), or
+`DELETE /v1/webhooks/endpoints/{endpointId}?kodyId=<packageKodyId>` on the Open
+API (`packageId` works in place of `kodyId`). The URL stops resolving, any
+enablement for it is turned off, and the removal is written to the audit log.
+[Removal rejects URLs for declared webhooks](../../packages/worker/src/webhooks/service.node.test.ts);
+turn those off from Triggers or rotate them. Publishing a version that restores
+a missing declaration lets you reuse its saved URL if you have not removed it.
+
 ## Manage webhook URLs in package settings
 
 Webhooks belong to the package that declares them, so the signed-in owner
@@ -140,8 +155,12 @@ package declares, joined with its minted state, one card per webhook:
   `webhookUrlApply` (same handle) or paste the new URL into the provider. The
   card shows “Previous URL active until …” during that overlap.
 - **Turn off** is available from the package's Triggers tab. The URL remains
-  minted but answers 404. Turn it back on by Approving the same URL again; the
-  HMAC secret stays the same.
+  minted but answers 404. Its enabler can turn it back on with
+  `enablementEnable` (for example from a package app's toggle): no new approval
+  is needed while its URL, credential picks, apply destination, and the
+  package's capabilities and credential needs match what was approved. Otherwise
+  Approve the same URL again; the refusal says what changed. The HMAC secret
+  stays the same.
 
 Rotate changes the URL secret, not whether the webhook is on. A webhook with no
 enablement or a paused enablement answers 409 `enablement_not_on` with its
@@ -675,6 +694,33 @@ window:
 is missing, unparseable, or older than `toleranceSeconds` (default 300) are
 rejected with the same generic 401 as a bad HMAC.
 
+### Standard Webhooks
+
+For a symmetric [Standard Webhooks](https://www.standardwebhooks.com/) sender,
+save its issued signing key as a Key and select the `standard-webhooks` profile:
+
+```json
+{
+	"verification": {
+		"type": "hmac-sha256",
+		"profile": "standard-webhooks",
+		"header": "webhook-signature",
+		"encoding": "base64",
+		"secretName": "incomingWebhookKey"
+	},
+	"replay": {
+		"deliveryIdHeader": "webhook-id",
+		"timestampHeader": "webhook-timestamp",
+		"timestampFormat": "unix-seconds"
+	}
+}
+```
+
+Use the sender's header names if they differ. Kody verifies a version 1
+signature against the original body bytes, the delivery ID, and the timestamp.
+The profile decodes the issued `whsec_` key and deduplicates retries by the
+signed delivery ID. Set a replay tolerance of up to 300 seconds.
+
 ### Bitbucket Cloud
 
 Omit `secretName` so `webhookUrlMint` stores package-owned HMAC on the URL
@@ -820,12 +866,14 @@ webhook declaration per export.
 Republishing a package that removes or renames a webhook deactivates that
 ingress (unknown name → 404). Turn a webhook off with `enablementDisable`
 without deleting the mint; the URL answers 404 before rate limiting and without
-recording a delivery. Turn it back on by Approving that same URL again; the HMAC
-secret is unchanged. Rotate the URL secret with `webhookUrlRotate` when a
-credential may have leaked, then call `webhookUrlApply` again with the same
-handle so providers get the new URL. The
-[settings card](#manage-webhook-urls-in-package-settings) describes the 24-hour
-/ first-accepted-delivery overlap. Changing `verification.secretName` or
+recording a delivery. Its enabler turns it back on with `enablementEnable` when
+nothing changed since Approve (same URL, credential picks, apply destination,
+package capabilities and needs, and scopes); otherwise Approve that same URL
+again. Deleting the URL revokes the approval. The HMAC secret is unchanged.
+Rotate the URL secret with `webhookUrlRotate` when a credential may have leaked,
+then call `webhookUrlApply` again with the same handle so providers get the new
+URL. The [settings card](#manage-webhook-urls-in-package-settings) describes the
+24-hour / first-accepted-delivery overlap. Changing `verification.secretName` or
 rotating the secret value it names keeps the previous signing key valid for the
 same 24-hour window (a delivery that verifies under the new key retires it
 early). A webhook that declares HMAC still never falls back to the URL secret.

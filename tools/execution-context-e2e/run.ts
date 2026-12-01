@@ -5,7 +5,7 @@
  * assert no workerd is left, then revoke and delete.
  * See docs/contributing/execution-context-e2e.md.
  */
-import { execFileSync, fork } from 'node:child_process'
+import { execFileSync, fork, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -223,6 +223,55 @@ export default async function main(params) {
 	}).catch((error: Error) => log(`package delete failed: ${error.message}`))
 }
 
+/**
+ * The online daemon config sets the running daemon's concurrency: Kody pushes
+ * `grant.update`, the daemon reports the new limit, and the process that was
+ * already running keeps running (no restart, no reconnect).
+ */
+async function changeMaxConcurrentLive(
+	session: RehearsalSession,
+	ecid: string,
+	pid: number | undefined,
+) {
+	const reported = async () => {
+		const got = (await session.api('executionContextGet', { id: ecid })) as {
+			context?: {
+				status?: string
+				capabilities?: { maxConcurrent?: number }
+			}
+		}
+		return got?.context?.capabilities?.maxConcurrent
+	}
+	const before = await reported()
+	const after = before === 3 ? 4 : 3
+	await session.api('executionContextDaemonConfig', {
+		id: ecid,
+		max_concurrent: after,
+	})
+	const deadline = Date.now() + 60_000
+	while ((await reported()) !== after) {
+		if (Date.now() > deadline)
+			throw new Error(
+				`The running daemon never reported max_concurrent ${after} (still ${String(await reported())}).`,
+			)
+		await delay(1000)
+	}
+	if (pid === undefined || !isRunning(pid))
+		throw new Error('The daemon process exited during the config change.')
+	log(
+		`max_concurrent ${String(before)} -> ${after} applied live via executionContextDaemonConfig; daemon pid ${pid} kept running (no restart)`,
+	)
+}
+
+function isRunning(pid: number) {
+	try {
+		process.kill(pid, 0)
+		return true
+	} catch {
+		return false
+	}
+}
+
 async function main() {
 	// With `preview-seed:team-org` the seed user is in two orgs and OAuth makes
 	// it pick one; the context lives in the personal org.
@@ -232,6 +281,16 @@ async function main() {
 		{ orgSlug: 'user-me' },
 	)
 	let ecid: string | null = null
+	// Its own process: `cli` blocks this one while a run is in flight.
+	const lanServer = spawn(
+		process.execPath,
+		[
+			'-e',
+			`const server = require('node:http').createServer((_request, response) => response.end('lan:from-the-machine'))
+server.listen(0, '127.0.0.1', () => console.log(server.address().port))`,
+		],
+		{ stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true },
+	)
 	try {
 		const token = await mintCliToken(
 			session,
@@ -259,6 +318,93 @@ async function main() {
 		})
 		await cli(env, ['context', 'commands', 'on', '--context', name, '--json'])
 		log('host commands turned on locally')
+		const lanFile = join(folder, 'lan.json')
+		writeFileSync(
+			lanFile,
+			JSON.stringify({ name: 'e2e-lan', hosts: ['192.0.2.10'], ports: [443] }),
+		)
+		const defined = JSON.parse(
+			await cli(env, [
+				'context',
+				'capability',
+				'add',
+				'lan',
+				lanFile,
+				'--json',
+			]),
+		) as { contexts: Array<{ id: string; error?: string }> }
+		const told = defined.contexts.find((context) => context.id === ecid)
+		if (!told || told.error) {
+			throw new Error(
+				`Kody did not accept this machine's capability report: ${told?.error ?? 'context not reported'}`,
+			)
+		}
+		const removed = JSON.parse(
+			await cli(env, [
+				'context',
+				'capability',
+				'remove',
+				'lan',
+				'e2e-lan',
+				'--json',
+			]),
+		) as { contexts: Array<{ id: string; error?: string }> }
+		if (removed.contexts.some((context) => context.error)) {
+			throw new Error('Kody did not accept the capability removal.')
+		}
+		log('machine access definition reported to Kody and removed')
+		const commandFile = join(folder, 'command.json')
+		writeFileSync(
+			commandFile,
+			JSON.stringify({
+				name: 'e2e-named',
+				exec: [
+					process.execPath,
+					'-e',
+					'console.log("named:" + process.argv[1])',
+				],
+				args: [[{ pattern: '[a-z]+' }]],
+			}),
+		)
+		const named = JSON.parse(
+			await cli(env, [
+				'context',
+				'capability',
+				'add',
+				'command',
+				commandFile,
+				'--json',
+			]),
+		) as { contexts: Array<{ id: string; error?: string }> }
+		if (named.contexts.some((context) => context.error)) {
+			throw new Error('Kody did not accept the named command.')
+		}
+		const [lanPortLine] = (await once(lanServer.stdout, 'data')) as [Buffer]
+		const lanPort = Number(String(lanPortLine).trim())
+		if (!Number.isInteger(lanPort) || lanPort < 1) {
+			throw new Error('The local test server did not report its port.')
+		}
+		writeFileSync(
+			lanFile,
+			JSON.stringify({
+				name: 'e2e-local',
+				hosts: ['127.0.0.1'],
+				ports: [lanPort],
+			}),
+		)
+		const local = JSON.parse(
+			await cli(env, [
+				'context',
+				'capability',
+				'add',
+				'lan',
+				lanFile,
+				'--json',
+			]),
+		) as { contexts: Array<{ id: string; error?: string }> }
+		if (local.contexts.some((context) => context.error)) {
+			throw new Error('Kody did not accept the local network destination.')
+		}
 
 		const daemon = fork(
 			join(import.meta.dirname, 'daemon-host.cjs'),
@@ -277,6 +423,7 @@ async function main() {
 			await delay(2000)
 		}
 		log('daemon online')
+		await changeMaxConcurrentLive(session, ecid, daemon.pid)
 
 		writeFileSync(join(folder, 'seed.txt'), 'from the host')
 		const module = join(home, 'module.ts')
@@ -293,7 +440,14 @@ export default async function main() {
 		command: ${JSON.stringify(shellCommand)},
 		cwd: folder,
 	})
-	return { seed, sum: 20 + 22, shell }
+	const named = await kody.command.run({ capability: 'e2e-named', args: ['hello'] })
+	const refused = await kody.command
+		.run({ capability: 'e2e-named', args: ['hello; id'] })
+		.then(() => 'ran', (error) => String(error))
+	const lan = await fetch('http://127.0.0.1:${lanPort}/').then((response) => response.text())
+	const lanRefused = await fetch('http://127.0.0.1:${lanPort === 65535 ? lanPort - 1 : lanPort + 1}/')
+		.then(() => 'reached', (error) => 'lan-refused: ' + String(error))
+	return { seed, sum: 20 + 22, shell, named: { out: named.stdout, refused }, lan, lanRefused }
 }
 `,
 		)
@@ -318,6 +472,22 @@ export default async function main() {
 		if (shell?.exitCode !== 0 || !shell.stdout?.includes(shellMarker))
 			throw new Error(`The host command did not run: ${JSON.stringify(shell)}`)
 		log(`host command ok on ${process.platform}`)
+		if (
+			!output.includes('named:hello') ||
+			!output.includes('machine_command_args_refused')
+		)
+			throw new Error(
+				'The named command did not run, or its bad arguments were not refused.',
+			)
+		log(`named command ok on ${process.platform}`)
+		if (
+			!output.includes('lan:from-the-machine') ||
+			!output.includes('lan-refused:')
+		)
+			throw new Error(
+				'The run did not reach the named local network destination, or reached a port it does not cover.',
+			)
+		log(`named local network destination ok on ${process.platform}`)
 
 		await runWorkflowStepOnContext(session)
 
@@ -347,6 +517,7 @@ export default async function main() {
 			log('revoked and deleted the context')
 		}
 		await session.close()
+		lanServer.kill()
 		rmSync(home, { recursive: true, force: true })
 		rmSync(folder, { recursive: true, force: true })
 	}

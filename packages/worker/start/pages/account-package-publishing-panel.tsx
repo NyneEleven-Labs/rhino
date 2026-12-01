@@ -1,13 +1,10 @@
 /** @jsxImportSource @emotion/react */
+import { Button } from '../components/button.tsx'
 import type { ReactNode } from 'react'
 import { css } from '@emotion/react'
 import { SiteLink } from '../components/site-link.tsx'
 import { shortCommunityCommit } from '#universal/community-display.ts'
 import { routes } from '#universal/routes.ts'
-import {
-	getAccentCalloutCss,
-	getPillButtonCss,
-} from '#universal/styles/style-primitives.ts'
 import {
 	colors,
 	radius,
@@ -15,6 +12,7 @@ import {
 	typography,
 } from '#universal/styles/tokens.ts'
 import type { AccountPackageDetail } from '#universal/loader-data.ts'
+import { AccountManagementPanel } from './account-management-components.tsx'
 
 function hasUnpublishedPackageCommit(packageDetail: AccountPackageDetail) {
 	if (!packageDetail.pendingCommitKnown) return false
@@ -82,6 +80,18 @@ function unpublishedCommitCountCopy(packageDetail: AccountPackageDetail) {
 	return `${count} commit${count === 1 ? '' : 's'} not yet published`
 }
 
+function publicReleaseIntro(
+	packageDetail: Pick<AccountPackageDetail, 'lockedAt' | 'heldForApproval'>,
+) {
+	if (packageDetail.lockedAt) {
+		return 'Which version is live? It stays on the last reviewed commit until you publish a newer one.'
+	}
+	if (packageDetail.heldForApproval) {
+		return 'Which version is live? The last approved commit. A newer one is built and goes live when you approve its new capabilities.'
+	}
+	return 'Which version is live? The newest published commit. With the publish lock on, it stays on the last reviewed commit until you publish a newer one.'
+}
+
 /**
  * Public release: what is live, what is newer, a commit picker into the
  * approve flow, and a single primary publish/promote action (plus lock /
@@ -112,33 +122,42 @@ export function PackagePublishingPanel(input: {
 		: []
 
 	return (
-		<section
-			data-testid="package-publishing-panel"
-			aria-labelledby={headingId}
-			css={css({
-				...getAccentCalloutCss(),
-				display: 'grid',
-				gap: spacing.sm,
-				minWidth: 0,
-			})}
+		<AccountManagementPanel
+			testId="package-publishing-panel"
+			headingId={headingId}
+			title="Public release"
+			description={
+				<span data-testid="package-public-release-intro">
+					{publicReleaseIntro(packageDetail)}
+				</span>
+			}
 		>
-			<div css={css({ display: 'grid', gap: spacing.xs })}>
-				<h3 id={headingId} css={headingCss}>
-					Public release
-				</h3>
-				<p
-					css={css({ margin: 0, color: colors.textMuted })}
-					data-testid="package-public-release-intro"
-				>
-					Choose which version of this package is live.
-				</p>
-			</div>
 			<div css={css({ display: 'grid', gap: spacing.xs })}>
 				<p
 					css={css({ margin: 0, color: colors.text })}
 					data-testid="package-publishing-live"
 				>
-					{packageDetail.publishedCommit ? (
+					{packageDetail.heldForApproval ? (
+						<>
+							{'Live for everyone: commit '}
+							<code
+								data-testid="package-serving-commit"
+								title={packageDetail.heldForApproval.servingCommit}
+							>
+								{shortCommunityCommit(
+									packageDetail.heldForApproval.servingCommit,
+								)}
+							</code>
+							{'. Held for approval: commit '}
+							<code
+								data-testid="package-held-commit"
+								title={packageDetail.heldForApproval.heldCommit}
+							>
+								{shortCommunityCommit(packageDetail.heldForApproval.heldCommit)}
+							</code>
+							{' is built but not live until you approve its new capabilities.'}
+						</>
+					) : packageDetail.publishedCommit ? (
 						<>
 							{`Live: ${packageDetail.publishedVersion ? `${packageDetail.publishedVersion}, ` : ''}published commit `}
 							<code
@@ -190,24 +209,28 @@ export function PackagePublishingPanel(input: {
 					alignItems: 'center',
 				})}
 			>
-				<SiteLink
-					href={approveHref}
-					data-testid="account-approve-publish"
-					css={css({
-						...(needsAction
-							? getPillButtonCss({ size: 'sm' })
-							: {
-									color: colors.textMuted,
-									fontSize: typography.fontSize.sm,
-									textDecoration: 'underline',
-									textUnderlineOffset: '0.15em',
-								}),
-						display: 'inline-flex',
-						textDecoration: needsAction ? 'none' : 'underline',
-					})}
-				>
-					{primaryPublishLabel(packageDetail)}
-				</SiteLink>
+				{needsAction ? (
+					<Button
+						href={approveHref}
+						data-testid="account-approve-publish"
+						variant="primary"
+					>
+						{primaryPublishLabel(packageDetail)}
+					</Button>
+				) : (
+					<SiteLink
+						href={approveHref}
+						data-testid="account-approve-publish"
+						css={css({
+							color: colors.textMuted,
+							fontSize: typography.fontSize.sm,
+							textDecoration: 'underline',
+							textUnderlineOffset: '0.15em',
+						})}
+					>
+						{primaryPublishLabel(packageDetail)}
+					</SiteLink>
+				)}
 			</div>
 			{pickerCommits.length > 0 ? (
 				<details data-testid="package-release-commit-picker" css={pickerCss}>
@@ -255,16 +278,9 @@ export function PackagePublishingPanel(input: {
 					? 'Publish lock is on. Agents cannot publish without your approval.'
 					: 'Publish lock is off. Click the lock icon above so agents cannot publish without your approval.'}
 			</p>
-		</section>
+		</AccountManagementPanel>
 	)
 }
-
-const headingCss = css({
-	margin: 0,
-	fontSize: typography.fontSize.base,
-	fontWeight: typography.fontWeight.semibold,
-	color: colors.text,
-})
 
 const pickerCss = css({
 	display: 'grid',

@@ -1,18 +1,22 @@
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
+import { recordRecapEvent } from '#worker/usage/record-recap-event.ts'
+import { hasProfilePackageApp } from '#worker/package-app-profile-host.ts'
+import { buildPackageAppPathMountCutoverLocation } from '#worker/package-runtime/package-app-path-mount-cutover.ts'
 import { personIdFromStored } from '@kody-internal/shared/owner-person-ids.ts'
-import type {
-	RuntimePackageAppIdentity,
-	RuntimePackageAppVisitor,
-} from '@kody-internal/shared/runtime-worker.ts'
+import type { RuntimePackageAppIdentity } from '@kody-internal/shared/runtime-worker.ts'
 import { html } from 'remix/html-template'
 import { packageAppOauthPaths } from '#universal/package-app-oauth-paths.ts'
 import { createHtmlResponse } from 'remix/response/html'
 import {
 	buildPackageAppCustomHostnameUrl,
+	buildPackageAppRootOrigin,
+	isProfilePackage,
 	buildPackageAppOpenPath,
 	buildPackageAppPath,
 	buildPackageAppSubdomainPath,
-	buildPackageAppSubdomainUrl,
 	buildPackagePagePath,
+	packageAppHostEntryQueryParam,
+	resolveHostedPackageAppUrl,
 } from '@kody-internal/shared/public-urls.ts'
 import {
 	isPackageAppHostProbePath,
@@ -62,7 +66,17 @@ import {
 	createPackageAppHandoffToken,
 	packageAppHandoffQueryParam,
 } from '#app/package-app-handoff.ts'
+import {
+	consumePackageAppOpenLinkToken,
+	packageAppOpenLinkQueryParam,
+	packageAppOpenLinkSessionTtlMs,
+} from '#worker/app-visit/open-link.ts'
 import { createHealthHandler } from '#app/handlers/health.ts'
+import {
+	needsPackageAppRunConsentForPerson,
+	packageAppRunConsentResponse,
+} from '#app/package-app-run-consent.ts'
+import { packageAppRunConsentRequiredHeader } from '#worker/app-visit/run-consent-url.ts'
 import {
 	findLivePackageAppOauthGrant,
 	notePackageAppOauthGrantUse,
@@ -71,11 +85,13 @@ import {
 	handlePackageAppOauthHostAuth,
 	isPackageAppOauthHostAuthPath,
 } from '#app/package-app-oauth-host-auth.ts'
-import {
-	resolvePackageAppOrgOwnerByHandle,
-	resolvePackageAppOwnerByStableUserId,
-} from '#app/package-app-owner.ts'
+import { resolvePackageAppOrgOwnerByHandle } from '#app/package-app-owner.ts'
 import { viewerCanExecutePackageApp } from '#app/package-viewer-access.ts'
+import {
+	authorizePackageAppVisitorForOrg,
+	packageAppVisitSessionFor,
+	type AuthorizedPackageAppServe,
+} from '#app/package-app-visit-authorization.ts'
 import {
 	createPackageAppSessionCookie,
 	readPackageAppSession,
@@ -87,18 +103,15 @@ import {
 	parsePackageAppSubdomainPath,
 	servePackageAppRequest,
 } from '#app/handlers/package-app.ts'
-import type { PackageAppServeOwner } from '#worker/package-runtime/package-app-serve.ts'
 import { resolveInternetVisibleApprovedCommit } from '#app/package-app-internet-visible.ts'
 import {
+	destroyPackageAppTicketCookie,
 	mintPackageAppTicketCookie,
 	readPackageAppTicket,
 } from '#app/package-app-ticket.ts'
 import {
-	cachePackageAppAccessDecision,
 	logPackageAppAccessEvent,
 	logSampledPackageAppTicketAllow,
-	readCachedPackageAppAccessDecision,
-	readOrgAccessEpoch,
 } from '#app/package-app-access-decision.ts'
 import {
 	maybeHandleLegacyPackageAppSubdomainMount,
@@ -112,7 +125,6 @@ import {
 	type ServerTimingEntry,
 	unaccountedServerTimingMs,
 } from '#worker/server-timing.ts'
-import { loadOrgBindingForOrg } from '#worker/orgs/repo.ts'
 import {
 	getRequestContext,
 	runWithRequestContext,
@@ -181,11 +193,20 @@ import { resolvePublicPackageAppLocation } from '#worker/package-app-public-url.
  * package browser code, and moving it would widen the package-app domain's
  * surface for no benefit. It 404s here. Retired
  * `/@{username}/connectors/*` paths also 404 here.
+ * Remove when: production `PACKAGE_APP_LEGACY_HOSTS` is empty and legacy `/packages` mount and `/_kody/auth` hits stay at zero.
  */
 
+/** Drops a handoff or open-link token, so neither is replayed or reaches app code. */
 function withoutHandoffToken(url: URL) {
 	const cleaned = new URL(url)
 	cleaned.searchParams.delete(packageAppHandoffQueryParam)
+	cleaned.searchParams.delete(packageAppOpenLinkQueryParam)
+	return cleaned
+}
+
+function withoutAppHostEntryMarker(url: URL) {
+	const cleaned = new URL(url)
+	cleaned.searchParams.delete(packageAppHostEntryQueryParam)
 	return cleaned
 }
 
@@ -244,6 +265,24 @@ async function buildHandoffHostedTarget(input: {
 }) {
 	const restPath =
 		input.packagePath.restPath === '/' ? null : input.packagePath.restPath
+	const appHostOrigin = input.url.searchParams.has(
+		packageAppHostEntryQueryParam,
+	)
+		? buildPackageAppRootOrigin({
+				packageAppOrigin: input.packageAppOrigin,
+				username: input.packagePath.username,
+				kodyId: input.kodyId,
+			})
+		: null
+	if (appHostOrigin) {
+		const target = new URL(
+			buildPackageAppCustomHostnameUrl({ origin: appHostOrigin, restPath }),
+		)
+		target.search = withoutAppHostEntryMarker(
+			withoutHandoffToken(input.url),
+		).search
+		return target
+	}
 	const publicLocation = await resolvePublicPackageAppLocation({
 		env: input.env,
 		username: input.packagePath.username,
@@ -252,29 +291,33 @@ async function buildHandoffHostedTarget(input: {
 	})
 	const target = new URL(
 		publicLocation?.hostedUrl ??
-			buildPackageAppSubdomainUrl({
-				packageAppOrigin: input.packageAppOrigin,
+			resolveHostedPackageAppUrl({
+				packageAppBaseUrl: input.packageAppOrigin,
+				appBaseUrl: input.packageAppOrigin,
 				username: input.packagePath.username,
 				kodyId: input.kodyId,
 				restPath,
 			}),
 	)
-	target.search = withoutHandoffToken(input.url).search
+	target.search = withoutAppHostEntryMarker(
+		withoutHandoffToken(input.url),
+	).search
 	return target
 }
 
 /**
- * Sync subdomain URL (tests and call sites that already know there is no
- * custom hostname). Prefer {@link buildHandoffHostedTarget} for handoff.
+ * Sync hosted URL for call sites that already know there is no custom
+ * hostname. Prefer {@link buildHandoffHostedTarget} for handoff.
  */
-function buildSubdomainTarget(input: {
+function buildHostedTarget(input: {
 	packageAppOrigin: string
 	packagePath: PackageAppPath
 	url: URL
 }) {
 	const target = new URL(
-		buildPackageAppSubdomainUrl({
-			packageAppOrigin: input.packageAppOrigin,
+		resolveHostedPackageAppUrl({
+			packageAppBaseUrl: input.packageAppOrigin,
+			appBaseUrl: input.packageAppOrigin,
 			username: input.packagePath.username,
 			kodyId: input.packagePath.kodyId,
 			restPath:
@@ -290,6 +333,7 @@ function buildSubdomainTarget(input: {
  * authenticates and starts a fresh handoff.
  */
 function buildAppOriginEntryUrl(input: {
+	env: Env
 	appBaseUrl: string
 	packagePath: PackageAppPath
 	url: URL
@@ -303,6 +347,19 @@ function buildAppOriginEntryUrl(input: {
 		})}`,
 	)
 	entry.search = withoutHandoffToken(input.url).search
+	// Root-mounted on a package-app host: the app's own host, or the owner's
+	// bare host when this is their profile package.
+	const hostKind = parsePackageAppRequestHost({
+		env: input.env,
+		url: input.url,
+	})?.kind
+	if (
+		hostKind === 'app-subdomain' ||
+		(hostKind === 'user-subdomain' &&
+			input.packagePath.mount === 'custom-hostname')
+	) {
+		entry.searchParams.set(packageAppHostEntryQueryParam, '1')
+	}
 	return entry
 }
 
@@ -374,6 +431,58 @@ function createPackageAppSessionRequiredResponse(input: {
 	)
 }
 
+/**
+ * Terminal response for an open link that cannot start a visit: expired,
+ * already used, minted for another app or host, or no longer authorized.
+ */
+function createOpenLinkRejectedResponse(input: { request: Request }) {
+	const headers = {
+		'Cache-Control': 'no-store',
+		'X-Kody-Open-Link': 'rejected',
+	}
+	const message =
+		'This open link cannot be used. It may have expired, already been used, or been made for another app.'
+	const nextStep =
+		'Ask your agent to call appOpenLink (or run kody app open-link) again and open the new link.'
+	if (wantsJson(input.request)) {
+		return Response.json(
+			{ error: 'app_open_link_rejected', message, next_step: nextStep },
+			{ status: 403, headers },
+		)
+	}
+	return createHtmlResponse(
+		html`<!doctype html>
+			<html lang="en">
+				<head>
+					<meta charset="utf-8" />
+					<meta name="viewport" content="width=device-width, initial-scale=1" />
+					<title>This open link cannot be used</title>
+					<style>
+						:root {
+							color-scheme: light dark;
+							font-family: ui-sans-serif, system-ui, sans-serif;
+							line-height: 1.5;
+						}
+						main {
+							box-sizing: border-box;
+							max-width: 34rem;
+							margin: 0 auto;
+							padding: min(12vh, 6rem) 1.25rem;
+						}
+					</style>
+				</head>
+				<body>
+					<main>
+						<h1>This open link cannot be used</h1>
+						<p>${message}</p>
+						<p>${nextStep}</p>
+					</main>
+				</body>
+			</html>`,
+		{ status: 403, headers },
+	)
+}
+
 function redirectToPackagePage(input: {
 	env: Env
 	request: Request
@@ -391,129 +500,6 @@ function redirectToPackagePage(input: {
 		}),
 		status: input.status ?? 302,
 	})
-}
-
-export type AuthorizedPackageAppServe =
-	| {
-			kind: 'ok'
-			owner: PackageAppServeOwner
-			visitor: RuntimePackageAppVisitor
-			/** Org `access_epoch` the decision was made at. */
-			epoch: number
-			visitorEmail: string
-			sessionIssuedAt: number
-	  }
-	| { kind: 'session-required' }
-	| {
-			kind: 'forbidden'
-			visitorEmail: string
-			/** The live session person, for an identity-only internet-visible serve. */
-			person: RuntimePackageAppIdentity
-	  }
-
-/**
- * Resolve the org named in the host/path, confirm the session person is still
- * live, and authorize `app:execute` in that org. The visitor keeps their live
- * org role; the owner is the org, not the visitor's personal account.
- *
- * The decision is cached in KV per org `access_epoch`
- * (`package-app-access-decision.ts`): the epoch is read first, so a decision
- * computed concurrently with an access write is stored under the epoch it
- * may already be stale for, never under the new one.
- */
-export async function authorizePackageAppVisitorForOrg(input: {
-	env: Env
-	stableUserId: string
-	issuedAt: number
-	handle: string
-	/** Package slug so app:execute is checked on that app, not any grant. */
-	kodyId?: string
-}): Promise<AuthorizedPackageAppServe> {
-	// Independent reads run together; outcomes are taken in the original
-	// order, so a failure or a miss resolves exactly as the sequential reads did.
-	const [personRead, orgRead] = await Promise.allSettled([
-		resolvePackageAppOwnerByStableUserId({
-			env: input.env,
-			stableUserId: input.stableUserId,
-			issuedAt: input.issuedAt,
-		}),
-		resolvePackageAppOrgOwnerByHandle({
-			env: input.env,
-			handle: input.handle,
-		}),
-	])
-	const person = settledValue(personRead)
-	const org = settledValue(orgRead)
-	if (!person || !org) return { kind: 'session-required' }
-
-	const viewer = {
-		userId: personIdFromStored(input.stableUserId),
-		username: person.username,
-	}
-	const kodyId = input.kodyId?.trim()
-	const [lookupRead, epochRead] = await Promise.allSettled([
-		kodyId
-			? resolveSavedPackageForPackageAppSlug({
-					db: input.env.APP_DB,
-					userId: org.userId,
-					slug: kodyId,
-				})
-			: null,
-		readOrgAccessEpoch(input.env.APP_DB, org.userId),
-	])
-	const appId = settledValue(lookupRead)?.savedPackage.id ?? null
-	const epoch = settledValue(epochRead)
-	if (epoch === null) return { kind: 'session-required' }
-	const decisionScope = {
-		env: input.env,
-		orgId: org.userId,
-		epoch,
-		visitorId: viewer.userId,
-		appId,
-	}
-	let decision = await readCachedPackageAppAccessDecision(decisionScope)
-	if (!decision) {
-		const canExecute = await viewerCanExecutePackageApp({
-			env: input.env,
-			viewer,
-			ownerId: org.userId,
-			appId,
-		})
-		// Memoized per request: viewerCanExecutePackageApp loaded the same binding.
-		const binding = canExecute
-			? await loadOrgBindingForOrg(input.env.APP_DB, viewer.userId, org.userId)
-			: null
-		decision = { allowed: canExecute, role: binding?.role ?? null }
-		cachePackageAppAccessDecision({ ...decisionScope, decision })
-	}
-	if (!decision.allowed) {
-		return {
-			kind: 'forbidden',
-			visitorEmail: person.email,
-			person: { userId: viewer.userId, username: person.username },
-		}
-	}
-
-	// Team org entitlements resolve by org id alone. Pairing the visitor's
-	// email with the team org id would miss the users row and fall to Free.
-	const ownerEmail = org.userId === person.personalOrgId ? person.email : ''
-	return {
-		kind: 'ok',
-		owner: {
-			userId: org.userId,
-			username: org.username,
-			email: ownerEmail,
-			displayName: org.displayName,
-		},
-		visitor: {
-			userId: viewer.userId,
-			username: person.username,
-			role: decision.role,
-		},
-		epoch,
-		visitorEmail: person.email,
-		sessionIssuedAt: input.issuedAt,
-	}
 }
 
 function settledValue<T>(result: PromiseSettledResult<T>): T {
@@ -553,7 +539,10 @@ async function redirectRetiredPackageAppSlug(input: {
 	const target = new URL(input.buildLocation(currentSlug), input.url)
 	target.search = withoutHandoffToken(input.url).search
 	return redirectResponse({
-		location: `${target.pathname}${target.search}`,
+		location:
+			target.origin === input.url.origin
+				? `${target.pathname}${target.search}`
+				: target.toString(),
 		status: 308,
 		// Source slug can be reclaimed by a later package; positive freshness
 		// would keep sending browsers to the wrong app.
@@ -829,11 +818,32 @@ async function handleAppOriginPackageAppPath(input: {
 		})
 	}
 
-	const customHandoff = await buildCustomHostnameHandoffTarget({
-		env,
-		packagePath,
-		url,
-	})
+	if (
+		slugLookup?.savedPackage.hasApp &&
+		(await needsPackageAppRunConsentForPerson({
+			db: env.APP_DB,
+			packageId: slugLookup.savedPackage.id,
+			ownerId: org.userId,
+			personId: user.mcpUser.userId,
+		}))
+	) {
+		return packageAppRunConsentResponse({
+			request,
+			baseUrl: url.origin,
+			packagePath,
+		})
+	}
+
+	// A visitor who started on the app's own host returns there, even when the
+	// app also has a custom hostname: each host holds its own session.
+	const fromAppHost = url.searchParams.has(packageAppHostEntryQueryParam)
+	const customHandoff = fromAppHost
+		? null
+		: await buildCustomHostnameHandoffTarget({
+				env,
+				packagePath,
+				url,
+			})
 	// Org-level custom hostnames serve only session-gated apps, so an
 	// internet-visible app keeps its app-level hostname or the subdomain.
 	const usableCustomHandoff =
@@ -912,7 +922,8 @@ async function packagePageShowsHostedAppLink(input: {
 			},
 		)
 		return listing?.status === 'active'
-	} catch {
+	} catch (error) {
+		reportHandledError('package-page-shows-hosted-app-link-listing-read', error)
 		return false
 	}
 }
@@ -964,7 +975,7 @@ async function stayOnAppOriginPackagePage(input: {
 		})
 		const target = location
 			? new URL(location.hostedUrl)
-			: buildSubdomainTarget({
+			: buildHostedTarget({
 					packageAppOrigin: input.packageAppOrigin,
 					packagePath: input.packagePath,
 					url: input.url,
@@ -1048,8 +1059,9 @@ function createPackageAppOriginLinkResponse(input: {
  * The bare package-app origin serves no package code: it sends the bare origin
  * home and redirects legacy path-based package URLs to the owning user's
  * subdomain. Everything else fails closed.
+ * Remove when: production `PACKAGE_APP_LEGACY_HOSTS` is empty and legacy `/packages` mount and `/_kody/auth` hits stay at zero.
  */
-function handleApexRequest(input: {
+async function handleApexRequest(input: {
 	request: Request
 	env: Env
 	url: URL
@@ -1060,7 +1072,13 @@ function handleApexRequest(input: {
 	const health = handlePackageAppHostHealth({ request, env, url })
 	if (health) return health
 	if (packagePath) {
-		const target = buildSubdomainTarget({ packageAppOrigin, packagePath, url })
+		const target = await buildHandoffHostedTarget({
+			env,
+			packageAppOrigin,
+			packagePath,
+			kodyId: packagePath.kodyId,
+			url,
+		})
 		return redirectResponse({
 			location: target.toString(),
 			status: request.method === 'GET' || request.method === 'HEAD' ? 302 : 307,
@@ -1191,6 +1209,98 @@ export async function resolvePackageAppIdentityOnlyVisitor(input: {
 }
 
 /**
+ * Exchange an `appOpenLink` token for this app's host-only visit session
+ * cookie, then redirect to the same address without the token. The link's
+ * credential is authorized again here, so a link whose access was removed
+ * since it was minted sets no cookie. A refused link is terminal even for
+ * an internet-visible app: serving it anonymously would look like a
+ * signed-in visit to the agent that opened it.
+ */
+async function exchangePackageAppOpenLink(input: {
+	request: Request
+	env: Env
+	url: URL
+	handle: string
+	packagePath: PackageAppPath
+	token: string
+}) {
+	const { request, env, url, handle, packagePath } = input
+	const now = Date.now()
+	const claims =
+		request.method === 'GET' && input.token
+			? await consumePackageAppOpenLinkToken({
+					env,
+					token: input.token,
+					expected: {
+						username: packagePath.username,
+						kodyId: packagePath.kodyId,
+						host: url.host,
+					},
+					now,
+				})
+			: null
+	const authorized = claims
+		? await authorizePackageAppVisitorForOrg({
+				env,
+				stableUserId: claims.stableUserId,
+				issuedAt: now,
+				handle,
+				kodyId: packagePath.kodyId,
+				credential: claims.credential,
+			})
+		: null
+	if (!claims || authorized?.kind !== 'ok') {
+		if (authorized?.kind === 'forbidden') {
+			logPackageAppAccessEvent({
+				env,
+				request,
+				outcome: 'denied',
+				visitorEmail: authorized.visitorEmail,
+				orgHandle: handle,
+				appSlug: packagePath.kodyId,
+				reason: 'open link: no app:execute',
+			})
+		}
+		return createOpenLinkRejectedResponse({ request })
+	}
+	logPackageAppAccessEvent({
+		env,
+		request,
+		outcome: 'open-link-exchanged',
+		visitorEmail: authorized.visitorEmail,
+		orgHandle: handle,
+		appSlug: packagePath.kodyId,
+		reason: `${claims.credential.kind} credential${claims.credential.profileId ? `, profile ${claims.credential.profileId}` : ''}`,
+	})
+	return redirectResponse({
+		location: withoutHandoffToken(url).toString(),
+		status: 302,
+		setCookie: [
+			...(await createPackageAppSessionCookie({
+				env,
+				session: {
+					stableUserId: claims.stableUserId,
+					username: claims.username,
+					credential: claims.credential,
+					host: claims.host,
+				},
+				slug: packagePath.kodyId,
+				secure: isSecureRequest(request),
+				expiresAt: now + packageAppOpenLinkSessionTtlMs,
+				now,
+			})),
+			// A ticket left by a person's session on this host must not
+			// outlive the switch to the agent's.
+			await destroyPackageAppTicketCookie({
+				env,
+				slug: packagePath.kodyId,
+				secure: isSecureRequest(request),
+			}),
+		],
+	})
+}
+
+/**
  * Shared tail of the per-user subdomain and app-level custom hostname:
  * exchange a handoff token for the host-only session cookie, authorize the
  * session visitor, and serve. A visitor without a usable session (or one who
@@ -1206,6 +1316,19 @@ async function servePackageAppForSession(input: {
 }) {
 	const { request, env, url, appBaseUrl, handle, packagePath } = input
 	const serverTiming = packageAppServerTiming()
+	const openLinkToken = url.searchParams.get(packageAppOpenLinkQueryParam)
+	if (openLinkToken !== null) {
+		return await pushServerTiming(serverTiming, 'appOpenLink', () =>
+			exchangePackageAppOpenLink({
+				request,
+				env,
+				url,
+				handle,
+				packagePath,
+				token: openLinkToken,
+			}),
+		)
+	}
 	const handoffToken = url.searchParams.get(packageAppHandoffQueryParam)
 	if (handoffToken) {
 		const now = Date.now()
@@ -1221,6 +1344,45 @@ async function servePackageAppForSession(input: {
 			}),
 		)
 		if (claims) {
+			const org = await resolvePackageAppOrgOwnerByHandle({ env, handle })
+			const app =
+				org &&
+				(await resolveSavedPackageForPackageAppSlug({
+					db: env.APP_DB,
+					userId: org.userId,
+					slug: packagePath.kodyId,
+				}))
+			if (!org) {
+				return createUnmatchedPackageAppPathResponse()
+			}
+			const packageId =
+				app?.savedPackage.hasApp && !app.retired ? app.savedPackage.id : null
+			if (
+				await needsPackageAppRunConsentForPerson({
+					db: env.APP_DB,
+					packageId,
+					ownerId: org.userId,
+					personId: personIdFromStored(claims.stableUserId),
+				})
+			) {
+				if (!packageId) return createUnmatchedPackageAppPathResponse()
+				const host = parsePackageAppRequestHost({ env, url })
+				return packageAppRunConsentResponse({
+					request,
+					baseUrl: appBaseUrl,
+					packagePath,
+					fromAppHost:
+						host?.kind === 'app-subdomain' ||
+						(host?.kind === 'user-subdomain' &&
+							packagePath.mount === 'custom-hostname'),
+				})
+			}
+			recordRecapEvent(env, {
+				orgId: org.userId,
+				actorUserId: claims.stableUserId,
+				eventType: 'app_open',
+				entityId: packageId,
+			})
 			return redirectResponse({
 				location: withoutHandoffToken(url).toString(),
 				status: 302,
@@ -1254,7 +1416,10 @@ async function servePackageAppForSession(input: {
 		}),
 	)
 	const secure = isSecureRequest(request)
-	if (parsedSession) {
+	// An agent's session is checked live on every request: a ticket carries
+	// no credential, and profile grants and token scopes can change any time.
+	const sessionCredential = parsedSession?.session.credential ?? null
+	if (parsedSession && !sessionCredential) {
 		const ticket = await pushServerTiming(serverTiming, 'appTicket', () =>
 			readPackageAppTicket({
 				request,
@@ -1279,6 +1444,11 @@ async function servePackageAppForSession(input: {
 				env,
 				owner: ticket.owner,
 				visitor: ticket.visitor,
+				visitSession: packageAppVisitSessionFor({
+					parsed: parsedSession,
+					handle,
+					kodyId: packagePath.kodyId,
+				}),
 				packagePath,
 				serverTiming,
 			})
@@ -1295,9 +1465,25 @@ async function servePackageAppForSession(input: {
 					issuedAt: parsedSession.issuedAt,
 					handle,
 					kodyId: packagePath.kodyId,
+					credential: sessionCredential,
 				}),
 			)
 		: { kind: 'session-required' }
+
+	if (sessionCredential && authorized.kind === 'forbidden') {
+		// A refused agent credential is not the person: it must not fall back
+		// to their sign-in grant or consent on an internet-visible app.
+		logPackageAppAccessEvent({
+			env,
+			request,
+			outcome: 'denied',
+			visitorEmail: authorized.visitorEmail,
+			orgHandle: handle,
+			appSlug: packagePath.kodyId,
+			reason: 'open-link visit: no app:execute',
+		})
+		return createOpenLinkRejectedResponse({ request })
+	}
 
 	if (authorized.kind === 'ok') {
 		const response = await servePackageAppRequest({
@@ -1305,9 +1491,25 @@ async function servePackageAppForSession(input: {
 			env,
 			owner: authorized.owner,
 			visitor: authorized.visitor,
+			visitSession: parsedSession
+				? packageAppVisitSessionFor({
+						parsed: parsedSession,
+						handle,
+						kodyId: packagePath.kodyId,
+					})
+				: null,
 			packagePath,
 			serverTiming,
+			// Agents never give consent: a missing one is reported, not offered.
+			...(authorized.agent ? { dispatch: { agent: true } } : {}),
 		})
+		if (response.headers.has(packageAppRunConsentRequiredHeader))
+			return response
+		if (authorized.agent) {
+			return deferPackageAppResponseRewrite(response, {
+				cacheAudience: 'signed-in',
+			})
+		}
 		const ticketCookie = await mintPackageAppTicketCookie({
 			env,
 			host: url.host,
@@ -1358,7 +1560,12 @@ async function servePackageAppForSession(input: {
 		case 'session-required':
 			return createPackageAppSessionRequiredResponse({
 				request,
-				appOriginUrl: buildAppOriginEntryUrl({ appBaseUrl, packagePath, url }),
+				appOriginUrl: buildAppOriginEntryUrl({
+					env,
+					appBaseUrl,
+					packagePath,
+					url,
+				}),
 				handoffPresented: Boolean(handoffToken),
 			})
 		case 'forbidden':
@@ -1376,7 +1583,12 @@ async function servePackageAppForSession(input: {
 			authorized satisfies never
 			return createPackageAppSessionRequiredResponse({
 				request,
-				appOriginUrl: buildAppOriginEntryUrl({ appBaseUrl, packagePath, url }),
+				appOriginUrl: buildAppOriginEntryUrl({
+					env,
+					appBaseUrl,
+					packagePath,
+					url,
+				}),
 				handoffPresented: Boolean(handoffToken),
 			})
 		}
@@ -1493,6 +1705,12 @@ async function handleUserSubdomainRequest(input: {
 	env: Env
 	url: URL
 	username: string
+	/**
+	 * True only for `{username}.kody.run`. An org's custom hostname reuses this
+	 * handler and keeps serving its apps by path: it is not the shared origin
+	 * the cutover retires, and its apps have no host of their own under it.
+	 */
+	pathMountCutoverApplies?: boolean
 }) {
 	const { request, env, url, username } = input
 	const health = handlePackageAppHostHealth({ request, env, url })
@@ -1520,6 +1738,7 @@ async function handleUserSubdomainRequest(input: {
 	// Resolve retired slugs before the legacy `/packages` HTML 308 so a
 	// renamed leaf becomes one hop to `/{current}` instead of `/packages/old`
 	// → `/{old}` → `/{current}`.
+	// Remove when: production `PACKAGE_APP_LEGACY_HOSTS` is empty and legacy `/packages` mount and `/_kody/auth` hits stay at zero.
 	const retiredRedirect = await pushServerTiming(
 		packageAppServerTiming(),
 		'retiredSlug',
@@ -1539,6 +1758,7 @@ async function handleUserSubdomainRequest(input: {
 	if (retiredRedirect) {
 		// Still count legacy `/packages/{old}` hits when the retired slug
 		// redirects in one hop to `/{current}` before the legacy handler runs.
+		// Remove when: production `PACKAGE_APP_LEGACY_HOSTS` is empty and legacy `/packages` mount and `/_kody/auth` hits stay at zero.
 		if (isPackageAppLegacySubdomainMountPath(url.pathname)) {
 			recordPackageAppLegacyMountHit({
 				env,
@@ -1549,6 +1769,22 @@ async function handleUserSubdomainRequest(input: {
 			})
 		}
 		return retiredRedirect
+	}
+
+	// After cutover the path address only redirects, on every method, so no
+	// app code runs on the owner's shared origin any more.
+	const packageAppOrigin = getPackageAppBaseUrl({ env })
+	const cutoverLocation =
+		input.pathMountCutoverApplies && packageAppOrigin
+			? buildPackageAppPathMountCutoverLocation({
+					env,
+					packageAppOrigin,
+					packagePath,
+					url,
+				})
+			: null
+	if (cutoverLocation) {
+		return redirectResponse({ location: cutoverLocation, status: 308 })
 	}
 
 	const legacyMount = maybeHandleLegacyPackageAppSubdomainMount({
@@ -1669,6 +1905,73 @@ async function handleCustomHostnameRequest(input: {
 		url,
 		appBaseUrl,
 		handle: mapping.username,
+		packagePath,
+	})
+}
+
+/**
+ * One package app's own host, `{leaf}--{handle}.<package-app host>`. The host
+ * label names the app, so the request path is the app path and the app is
+ * mounted at `/`, exactly like an app-level custom hostname.
+ */
+async function handleAppSubdomainRequest(input: {
+	request: Request
+	env: Env
+	url: URL
+	username: string
+	kodyId: string
+	packageAppOrigin: string
+}) {
+	const { request, env, url, username, kodyId, packageAppOrigin } = input
+	const health = handlePackageAppHostHealth({ request, env, url })
+	if (health) return await health
+	if (isPackageAppHostProbePath(url.pathname)) {
+		return createUnmatchedPackageAppPathResponse()
+	}
+	const appBaseUrl = getAppBaseUrl({ env })
+	const hostAuth = await timePackageAppOauthHostAuth({ request, env, url })
+	if (hostAuth) return hostAuth
+	const packagePath = parsePackageAppCustomHostnamePath({
+		pathname: url.pathname,
+		username,
+		kodyId,
+	})
+
+	// A renamed leaf moves to another host, so the redirect is one absolute hop.
+	const retiredRedirect = await pushServerTiming(
+		packageAppServerTiming(),
+		'retiredSlug',
+		() =>
+			redirectRetiredPackageAppSlug({
+				env,
+				url,
+				packagePath,
+				buildLocation: (currentSlug) => {
+					const origin = buildPackageAppRootOrigin({
+						packageAppOrigin,
+						username,
+						kodyId: currentSlug,
+					})
+					return origin ? `${origin}${url.pathname}` : url.pathname
+				},
+			}),
+	)
+	if (retiredRedirect) return retiredRedirect
+
+	const crossOriginMutating = rejectCrossOriginMutatingPackageAppRequest({
+		request,
+		url,
+		message:
+			'Cross-origin mutating requests to a package-app host are not allowed.',
+	})
+	if (crossOriginMutating) return crossOriginMutating
+
+	return await servePackageAppForSession({
+		request,
+		env,
+		url,
+		appBaseUrl,
+		handle: username,
 		packagePath,
 	})
 }
@@ -1834,11 +2137,56 @@ async function dispatchPackageAppOriginRequest(request: Request, env: Env) {
 					requestHost,
 				})
 				if (legacyRedirect) return legacyRedirect
+				if (
+					url.pathname !== packageAppHostHealthPath &&
+					(await pushServerTiming(packageAppServerTiming(), 'profileApp', () =>
+						hasProfilePackageApp({ env, username: requestHost.username }),
+					))
+				) {
+					return await handleAppSubdomainRequest({
+						request,
+						env,
+						url,
+						username: requestHost.username,
+						kodyId: requestHost.username,
+						packageAppOrigin,
+					})
+				}
 				return await handleUserSubdomainRequest({
 					request,
 					env,
 					url,
 					username: requestHost.username,
+					pathMountCutoverApplies: true,
+				})
+			}
+			case 'app-subdomain': {
+				const legacyRedirect = getPackageAppLegacySubdomainRedirect({
+					request,
+					env,
+					requestHost,
+				})
+				if (legacyRedirect) return legacyRedirect
+				// A profile package has one origin: the owner's bare host.
+				if (isProfilePackage(requestHost)) {
+					const profileOrigin = buildPackageAppRootOrigin({
+						packageAppOrigin,
+						username: requestHost.username,
+						kodyId: requestHost.kodyId,
+					})
+					if (!profileOrigin) return createUnmatchedPackageAppPathResponse()
+					return redirectResponse({
+						location: `${profileOrigin}${url.pathname}${url.search}`,
+						status: 308,
+					})
+				}
+				return await handleAppSubdomainRequest({
+					request,
+					env,
+					url,
+					username: requestHost.username,
+					kodyId: requestHost.kodyId,
+					packageAppOrigin,
 				})
 			}
 			case 'unrecognized-subdomain':

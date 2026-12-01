@@ -47,7 +47,10 @@ live at `/@username/:name/settings` and split three independent controls:
 **Visibility** (who can use the hosted app — internet-visible vs signed-in),
 **Source sharing** (who can read and fork the source — public vs private), and
 **Public release** (which published commit is live). Changing one never changes
-the others. Public listings also expose a read-only
+the others. Turning on internet-visible for a package that is also listed on
+Community asks you to confirm first: listing only shares the source, while
+internet-visible lets anyone on the internet use the app as the person it runs
+as, usually the owner. Public listings also expose a read-only
 [`.git` clone URL](./community-packages.md#clone-a-public-package-read-only-git).
 Inbound HTTP uses [webhooks](./webhooks.md). To let someone use a package
 without getting a copy, [grant them access](../guides/package-sharing.md). To
@@ -185,7 +188,13 @@ credentials; opt-in types (`url`, `login`, `signing`) are in
   optional and defaults to the key; a second account from the same provider gets
   its own key with an explicit `provider`. `description` is required, never
   affects matching, and says why the package wants access. `multiple: true`
-  means the package uses several accounts at once. A typical need looks like
+  means the package uses several accounts at once. `prefix: true` makes the need
+  also cover names that are its key, a hyphen, then a purpose (`google` covers
+  `google-work`) for credentials the package fills by name, including names it
+  builds at run time from an `account` or `secretName` parameter (publish checks
+  that each name the source can build matches the key or the prefix); see
+  [credentials](../guides/credentials.md#declare-needs-in-kodycredentials). A
+  typical need looks like
   `"github": { "description": "Read PRs to summarize them" }`. When the
   `package-credential-suppliers` flag is on, a need can also declare
   `supplier: "publisher"` or `supplier: "executor"`, and executor needs may set
@@ -340,8 +349,7 @@ await resend.fetch('/emails', { method: 'POST', body: JSON.stringify(email) })
 
 #### Publisher-supplied credentials in apps
 
-Package apps run as their runs-as person (the publisher, unless an Owner picks
-someone else); see
+Package apps act as their publisher; see
 [who the app runs as](../guides/package-apps.md#who-the-app-runs-as). That
 person supplies publisher credentials through `credential(key)`. Executor needs
 are documented below and in
@@ -370,7 +378,7 @@ without credential names. `repoPublishSession` and `packageSave` repeat that
 list in their output, and `packagePublishExternalPush` includes the result in
 `checks`. It never fails a check or blocks a publish. The labels are described
 in
-[package codemods](../contributing/package-codemods.md#0010-detect-legacy-credential-patterns).
+[package codemods](../contributing/package-codemod-catalog.md#0010-detect-legacy-credential-patterns).
 When the list is shown, it may end with optional credential types that fit
 placeholders the list did not already cover with a declared slot: a Key with an
 inject for header or query placeholders; an OAuth connection's `credential(key)`
@@ -380,6 +388,59 @@ token, or client secret field on a login or token exchange; and a `signing`
 credential for `secretJwtSign` or signature keys. They are suggestions only,
 without credential names; nothing is suggested for a placement no type fits,
 including basic auth that names two secrets.
+
+### Machine access (`kody.machine`)
+
+A package whose code uses a machine's named commands, local network destinations
+or host folders on an [execution context](./execution-contexts.md) declares them
+in `kody.machine`. Each key is the name the machine gives the entry.
+
+```json
+{
+	"name": "@acme/nas-ops",
+	"exports": { ".": "./index.ts" },
+	"kody": {
+		"description": "Operate the NAS.",
+		"machine": {
+			"kdocker": {
+				"kind": "command",
+				"description": "Restart and inspect containers on the NAS"
+			},
+			"nas": {
+				"kind": "lan",
+				"hosts": ["192.168.1.10"],
+				"ports": [5001],
+				"description": "Call the Synology API"
+			},
+			"runner": {
+				"kind": "fs",
+				"mode": "rw",
+				"description": "Write build output"
+			}
+		}
+	}
+}
+```
+
+- `kind` is `command`, `lan` or `fs`, and `description` says why the package
+  needs it. There is no entry for the unrestricted shell.
+- `lan` may list the `hosts` (IP addresses or CIDR ranges, never host names) and
+  `ports` it expects, and `fs` gives the `mode` (`ro` or `rw`). These tell the
+  person approving what to expect; a run gets what the machine defines.
+- A package that uses a named command or local network destination it did not
+  declare fails with `machine_need_undeclared`. For host folders the
+  [access check](../../packages/worker/src/execution-contexts/commands.ts)
+  records missing declarations in the `fs_used` audit event without denying
+  access on that basis.
+- A machine can give a command, a destination and a folder the same name. To
+  declare more than one, use a list with one entry per kind:
+  `"nas": [{ "kind": "lan", ... }, { "kind": "fs", ... }]`.
+- Declaring grants nothing. The machine defines each entry and its operator
+  decides which packages may use it.
+- A package declares what its own runs use. Access does not pass through
+  imports: the package you run needs the entry, not the helper it imports.
+- A package can declare at most 20 entries. `packageGet` returns them as
+  `machine.needs`.
 
 ### npm dependencies
 
@@ -535,7 +596,9 @@ To run someone else's live package, they
 Every saved package owns one durable storage bucket in the org that owns it
 (`storageId = package:{encodeURIComponent(packageId)}`), reached via
 `packageStorage()` from `kody:runtime`. Every member, job, and app of that org
-reads the same bucket. One rule per context:
+reads the same bucket. Inspect it with `storageQuery` or `storageExport` using
+`storage_id: package:<packageId>`; a bare package id is rejected. One rule per
+context:
 
 - **Writing a saved package?** Use `packageStorage()` for the package's own data
   — from package apps, exports, subscriptions, jobs, and workflows.
@@ -631,21 +694,21 @@ see the kody.codes session cookie. Package author JavaScript cannot use the
 first-party `kody_session` cookie or call authenticated Kody pages as the
 signed-in user.
 
-Package app URLs follow the mount contract: on a subdomain the public path is
-`/<package-name>/<path>` (the username lives in the hostname; the segment is the
-package name leaf). Kody strips that mount before forwarding, so every entry
-sees `/<path>` and root-relative links such as `/audio/123` escape the app;
-build in-app links, redirects, shared links, email links, and OAuth callbacks
-against `packageContext.hostedUrl` and `packageContext.appBasePath` (derived
-from the serving username and package name leaf — `/<package-name>` on a
-subdomain, `/@username/packages/<package-name>` when served inline in
-non-production). A Remix recipe that prefixes its route contract remounts the
-Request in the entry. See
+Package app URLs follow the mount contract: when an app is served under a mount
+(`/<package-name>` on a shared user subdomain), Kody strips it before
+forwarding, so every entry sees `/<path>` and root-relative links such as
+`/audio/123` escape the app. A dedicated app host or verified custom domain
+serves the app at the root (`appBasePath` is empty). Build in-app links,
+redirects, shared links, email links, and OAuth callbacks against
+`packageContext.hostedUrl` and `packageContext.appBasePath`. Code outside a
+request (execute imports, jobs, webhooks, package invocations, workflows) reads
+the same two fields, so links it builds match the app; they are `null` only when
+the package has no app. An export imported from another package reads that
+package's own URL. See
 [Package app routing](../guides/package-authoring.md#package-app-routing) for
-the authoring example, and [Package apps](../guides/package-apps.md)
+the authoring example and [Package apps](../guides/package-apps.md)
 (`guide:package_apps`) for the fetch contract, Remix recipe, session handoff,
-`packageAppFetch`, asset URLs, and lean forks. Other saved-package runtime
-surfaces may omit these app-specific fields.
+`appFetch`, asset URLs, and lean forks.
 
 Use the package app model when the package needs:
 
@@ -735,11 +798,12 @@ or did not dispatch, or checking which packages subscribe to
 `mcp.server.reconnected`, or admin-only topics such as `status.incident.opened`,
 `fleet.package_owner_error_spike`, `fleet.users_affected.elevated`,
 `fleet.users_affected.resolved`, `fleet.entitlement.crossed`,
-`auth.denial.burst`, `email.delivery.burst`, `user.created`, `user.deleted`,
-`user.guest_claimed`, `user.email_verification.failed`,
-`user.email_verification.stalled`, `user.email_outbound.paused`, and
-`email.system-message.sent`. After publish, smoke-test one declared handler from
-interactive MCP with `packageSubscriptionDispatch`
+`session.stuck_pattern.crossed`, `session.category.merged`, `auth.denial.burst`,
+`email.delivery.burst`, `user.created`, `user.deleted`, `user.guest_claimed`,
+`user.email_verification.failed`, `user.email_verification.stalled`,
+`user.email_outbound.paused`, and `email.system-message.sent`. After publish,
+smoke-test one declared handler from interactive MCP with
+`packageSubscriptionDispatch`
 ([Synthetic event dispatch](./synthetic-event-dispatch.md)). Reuse another
 package with a static `kody:@` import ([Package reuse](#package-reuse)).
 
@@ -972,7 +1036,29 @@ than the last publish, owners see **Publish changes** on the Repo tab and a
 full 40-character SHA-1 of the resolved default-branch HEAD, to publish with
 **Publish HEAD**. Visitors may still see a non-interactive status when HEAD is
 ahead. The five-minute reconcile job still auto-publishes unlocked packages;
-this page is the explicit website path.
+this page is the explicit website path. Reconcile starts a durable publish run
+for the pushed HEAD and moves on, so a publish that takes minutes still lands.
+The run builds on Kody cloud and counts toward the account's concurrent workflow
+limit like any publish; when no slot is free, reconcile tries again on a later
+tick. A HEAD whose run fails its checks or dies is skipped for six hours; push a
+fix, or publish it yourself with `kody package publish` or
+`packagePublishExternalPush`. Both start a durable run at once. Unless the call
+brings a build (the CLI's `--build local` and `--build context` prepare one
+first), the run picks where it builds (an execution context or Kody cloud) after
+that. `packagePublishExternalPush` returns the workflow id; the CLI follows the
+run to its result.
+
+Package source lookup for Git remotes and external publish uses the org bound to
+the connection. If a leaf or package id is missing there, the
+[lookup hint](../../packages/worker/src/package-registry/other-org-package-hint.ts)
+can name a readable match in another org when the caller's credential can select
+that org. Bind to that org before retrying. A fully scoped name does not trigger
+the other-org hint.
+
+Reconcile attributes the publish to the recorded Git pusher or uses the
+`packageGetGitRemote` write-token holders to resolve attribution. See
+[Who the app runs as](../guides/package-apps.md#who-the-app-runs-as) for how
+that affects app authority.
 
 Once a package is listed, publishing or promoting advances the public community
 listing with the runtime — see
@@ -1056,44 +1142,105 @@ and recorded in the org activity log on its own. If the capability set was
 already approved, `packageUpdate` and the settings toggle turn internet-visible
 on immediately without another Approve click.
 
-Republishing an approved internet-visible app does not interrupt public
-visitors. They keep the approved version until the new one finishes building. If
-the new version asks for the same capabilities or fewer, its approval carries
-forward and visitors switch to it right away. If it asks for more, visitors stay
-on the approved version until you approve the new capability set.
+### Security audit and self-publish
 
-When the published version has no [security audit](#security-audit) yet, both
-responses also return the next step for the agent. `packageUpdate` returns
-`security_audit` next to `approval_url`; the settings toggle returns
-`securityAudit` next to `approvalUrl`. Each names the operation
-(`packageSecurityAuditRecord`), its Open API route, and the exact `package_id`,
-`published_commit`, and `fingerprint` to record. The agent runs the audit,
-records it, and then hands you the approval link.
+When a request to make the package internet-visible is pending and the published
+version has no [security audit](#security-audit), `packageUpdate` with
+`internet_visible: true` returns `security_audit` next to `approval_url`. The
+**Internet-visible** settings toggle returns `securityAudit` next to
+`approvalUrl`. Each names the operation (`packageSecurityAuditRecord`), its Open
+API route, and the exact `package_id`, `published_commit`, and `fingerprint` to
+record. The agent runs the audit, records it, and then hands you the approval
+link.
 
-An agent can make a package internet-visible on its own (self-publish) when the
-capability set the owner would approve is empty, the package and every package
-it depends on declare nothing (no `kody.credentials` slots and no
+The
+[self-publish checks](../../packages/worker/src/package-capabilities/self-publish.node.test.ts)
+require `package:publish`, an empty capability set, and no capability
+declarations in the package or any dependency (no `kody.credentials` slots or
 `secretMounts`, `secretProvider`, `subscriptions`, `emits`, `jobs`, or
-`webhooks`), and a security audit with verdict `pass` is recorded for the
-current published version. `packageUpdate` (and the settings toggle) then turn
-serving on right away; `packageUpdate` returns `self_published: true`. If the
-audit is missing, the request waits (`self_publish_blocker: 'not_audited'`);
-recording a passing audit with `packageSecurityAuditRecord` re-evaluates it and
-self-publishes then, and so does calling `packageUpdate` again. The org activity
-log records it as `package.went_public.self_publish`. A self-published package
-cannot use any credential while it stays public this way, even one it declares
-later. To give it credentials, declare them, publish, turn internet-visible off,
-and approve turning it on again. Agents cannot self-approve a non-empty
-capability set. When anything is declared or listed, `packageUpdate` returns the
-`approval_url` and a `self_publish_blocker` that says why (`unpublished`,
+`webhooks`), plus a recorded security audit whose computed verdict is `pass` for
+the current published version. `packageUpdate` (and the settings toggle) then
+turn serving on right away; `packageUpdate` returns `self_published: true`. If
+the audit is missing, the request waits (`self_publish_blocker: 'not_audited'`);
+a `fix_first` or `do_not_approve` audit waits with
+`self_publish_blocker: 'audit_not_passed'`. Recording a passing audit with
+`packageSecurityAuditRecord` re-evaluates it and self-publishes then, and so
+does calling `packageUpdate` again. The org activity log records it as
+`package.went_public.self_publish`. The
+[self-publish credential guard](../../packages/worker/src/credentials/self-published-package-guard.node.test.ts)
+blocks credential resolution while the package stays public this way. To give it
+credentials, declare them, publish, turn internet-visible off, and approve
+turning it on again. When something blocks self-publish, `packageUpdate` returns
+the `approval_url` and a `self_publish_blocker` that says why (`unpublished`,
 `stale_dependencies` (a dependency republished since this package was published;
 publish it again), `declares_credentials`, `declares_capabilities`,
-`not_audited`, `audit_concerns`, or `not_permitted` when the caller cannot
+`not_audited`, `audit_not_passed`, or `not_permitted` when the caller cannot
 publish the package).
+
+### Held publishes
+
+Republishing an approved internet-visible app does not interrupt anyone.
+Everyone keeps the approved version until the new one finishes building. If the
+new version asks for the same capabilities or fewer, its approval carries
+forward and the serving commit advances. If it asks for more or the capability
+check fails, the publish stays on hold and the approved commit keeps serving.
+See
+[how Kody advances the serving commit](../contributing/internet-visible-packages.md#republishing-an-approved-app).
+
+A publish in that state is held, not published. Every publish surface reports it
+with the status `held_for_approval` instead of `published`, `already_published`,
+or `ok`:
+[`repoPublishSession`](../../packages/worker/src/mcp/capabilities/repo/repo-publish-session.node.test.ts)
+and
+[`packageSave`](../../packages/worker/src/mcp/capabilities/packages/save-package-entitlements.node.test.ts)
+in their own result, and
+[`packagePublishExternalPush`](../../packages/worker/src/mcp/capabilities/packages/publish-external-push.node.test.ts)
+in the result of its durable run. That call answers `dispatched` with a
+`workflow_id` first; poll `packageRunResult`, whose run ends errored with the
+reason in `last_error` and whose `result` is the `held_for_approval` result. The
+result carries the commit everyone still runs (`serving_commit`), the commit
+that waits (`held_commit`), `approval_url`, and a `message`.
+`kody package publish` follows the run, prints the message and the approval link
+on stderr, and exits 1. `held_for_approval` is not `locked` or
+`approval_required`. Those two pause a publish before it starts (`locked` for a
+locked package, `approval_required` for changed credential needs), while a held
+publish is already built and only waits to go live.
+
+[`packageGet`](../../packages/worker/src/mcp/capabilities/packages/get-package.ts)
+keeps the two commits apart. `serving_commit` is the live commit, `held_commit`
+is the commit that waits, and `approval_url` is the link to approve it.
+`held_commit` and `approval_url` are null when nothing is held or the caller
+lacks `package:write`. `published_commit` is the latest publish that was not
+held, so it never names the held commit, and the rest of the record (exports,
+credential needs) describes the serving commit. After approval `held_commit` is
+null again and `serving_commit` is the commit that was held.
+
+Kody tells the account owners when a publish is held, whoever caused it: a
+direct publish, an agent, a teammate, or an automatic republish. Kody sends each
+owner one email per held commit with the serving commit, the held commit, and
+the approval link, and the package appears on **Waiting** (and in
+`waitingSummary`) until it is approved. The email is sent once and is not
+retried, so Waiting is the list to trust if a message does not arrive. The
+package page shows **Held for approval: your latest publish is not live** with
+an **Approve to update everyone** link. Approving moves everyone to the new
+version. Jobs, subscriptions, webhooks, events, and skills stay on the approved
+version too: a job the new version removes keeps running as it was, a job it
+adds starts only after you approve (enabled as you), and no job runs the new
+code until then. The **Public release** panel shows the commit everyone is on
+and the held commit that waits for approval. To try the new version before you
+approve it, use local dev or a dev check.
+
+Apps that are not internet-visible switch to each new version as soon as it
+finishes building.
 
 ## Approve many changes at once
 
-When several approvals wait on you, an agent can put them on one page.
+When several approvals wait on you, an agent can put them on one page. The
+recipient can review them together, use [Approve all](#how-approve-all-runs), or
+choose **Approve** or **Deny** per item.
+
+### Create an approval page
+
 **`approvalPendingList`** (`GET /v1/approvals`) lists what waits on the
 signed-in person and what they can decide:
 
@@ -1109,63 +1256,131 @@ provider, and hosts, plus what you approved before.
 
 **`approvalBundleCreate`** (`POST /v1/approval-bundles`) takes item keys from
 that list, or everything pending (narrowed by `types` and `packages`), plus an
-optional note. It returns a URL, `/@{org}/-/approvals/{bundleId}`, which only
-that person can open. The page groups items by package, with **Approve all** and
-per-item **Approve** or **Deny**.
+optional note. It returns a URL, `/@{org}/-/approvals/{bundleId}`. Only the
+signed-in recipient in that org can open the bundle or decide its items.
+[Recipient access test](../../packages/worker/src/approval-bundles/approval-bundles.node.test.ts).
 
-Approving an item runs that item's own approval, the same code as its package
-page (**Approve and publish**, the capability approval, or the credential
-approval). Approve all approves each item in turn and reports any that need
-another look.
+The create call prepares the page for the recipient to act on. It rejects calls
+from package code.
+[Bundle creation and caller tests](../../packages/worker/src/approval-bundles/approval-bundles.node.test.ts).
 
-Denying a paused publish drops it, and the published version keeps serving.
-Denying anything else changes nothing. The first decision on an item stands, and
-every decision is recorded in the org activity log.
+A bundle holds at most 100 items and opens for 30 days. When a publish pauses
+and other paused publishes wait on the same person, `repoPublishSession`,
+`packagePublishExternalPush`, and `packageSave` also return an
+**`approval_bundle_url`** (or name it in the message) for reviewing them
+together.
 
-Agents only create bundles; approving is always the person's click in the
-browser. Package code cannot create bundles. A bundle holds at most 100 items
-and opens for 30 days. When a publish pauses and other paused publishes already
-wait on the same person, `repoPublishSession`, `packagePublishExternalPush`, and
-`packageSave` also return an **`approval_bundle_url`** (or name it in the
-message) that approves them together.
+### How Approve all runs
+
+Each item uses the same approval path as its package page. **Approve all** runs
+up to four groups in parallel and streams progress and errors per item. Within a
+package, it handles credential picks, capabilities, then the paused publish.
+Kody puts related packages in the same group when their current published
+artifacts record a dependency between them, and processes the dependency first.
+If a package lookup errors, Kody processes the items serially by type. The
+server uses `waitUntil` to keep the batch running when the tab closes.
+[Batch ordering](../../packages/worker/src/app/approval-bundle-decisions.ts) and
+[progress stream](../../packages/worker/start/server/approval-bundles.ts).
+
+### What a decision records
+
+Denying a paused publish supersedes its approval request. Other denials are
+recorded on the bundle. While a decision is in flight, its 10-minute claim
+blocks competing bundle decisions for the same item in the org. After expiry, a
+request may claim the item again. Kody records a finalized decision on that
+bundle item and queues its org audit entry in the same batch.
+[Decision claims and finalization](../../packages/worker/src/approval-bundles/repo.ts)
+and
+[concurrent decision tests](../../packages/worker/src/approval-bundles/approval-bundles.node.test.ts).
 
 ## Security audit
 
 The approval page has a **Security audit** field. It reads **No security audit
 performed** until an audit is recorded for the package's current published
 commit and capability fingerprint. Click it to copy a prompt for your agent. The
-prompt names the package, commit, and fingerprint. It asks the agent to review
-that version's code for declared vs used credentials, leaked credentials,
-unintended public exposure, risky network hosts, and package storage use. An
-agent that moves a package toward internet-visible gets the same request as the
-`security_audit` next step (see
+prompt names the package, commit, fingerprint, and approval link, then teaches a
+graded rubric. An agent that moves a package toward internet-visible gets the
+same prompt as the `security_audit` next step (see
 [Approval when a package goes internet-visible](#approval-when-a-package-goes-internet-visible)).
+
+### Rubric
+
+The agent grades every criterion `pass`, `fail`, `not_applicable`, or
+`not_checked`. A `fail` needs `evidence` (`file:line` or similar) and one
+concrete `fix` step. The audit prompt lists the criteria and their severities
+from the
+[shared rubric](../../packages/worker/universal/package-security-audit-rubric.ts).
+
+The server computes the overall verdict; the agent never sends one:
+
+- Any critical `fail`: **Do not approve** (`do_not_approve`).
+- Any high `fail`, or a critical or high criterion left `not_checked`: **Fix
+  first** (`fix_first`).
+- Otherwise: **Pass** (`pass`). Medium fails stay visible and do not block it.
+
+### Recording an audit
 
 The agent records the result with **`packageSecurityAuditRecord`**
 (`POST /v1/packages/{package_id}/security-audits`, `package:write` plus
 `package:read`). It passes `package_id`, `published_commit`, `fingerprint`, a
-`verdict` (`pass` or `concerns`), a plain-language `summary`, and an optional
-`auditor` name:
+plain-language `summary`, a grade for every criterion, and optional `metadata`:
 
 ```ts
 await kody.packageSecurityAuditRecord({
 	package_id: '…',
 	published_commit: '…',
 	fingerprint: '…',
-	verdict: 'pass',
 	summary: 'What was checked and found.',
+	criteria: [
+		{ id: 'credentials', grade: 'pass', evidence: 'src/index.ts:12' },
+		// …one entry for every criterion id
+	],
+	metadata: {
+		model: 'unknown',
+		harness_name: 'unknown',
+		source_coverage: 'full_source',
+	},
 })
 ```
 
+Optional `metadata` is self-reported: `model`, `harness_name`,
+`harness_version`, `started_at`, and `source_coverage` (`full_source`,
+`partial`, `minified`, or `unknown`). Anything left out is stored as `unknown`.
+With `source_coverage: 'minified'`, `reviewability` must be `not_checked` or
+`fail`. The server fills the rest: rubric version, the verified commit and
+fingerprint, the package version when a community listing has one, the recorded
+time, who recorded it, and the reviewer (`agent` for an MCP or OAuth client,
+`user` for a signed-in web session, otherwise `unknown` with the request
+source).
+
 The capability rejects a commit or fingerprint that no longer matches the
-current version, and redacts token-shaped strings from the summary. Its response
-includes `approval_url` and a `next_step` to send the owner that link. Each
-record stores who recorded it and when, and is audit-logged. The field then
-reads **Audited {date} by {auditor}** and links to the summary. A new publish or
-a changed capability set reads as not audited again. The field covers only the
-published version, not a paused publish waiting on the same page. Capability
-items on an approval bundle page show the same state and link to the package's
-approval page for the prompt or summary.
+current version, rejects a record missing any criterion, and redacts
+token-shaped strings from every text field. Its response includes the grades,
+computed verdict, rubric version, metadata, `approval_url`, and a `next_step` to
+send the owner that link. Each record is audit-logged. The field shows the
+latest audit matching the current commit and capability fingerprint, or reads as
+not audited if there is no match. The field covers only the published version,
+not a paused publish waiting on the same page. Capability items on an approval
+bundle page show the same state and link to the package's approval page.
+
+### Reading an audit
+
+The field shows the verdict badge and **Audited {date} by {auditor}**. Click it
+for the summary, the metadata, and the grade table; open a row for its evidence
+and fix step. An audit recorded before the rubric keeps its verdict (an old
+`concerns` reads as **Fix first**) and says it has no per-criterion grades, with
+a prompt to re-audit for the full rubric. It still counts as the audit for that
+version.
+
+When a package is internet-visible, its package page shows the audit for the
+commit and capability fingerprint its app serves, which may differ from the
+latest published version. The public view includes the verdict, rubric version,
+grades, model, harness, source coverage, audited commit, and date. That holds
+for the community listing and for a signed-in visitor who cannot open an
+unlisted package (the "You don't have access" page next to **Open the app**). It
+never shows the owner prompt, summary, or recorder. Packages that are not
+internet-visible show no audit publicly
+([public audit test](../../packages/worker/src/package-capabilities/security-audit-state.node.test.ts)).
 
 The audit is informational. It never approves capabilities or makes a package
 internet-visible; Approve stays the owner's own click, except for self-publish
@@ -1200,10 +1415,30 @@ the commit it clones, so a dev check result is the best predictor of a publish:
   at a time, stopping after a failed wave. Nothing is saved. Targets whose
   inputs are unchanged since the published commit are skipped, because publish
   copies those artifacts instead of building them.
+- **Same run.** Like publish, the server checks run as a durable workflow, not
+  inside the request. The CLI uploads the tree
+  (`POST /v1/packages/check-uploads`, streamed to short-lived storage), starts
+  the run with `packageCheck({ upload_id })`, which answers
+  `{ status: "dispatched", workflow_id }` right away, and polls
+  `packageRunResult({ workflow_id })`. It prints each phase and artifact chunk
+  count as the run reports it, and the same answer carries the full result once
+  the run finishes. Each phase is a durable step in its own throwaway isolate.
+  Ctrl-C cancels the run (`workflowRunCancel`). Checking the same upload again
+  while its run is active returns that run. Following a run needs only
+  `package:read`, so a token with package scopes alone works. Cancelling needs
+  `job:execute`: without it Ctrl-C stops the CLI and says the run keeps going on
+  Kody.
 - **Same retries.** A durable publish retries an attempt that hit a compute
   limit or timed out, so `kody dev check` runs the server checks up to 3 times
-  when the server reports a memory or CPU limit, answers 502/503/504, or sends
-  no answer before the request times out.
+  (a fresh upload and run each time) when a check reports a memory or CPU limit,
+  the server answers 502/503/504, or it sends no answer before the request times
+  out.
+
+`packageCheck` takes an upload ID, not an inline tree. Clients that send the
+tree inline receive HTTP 426 with `upgrade_required` and
+`details.minimum_cli_version` (3.46.0). To run a fresh check after it finishes,
+upload the tree again. The workflow deletes its staged tree on cleanup; results
+and abandoned uploads expire after one day.
 
 What a dev check cannot run, and says so in its output: cloning the pushed
 commit from Artifacts. `git push` (and the Artifacts push limit) happens before
@@ -1211,13 +1446,31 @@ publish, and the clone only reads what was pushed, so commit and push to catch
 pack-size or history problems. The CLI sends the package root; a `git push`
 publish also counts the rest of the checked-out repo toward the 32 MiB cap.
 
+The publish clone downloads every file git tracks at the commit, before
+`.kodyignore` applies, so keep the tracked tree under the 20 MiB clone limit.
+Over it, the publish stops during the clone and names the largest tracked files.
+Remove media and other large files the package does not need from git
+(`git rm --cached <path>`, then add them to `.gitignore`) and host them outside
+the repo. `git ls-tree -r -l HEAD | sort -k4 -n | tail` lists the largest
+tracked files. Commit the files a tracked symlink points to in its place: the
+clone holds only tracked files, so a symlink to an untracked or outside path
+stops the publish and names the symlink.
+
 | Limit                                     | Value                       |
 | ----------------------------------------- | --------------------------- |
 | Files under the source root               | 2,000                       |
 | Total bytes under the source root         | 15 MiB                      |
 | Any single file                           | 10 MiB                      |
+| Tracked files a `git push` publish clones | 20 MiB download             |
 | Checked-out tree for `git push` publishes | 32 MiB                      |
 | JS/TS source scanned in the main isolate  | 256 KiB (more gets its own) |
+| Code the credential stamp scan reads      | 450,000 syntax nodes        |
+
+The credential stamp scan parses every JS/TS module the runtime can import,
+committed build output included, and its cost grows with the amount of code in
+them. Past the limit the scan stops before it reads the rest and names the
+heaviest modules. Import less from the server entry points, or list code the
+runtime never imports in `.kodyignore`.
 
 Each check isolate also has a fixed memory and CPU budget. When a step runs out,
 the error names the step (cloning, staging the package files, reading the source
@@ -1247,12 +1500,12 @@ Matching files are dropped before the tree is staged for the publish checks:
 they are never read by the checks (credential scan, lint, typecheck, bundle
 validation), do not count toward the source limits above or the checked-out tree
 cap, and are left out of the published snapshot. They are still part of the git
-pack, so the Artifacts push limit below still applies; move very large files out
-of the repo instead. `package.json` and `.kodyignore` itself are always kept.
-Ignoring a file that runtime code imports fails bundle validation, so
-`.kodyignore` cannot hide code that runs. Kody does not read `package.json`
-`files`, because that field usually describes an npm build output that Kody does
-not publish.
+pack and the publish clone, so the clone limit above and the Artifacts push
+limit below still apply; move very large files out of the repo instead.
+`package.json` and `.kodyignore` itself are always kept. Ignoring a file that
+runtime code imports fails bundle validation, so `.kodyignore` cannot hide code
+that runs. Kody does not read `package.json` `files`, because that field usually
+describes an npm build output that Kody does not publish.
 
 Broad patterns also match declaration files: `**/__tests__/` hides
 `types/__tests__/*.d.ts` too, and the typecheck then runs without those types.
@@ -1347,73 +1600,78 @@ publish checks run.
    writing the published source snapshot, rebuilding package bundle artifacts,
    and refreshing search projections. When the package is too large to bundle in
    a Worker isolate, `kody package publish --build local` or `--build context`
-   builds on the publisher's machine or an execution context they operate, then
-   calls `packagePublishExternalPush` with `publish_build_id`. Kody re-runs the
-   cheap checks, verifies the uploaded tree and bundles, and only then serves
-   the commit. Successful results include `build_origin` (`cloud`, `cli`, or
-   `context`). `packageGet` also returns `provenance`: for each stored artifact
-   of the published commit, where it was built and a SHA-256 of its modules. It
-   is a record only. Kody does not check that an uploaded build was compiled
-   from the pushed source, and nothing uses the record to allow or refuse a
-   publish or a community listing. Builds outside Kody cloud need the
+   builds outside Kody cloud. See
+   [Submit an off-cloud publish build](#submit-an-off-cloud-publish-build) for
+   the underlying build API. Results for uploaded builds can report
+   `build_origin.origin` as `cli` or `context`. `packageGet` also returns
+   `provenance` for each stored artifact of the published commit, with the build
+   origin and a SHA-256 of its modules. See
+   [upload verification](../guides/publish-large-packages.md#what-runs-where)
+   for what the build checks cover. Builds outside Kody cloud need the
    `publish-offload` feature flag. See
    [Publish packages too big for Kody cloud](../guides/publish-large-packages.md).
    If the package tip already matched HEAD before this request began, the tool
    returns `already_published` (true no-op tip). That result still runs the
    artifact rebuild and sets `artifacts_rebuilt` true when any target needed
    rebuild or a forced snapshot repair ran. If `published_commit` moved relative
-   to that pre-request tip — including a durable re-entry after an overlapping
-   inline attempt advanced the tip — the status is `published` with
-   `previous_commit` set to the baseline tip, even when the repo session already
-   saw tip==HEAD. If the package is locked, it returns `locked` with a
-   `pending_commit` and `approval_url` after checks pass and leaves
-   `published_commit` unchanged. If it is internet-visible and its credential
-   needs changed, it returns `approval_required` the same way (see
+   to that pre-request tip, including when an earlier attempt of the durable run
+   already advanced the tip, the status is `published` with `previous_commit`
+   set to the baseline tip, even when the repo session already saw tip==HEAD. If
+   the package is locked, it returns `locked` with a `pending_commit` and
+   `approval_url` after checks pass and leaves `published_commit` unchanged. If
+   it is internet-visible and its credential needs changed, it returns
+   `approval_required` the same way (see
    [Approval when credential needs change](#approval-when-credential-needs-change)).
    If checks fail before promotion, it returns `checks_failed` with the failed
    check entries and leaves the underlying storage state unchanged. The CLI
-   exits **0** for `published`, `already_published` (including
-   `artifacts_rebuilt: true`), and `dispatched`; it exits **1** for refusal
-   statuses (`checks_failed`, `locked`, `approval_required`, `not_fast_forward`)
-   and prints the API `message` (or a checks summary) to stderr — same
-   convention as npm. Auth and permission failures also exit 1. Full check-time
-   esbuild is deferred to the later published artifact rebuild (callable and
-   importable targets stay distinct). That rebuild copies unchanged callable,
-   importable, app, job, and subscription artifacts from the previous published
-   commit when the target's entry, reachable source, and bundler root config
-   (`package.json`, wrangler config, vendored `node_modules`) match the new
-   snapshot; a shared-module change dirties every dependent target. Stale
-   captured `kody:@` dependency commits also force a rebuild, so republishing a
-   stale dependent still refreshes inlined snapshots. Missing prior artifacts or
-   snapshots, first publish, force, and `already_published` snapshot-mismatch
-   repairs still rebuild. A published commit always has a complete target set —
-   reuse writes the prior modules under the new commit key rather than leaving
-   holes. A rebuild failure after promotion also returns `checks_failed` with a
-   bundle check. The publish did not succeed: Kody drops that commit's
-   publish-checks seal and moves `published_commit`, the package projection, and
-   job pins back to the last good commit (a first publish has no earlier commit,
-   so only the seal is dropped). Re-run the publish capability to repair
-   artifacts. Successful `published` responses, and `already_published`
-   responses when the metadata is available, include a bounded
-   `static_dependents` summary of direct saved packages whose published bundle
-   artifacts statically reference this package. Stale entries mean the dependent
-   bundle captured a dependency commit that differs from the current published
-   commit. Kody does not automatically republish those dependents; inspect and
-   republish only the ones whose static snapshot should reference the current
-   published commit. Those same success results include `phase_timings` with
-   optional millisecond fields `clone_ms`, `checks_typecheck_ms`,
-   `checks_bundle_ms`, `rebuild_ms`, `dependents_ms`, and `total_ms`. Omitted
-   keys did not run on that attempt. `checks_bundle_ms` is the publish
-   bundle-check and is omitted when that esbuild pass is deferred to rebuild;
-   `rebuild_ms` is the later artifact rebuild — they stay separate. Read
-   `phase_timings` on the capability result; for an inline publish it is not
-   available from `runList` or Cloudflare Log Explorer. When an interactive
-   publish exceeds the inline budget (~35s), the tool returns
-   `status: "dispatched"` with a `workflow_id` instead of hanging until the host
-   times out. `dispatched` includes `phase_timings.total_ms` as
-   time-to-dispatch. Poll with `workflowRunList({ workflow_id })` (CLI:
-   `kody api workflowRunList --params '{"workflow_id":"<id>"}'`) until the run
-   is terminal; do not retry the same publish while the run is active.
+   follows the run to its end and exits **0** for `published` and
+   `already_published` (including `artifacts_rebuilt: true`); it exits **1** for
+   a run Kody failed, and for refusal statuses (`checks_failed`, `locked`,
+   `approval_required`, `not_fast_forward`) and prints the API `message` (or a
+   checks summary) to stderr — same convention as npm. Auth and permission
+   failures also exit 1. Full check-time esbuild is deferred to the later
+   published artifact rebuild (callable and importable targets stay distinct).
+   That rebuild copies unchanged callable, importable, app, job, and
+   subscription artifacts from the previous published commit when the target's
+   entry, reachable source, and bundler root config (`package.json`, wrangler
+   config, vendored `node_modules`) match the new snapshot; a shared-module
+   change dirties every dependent target. Stale captured `kody:@` dependency
+   commits also force a rebuild, so republishing a stale dependent still
+   refreshes inlined snapshots. Missing prior artifacts or snapshots, first
+   publish, force, and `already_published` snapshot-mismatch repairs still
+   rebuild. A published commit always has a complete target set — reuse writes
+   the prior modules under the new commit key rather than leaving holes. A
+   rebuild failure after promotion also returns `checks_failed` with a bundle
+   check. The publish did not succeed: Kody drops that commit's publish-checks
+   seal and moves `published_commit`, the package projection, and job pins back
+   to the last good commit (a first publish has no earlier commit, so only the
+   seal is dropped). Re-run the publish capability to repair artifacts.
+   Successful `published` responses, and `already_published` responses when the
+   metadata is available, include a bounded `static_dependents` summary of
+   direct saved packages whose published bundle artifacts statically reference
+   this package. Stale entries mean the dependent bundle captured a dependency
+   commit that differs from the current published commit. Kody does not
+   automatically republish those dependents; inspect and republish only the ones
+   whose static snapshot should reference the current published commit. Those
+   same success results include `phase_timings` with optional millisecond fields
+   `clone_ms`, `checks_typecheck_ms`, `checks_bundle_ms`, `rebuild_ms`,
+   `dependents_ms`, and `total_ms`. Omitted keys did not run on that attempt.
+   `checks_bundle_ms` is the publish bundle-check and is omitted when that
+   esbuild pass is deferred to rebuild; `rebuild_ms` is the later artifact
+   rebuild — they stay separate. Read `phase_timings` on the stored result. A
+   publish never runs inside the request: the tool always returns
+   `status: "dispatched"` with a `workflow_id`, and the publish runs as a
+   durable workflow. `dispatched` includes `phase_timings.total_ms` as
+   time-to-dispatch. Poll with `packageRunResult({ workflow_id })` (CLI:
+   `kody api packageRunResult --params '{"workflow_id":"<id>"}'`), which needs
+   only `package:read`, until its `status` is terminal. It carries `progress`
+   (`phase`, `message`, and `done` / `total` while artifacts build),
+   `last_error`, and, once the run finishes, the full answer in `result`
+   (manifest, static dependents, hints, or the refusal), kept for one day.
+   `workflowRunList({ workflow_id })` shows the same run to a caller with
+   `job:read`. Do not retry the same publish while the run is active.
+   `kody package publish` does all of this for you: it prints progress, prints
+   the stored result, and Ctrl-C cancels the run.
 
    A durable publish run that ends `complete` (its run in `runList` / `runGet`
    has status `success`) means the publish finished as `published` or
@@ -1430,8 +1688,8 @@ publish checks run.
    If the CLI or client loses the HTTP response (for example
    `fetch failed: UND_ERR_SOCKET`) before you see `dispatched` or a terminal
    status, the outcome is unknown until you check. Prefer
-   `workflowRunList({ workflow_id })` when you still have the id; otherwise list
-   recent runs with `workflowRunList` (CLI: `kody api workflowRunList`),
+   `packageRunResult({ workflow_id })` when you still have the id; otherwise
+   list recent runs with `workflowRunList` (CLI: `kody api workflowRunList`),
    optionally filtering with `package_id`, `status`, or `since`. Re-calling
    publish for the **same** commit is safe: an active durable run for that
    commit is deduped and returns the existing `dispatched` handle; a completed
@@ -1460,6 +1718,32 @@ Choose the narrowest token scope that fits the task. Use `read` for inspection
 or local diffing, and `write` only when the git client needs to push. Keep TTLs
 short for autonomous agents and CI-style helpers; the tool accepts 60 seconds to
 24 hours and defaults to 4 hours.
+
+### Submit an off-cloud publish build
+
+Prefer `kody package publish --build local` or `--build context`. The CLI
+prepares a build, then calls `packagePublishExternalPush` with its build ID.
+
+1. Call `packagePublishBuildCreate` (`POST /v1/packages/publish-builds`) with
+   the package and build origin. Kody selects the pushed Artifacts HEAD. If you
+   supply `expected_commit`, it must match that HEAD before Kody creates a
+   build. The response includes `build_id`, `commit`, and `upload_path`.
+   [Build creation handler](../../packages/worker/src/mcp/capabilities/packages/publish-build-create.ts).
+   - **`origin: "cli"`** returns `status: "uploading"` and the build ticket so
+     the local builder can upload chunks and seal the build.
+   - **`origin: "context"`** uses the named context or your execution chain. The
+     call returns `status: "sealed"` and `context_name` after a context builds
+     and seals the upload.
+     [Context dispatch](../../packages/worker/src/publish-offload/context-dispatch.ts).
+2. Call `packagePublishExternalPush` with the package reference and the sealed
+   `build_id` as `publish_build_id`, using the publisher's credentials. Kody
+   checks the file manifest against the pushed commit, validates the uploaded
+   target set and module metadata, and links published dependencies during
+   finalization. See
+   [What runs where](../guides/publish-large-packages.md#what-runs-where).
+
+Both origins require `publish-offload`. The context origin also requires
+execution contexts to be enabled.
 
 ## Search and discovery
 

@@ -2,7 +2,14 @@ import { base64ToBytes } from '@kody-internal/shared/base64.ts'
 import { executeGatewayFetch } from '#mcp/fetch-gateway.ts'
 import { secretAuthorityHeaderName } from '#mcp/secrets/secret-authority.ts'
 import { capabilityProxyCredentialClientBinding } from '#worker/credentials/credential-client-handle.ts'
-import { ownerIdFromCaller } from '#worker/request-context/owner-id.ts'
+import {
+	credentialCallMapToJson,
+	type CredentialCallMap,
+} from '#worker/credentials/credential-call-map.ts'
+import {
+	entitlementEmailForOwner,
+	ownerIdFromCaller,
+} from '#worker/request-context/owner-id.ts'
 import {
 	capabilityProxyAuthenticatedFetchMaxBodyBytes,
 	serializeAuthenticatedFetchResponse,
@@ -139,6 +146,7 @@ export function parseCapabilityProxyGatewayFetchArgs(
 export async function runCapabilityProxyGatewayFetch(input: {
 	ctx: ApiInvocationContext
 	args: ReadonlyArray<unknown>
+	callMap?: CredentialCallMap | null
 }): Promise<CapabilityProxyAuthenticatedFetchResult> {
 	const call = parseCapabilityProxyGatewayFetchArgs(input.args)
 	const orgUserId = ownerIdFromCaller(input.ctx.callerContext)
@@ -169,10 +177,11 @@ export async function runCapabilityProxyGatewayFetch(input: {
 		props: {
 			baseUrl: input.ctx.callerContext.baseUrl,
 			userId: orgUserId,
-			email: input.ctx.callerContext.user.email,
+			email: entitlementEmailForOwner(input.ctx.callerContext, orgUserId),
 			request: input.ctx.callerContext.request,
 			storageContext,
 			claimedPackageId: stampedPackageId,
+			legacyCredentialPicks: credentialCallMapToJson(input.callMap ?? null),
 			credentialClientBinding: input.ctx.callerContext.request
 				? capabilityProxyCredentialClientBinding(
 						input.ctx.callerContext.request,

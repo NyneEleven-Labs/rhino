@@ -1,3 +1,4 @@
+import { UpgradeRequiredError } from '#mcp/upgrade-required-error.ts'
 import { GuestRestrictionError } from '#worker/guest/guest-errors.ts'
 import type { OwnerId } from '@kody-internal/shared/owner-person-ids.ts'
 import {
@@ -9,11 +10,14 @@ import {
 	getErrorMessage,
 } from '@kody-internal/shared/error-message.ts'
 import { McpCallerError, isMcpCallerError } from '#mcp/caller-error.ts'
+import { ExecuteRateLimitedError } from '#mcp/execute-admission.ts'
+import { findWalletGuardLimitError } from '#worker/wallet-guard/enforce.ts'
 import {
 	executionContextErrorCodes,
 	isExecutionContextError,
 } from '#worker/execution-contexts/errors.ts'
 import { EncodedPlaceholderError } from '#mcp/secrets/encoded-placeholder.ts'
+import { AppConsentRequiredError } from '#worker/app-visit/consent-required.ts'
 import {
 	AuthorizationError,
 	LivePersonRequiredError,
@@ -35,7 +39,8 @@ import {
 	readD1RetryAttempts,
 	transientDatabaseUnavailableMessage,
 } from '#worker/d1-retry.ts'
-import { reportInfraHiccup } from '#worker/infra-hiccup-sentry.ts'
+import { captureInfraHiccup } from '#worker/infra-hiccup-sentry.ts'
+import { isDeadlineExceededError } from '@kody-internal/shared/with-deadline.ts'
 import { isPublishComputeLimitMessage } from '#worker/repo/isolated-runner-limit-message.ts'
 import { readRemoteRefNotConfirmedError } from '#worker/repo/remote-ref-not-confirmed-error.ts'
 import {
@@ -105,6 +110,7 @@ const platformApiErrorCodes = [
 	'insufficient_scope',
 	'profile_grant',
 	'profile_inactive',
+	'app_consent_required',
 	'email_verification_required',
 	'account_suspended',
 	'guest_not_allowed',
@@ -125,7 +131,10 @@ const platformApiErrorCodes = [
 	'package_import_unpublished',
 	'unsupported_dynamic_package_import',
 	'package_graph_resource_limit',
+	'package_graph_too_large',
+	'package_wasm_blocked',
 	'publish_not_applied',
+	'upgrade_required',
 	'internal_error',
 ] as const
 
@@ -226,6 +235,16 @@ export function toApiError(
 	},
 ): ApiError {
 	if (error instanceof ApiError) return error
+	const deadline = getErrorCauseChain(error).find(isDeadlineExceededError)
+	if (deadline) {
+		return new ApiError({
+			status: 503,
+			code: 'internal_error',
+			message: `Kody did not get an answer in time (${deadline.label}). Try again in a moment.`,
+			headers: { 'Retry-After': transientDatabaseRetryAfterSeconds },
+			cause: error,
+		})
+	}
 	if (error instanceof GuestRestrictionError) {
 		return new ApiError({
 			status: 403,
@@ -279,6 +298,19 @@ export function toApiError(
 			cause: error,
 		})
 	}
+	if (error instanceof AppConsentRequiredError) {
+		return new ApiError({
+			status: 403,
+			code: error.code,
+			message: error.message,
+			details: {
+				consent: error.consent,
+				consent_url: error.consentUrl,
+				...(error.need ? { need: error.need } : {}),
+			},
+			cause: error,
+		})
+	}
 	if (error instanceof LivePersonRequiredError) {
 		return new ApiError({
 			status: 403,
@@ -325,6 +357,51 @@ export function toApiError(
 			code: 'account_deleting',
 			message:
 				'Account deletion is in progress; retry after the current write finishes.',
+			cause: error,
+		})
+	}
+	const executeBrake = getErrorCauseChain(error).find(
+		(entry): entry is ExecuteRateLimitedError =>
+			entry instanceof ExecuteRateLimitedError,
+	)
+	if (executeBrake) {
+		const retryAfterSeconds = Math.max(
+			1,
+			Math.ceil(executeBrake.retryAfterMs / 1000),
+		)
+		return new ApiError({
+			status: 429,
+			code: 'rate_limited',
+			message: executeBrake.message,
+			details: { code: executeBrake.code, retryAfterSeconds },
+			headers: { 'Retry-After': String(retryAfterSeconds) },
+			cause: error,
+		})
+	}
+	const walletGuardError = findWalletGuardLimitError(error)
+	if (walletGuardError) {
+		return new ApiError({
+			status: 429,
+			code: 'rate_limited',
+			message: walletGuardError.message,
+			details: walletGuardError.details,
+			headers: {
+				'Retry-After': String(walletGuardError.details.retryAfterSeconds),
+			},
+			cause: error,
+		})
+	}
+	const upgradeRequired = getErrorCauseChain(error).find(
+		(entry) => entry instanceof UpgradeRequiredError,
+	)
+	if (upgradeRequired) {
+		return new ApiError({
+			status: 426,
+			code: 'upgrade_required',
+			message: upgradeRequired.message,
+			details: {
+				minimum_cli_version: upgradeRequired.minimumCliVersion,
+			},
 			cause: error,
 		})
 	}
@@ -443,7 +520,7 @@ export function toApiError(
 			isRetryableD1LockMessage(getErrorMessage(entry)),
 	)
 	if (transientD1Entry !== undefined) {
-		void reportInfraHiccup({
+		captureInfraHiccup({
 			kind: 'd1_transient',
 			operation: context?.operation ?? 'open_api',
 			attempts: readD1RetryAttempts(error),

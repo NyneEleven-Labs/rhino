@@ -88,6 +88,12 @@ import {
 } from './shared.ts'
 import { credentialPatternNoticeForFiles } from '#worker/repo/credential-pattern-check.ts'
 import { buildCredentialAllowedPackagesPublishWarningNotice } from '#worker/credentials/credential-allowed-packages-publish-warning.ts'
+import {
+	heldForApprovalStatusDescription,
+	heldForApprovalStatusShape,
+	loadHeldForApprovalPublishStatus,
+} from './held-for-approval-publish-status.ts'
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
 
 function parseSavedPackageManifest(input: {
 	content: string
@@ -244,6 +250,7 @@ export const savePackageCapability = defineDomainCapability(
 	capabilityDomainNames.packages,
 	{
 		name: 'packageSave',
+		walletGuard: 'repo_change',
 		contextRuns: 'allow',
 		orgPermission: ['package:write', 'package:create'],
 		description: `Create or replace a saved package by writing a complete UTF-8 text file set (no binary assets). Coding agents with local filesystem/git access should prefer packageGetGitRemote (pass create: true for new packages) to clone, edit, push, and publish with packagePublishExternalPush; tool-only agents use packageSave or repo sessions. The package repo is rooted at package.json and package.json#kody is the Kody-specific metadata block. Publish requires non-empty root README.md (human-focused: what it does, prerequisites, setup, done-when, plus a concise Intent section) and AGENTS.md (agent-focused: imports, smoke tests, edge cases). Ask the user if intent is unclear. ${defaultPackagePrivateGuidance} ${productionPackageSourceSafetyPolicy}`,
@@ -268,6 +275,20 @@ export const savePackageCapability = defineDomainCapability(
 					'Follow-up guidance for continuing package work, including the git clone-edit-push lane for coding agents and any pending package secret approvals.',
 				),
 			pending_secret_package_approvals: pendingPackageSecretApprovalsSchema,
+			status: z
+				.enum(['published', 'held_for_approval'])
+				.describe(
+					`published: the saved files are live. held_for_approval: ${heldForApprovalStatusDescription}`,
+				),
+			serving_commit: heldForApprovalStatusShape.serving_commit.optional(),
+			held_commit: heldForApprovalStatusShape.held_commit.optional(),
+			approval_url: heldForApprovalStatusShape.approval_url.optional(),
+			message: z
+				.string()
+				.optional()
+				.describe(
+					'Set with held_for_approval: what is held and how to approve.',
+				),
 		}),
 		async handler(args, ctx) {
 			const user = requireMcpUser(ctx.callerContext)
@@ -634,10 +655,19 @@ export const savePackageCapability = defineDomainCapability(
 						files: publishedFiles,
 						slots: manifest.kody.credentials,
 					})
-			} catch {
+			} catch (error) {
+				reportHandledError('package-save-allowed-packages-notice', error)
 				// Warning is best-effort: never fail save after persistence.
 				allowedPackagesPublishNotice = null
 			}
+			const held = await loadHeldForApprovalPublishStatus({
+				env: ctx.env,
+				baseUrl: ctx.callerContext.baseUrl,
+				ownerUserId: owner.ownerUserId,
+				ownerScope: owner.ownerScope,
+				packageId: saved.id,
+				kodyId: saved.kodyId,
+			})
 			await reportCapabilityProgress(ctx.reportProgress, {
 				progress: 4,
 				total: 4,
@@ -661,6 +691,9 @@ export const savePackageCapability = defineDomainCapability(
 				created_at: saved.createdAt,
 				updated_at: saved.updatedAt,
 				pending_secret_package_approvals: pendingSecretApprovals,
+				...(held
+					? { status: 'held_for_approval' as const, ...held }
+					: { status: 'published' as const }),
 				next_steps: buildPackageSaveNextSteps({
 					packageId: saved.id,
 					pendingSecretApprovalsGuidance: pendingSecretApprovals
@@ -669,7 +702,7 @@ export const savePackageCapability = defineDomainCapability(
 							)
 						: null,
 					credentialPatternsNotice:
-						credentialPatternNoticeForFiles(publishedFiles),
+						await credentialPatternNoticeForFiles(publishedFiles),
 					allowedPackagesPublishNotice,
 				}),
 			}

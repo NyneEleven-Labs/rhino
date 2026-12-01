@@ -28,15 +28,22 @@ export const ecpCommitGraceMs = 2_000
 /** Kody cancels a committed run this long after its deadline (`deadline`). */
 export const ecpDeadlineCancelGraceMs = 5_000
 export const ecpLostAfterDeadlineMs = 30_000
+/**
+ * A daemon with {@link ecpRunStartAckFeature} answers `run.commit` with
+ * `run.ready` and starts on `run.start`. A committed run with no `run.ready`
+ * this long after the commit is lost unstarted.
+ */
+export const ecpRunReadyWindowMs = 5_000
 export const ecpMaxRunLogLines = 200
 export const ecpMaxConcurrentRunsCap = 8
-export const ecpMaxChainContexts = 3
+export const ecpMaxChainContexts = 8
 export const ecpFramesPerSecond = 50
 
 export const ecpServerFrameTypes = [
 	'welcome',
 	'run.request',
 	'run.commit',
+	'run.start',
 	'run.abort',
 	'run.cancel',
 	'run.result.ack',
@@ -53,6 +60,7 @@ export const ecpContextFrameTypes = [
 	'capabilities.update',
 	'run.accept',
 	'run.reject',
+	'run.ready',
 	'run.log',
 	'run.result',
 	'run.cancel.ack',
@@ -123,7 +131,12 @@ export type EcpGrant = {
 	 * turn it off. The daemon also requires its local policy to allow it.
 	 */
 	commands?: EcpCommandsGrant
-	limits: { timeoutMs: number; memoryMb: number; maxConcurrent: number }
+	limits: {
+		timeoutMs: number
+		timeoutMsExplicit?: boolean
+		memoryMb: number
+		maxConcurrent: number
+	}
 	payload: {
 		maxRequestBytes: number
 		maxResultBytes: number
@@ -199,6 +212,25 @@ export type EcpPublishBuildSource = {
  * when its daemon does not advertise it (older daemons mount them for all).
  */
 export const ecpHostOperatorOnlyFeature = 'host-operator-only'
+/**
+ * The daemon starts a committed run only after Kody confirms it heard the
+ * daemon was ready (`run.commit` with `startAck`, then `run.ready`, then
+ * `run.start`). A run lost before `run.ready` never started, so Kody can
+ * send it to the next target. Daemons from CLI releases before this feature
+ * start on `run.commit`; Kody keeps serving them, as it does for every
+ * feature here, and treats their lost runs as possibly started.
+ */
+export const ecpRunStartAckFeature = 'run-start-ack'
+/**
+ * The daemon transpiles execute code as TypeScript, like Kody cloud. Older
+ * daemons run it as plain JavaScript, so TypeScript skips them.
+ */
+export const ecpTypeScriptSourceFeature = 'typescript-source'
+/**
+ * The daemon can take `publish-build` runs: it found `git`, which the builder
+ * clones with. Kody routes publish builds only to contexts that advertise it.
+ */
+export const ecpPublishBuildFeature = 'publish-build'
 
 export type EcpRunRequestBody = {
 	runId: string
@@ -213,13 +245,16 @@ export type EcpRunRequestBody = {
 	source: EcpRunSource
 	params: unknown
 	conversationId?: string
+	/** Soft cap on the serialized result value, matching cloud `execute`. */
+	responseLimit?: number
 	credentialPicks: Record<string, Array<string>>
 	limits: { timeoutMs: number; maxResultBytes: number; memoryMb: number }
 	grantVersion: number
 	apiUrl: string
 	/**
 	 * True for runs whose requester is not the operator. The daemon gives
-	 * these runs no host folders and no host commands.
+	 * these runs no host folders and no shell, only the named commands and
+	 * local network destinations Kody says they were granted.
 	 */
 	sharedRun?: boolean
 }
@@ -246,6 +281,10 @@ export type EcpRunTiming = {
 	packageGraphMs?: number
 	packageGraphCached?: boolean
 	executeMs: number
+	/** Number of CapabilityProxy HTTP hops made during the run. */
+	hopCount?: number
+	/** Total wall-clock ms spent waiting on CapabilityProxy HTTP hops. */
+	hopMs?: number
 	/** run.commit received until the result was sent. */
 	daemonMs: number
 }

@@ -1,4 +1,7 @@
 /** @jsxImportSource @emotion/react */
+import { Badge, type BadgeTone } from '../components/badge.tsx'
+import { TextLink } from '../components/text-link.tsx'
+import { Button } from '../components/button.tsx'
 import { createUiFeedback, type UiFeedback } from '#client/ui-feedback.ts'
 import { sendCancellationFeedback } from '#start/server/billing-mutations'
 import { ErrorAgentPromptButton } from '../components/error-agent-prompt-button.tsx'
@@ -12,7 +15,6 @@ import {
 	orgIdentity,
 	orgOverviewPath,
 } from '#universal/org-pages.ts'
-import { SiteLink } from '../components/site-link.tsx'
 import { adminGrantDiffersFromSubscription } from '#universal/account-plan-display.ts'
 import { CopyTextButton } from '../components/copy-text-button.tsx'
 import type {
@@ -20,9 +22,6 @@ import type {
 	AdminPlanName,
 } from '#universal/loader-data.ts'
 import {
-	accountFieldCss,
-	accountFieldLabelCss,
-	accountInputCss,
 	AccountManagementMessage,
 	AccountManagementPanel,
 	AccountManagementShell,
@@ -51,20 +50,22 @@ import {
 } from '#universal/styles/tokens.ts'
 import {
 	descriptionCss,
-	getGhostButtonCss,
-	getPillButtonCss,
 	layoutMaxWidths,
-	mutedLinkCss,
-	primaryLinkCss,
 	visuallyHiddenCss,
+	fieldCss,
+	fieldLabelCss,
 } from '#universal/styles/style-primitives.ts'
+import { Input, Textarea } from '../components/input.tsx'
 
 type SubscriptionStatusTone = 'ok' | 'warn' | 'action' | 'muted'
 
 const multipleSubscriptionsMessage =
 	'You have more than one active Stripe subscription, so plan changes are handled in the Stripe portal. Opening Stripe…'
 
-/** Stripe missing → "None"; manual/effective compatibility missing → "Free". */
+/**
+ * Stripe missing → "None"; manual/effective compatibility missing → "Free".
+ * Remove when: issue #3836 phase 3 enforces credential stamps on every package.
+ */
 function formatPlanLabel(
 	plan: AdminPlanName | null,
 	missingLabel: 'None' | 'Free',
@@ -140,31 +141,12 @@ function describeSubscriptionStatus(status: string): {
 	}
 }
 
-function subscriptionStatusBadgeCss(tone: SubscriptionStatusTone) {
-	const accent =
-		tone === 'action'
-			? colors.error
-			: tone === 'warn'
-				? colors.primaryText
-				: tone === 'ok'
-					? colors.primary
-					: colors.textMuted
-	return {
-		display: 'inline-flex',
-		alignItems: 'center',
-		padding: `0.2rem ${spacing.sm}`,
-		borderRadius: radius.md,
-		border: `1px solid ${accent}`,
-		backgroundColor:
-			tone === 'action'
-				? 'color-mix(in srgb, var(--color-danger) 10%, var(--color-surface))'
-				: colors.surface,
-		color: accent,
-		fontSize: typography.fontSize.xs,
-		fontWeight: typography.fontWeight.semibold,
-		textTransform: 'capitalize' as const,
-	}
-}
+const subscriptionStatusBadgeTone = {
+	action: 'danger',
+	warn: 'warning',
+	ok: 'accent',
+	muted: 'neutral',
+} satisfies Record<SubscriptionStatusTone, BadgeTone>
 
 export function AccountBillingPage({
 	payload,
@@ -191,6 +173,7 @@ export function AccountBillingPage({
 		displayName: '',
 		avatarUrl: null,
 	}).name
+	const rewardRecipient = payload.org.personal ? 'you' : orgName
 	const portalMutation = useMutation(billingPortalMutationOptions)
 	const portalPending = portalMutation.isPending
 	const checkoutMutation = useMutation(billingCheckoutMutationOptions)
@@ -330,7 +313,7 @@ export function AccountBillingPage({
 				description={
 					payload.org.personal
 						? 'Your plan, Stripe subscription, and referral link.'
-						: `${orgName}'s Kody plan. Pro is billed per seat: every owner and member is one.`
+						: `${orgName}'s Kody plan and referral link. Pro is billed per seat: every owner and member is one.`
 				}
 				currentHref={currentHref}
 			/>
@@ -401,16 +384,19 @@ export function AccountBillingPage({
 								{formatPlanLabel(billing.effectivePlan, 'Free')}
 							</p>
 							{statusInfo ? (
-								<span css={subscriptionStatusBadgeCss(statusInfo.tone)}>
+								<Badge
+									tone={subscriptionStatusBadgeTone[statusInfo.tone]}
+									css={{ textTransform: 'capitalize' }}
+								>
 									{statusInfo.label}
-								</span>
+								</Badge>
 							) : null}
-							<SiteLink
+							<TextLink
+								tone="muted"
 								href={billing.usageHref ?? orgOverviewPath(billing.org.slug)}
-								css={mutedLinkCss}
 							>
 								view usage
-							</SiteLink>
+							</TextLink>
 						</div>
 						{statusInfo && statusInfo.tone !== 'action' ? (
 							<p css={descriptionCss}>{statusInfo.detail}</p>
@@ -432,9 +418,7 @@ export function AccountBillingPage({
 						) : null}
 						{billing.creditsEligible && billing.creditsHref ? (
 							<p css={{ margin: 0 }}>
-								<SiteLink href={billing.creditsHref} css={primaryLinkCss}>
-									Manage credits
-								</SiteLink>
+								<TextLink href={billing.creditsHref}>Manage credits</TextLink>
 							</p>
 						) : null}
 						{retiredPlan ? (
@@ -442,7 +426,7 @@ export function AccountBillingPage({
 								<p css={descriptionCss}>Credits are available on Pro.</p>
 								{canSwitchToPro ? (
 									<div>
-										<button
+										<Button
 											type="button"
 											disabled={checkoutPending !== null}
 											onClick={() =>
@@ -452,10 +436,10 @@ export function AccountBillingPage({
 													'page',
 												)
 											}
-											css={primaryButtonCss}
+											variant="primary"
 										>
 											{checkoutPending ? 'Opening Stripe…' : 'Switch to Pro'}
-										</button>
+										</Button>
 									</div>
 								) : null}
 							</>
@@ -465,7 +449,11 @@ export function AccountBillingPage({
 					{billing.referralProgram ? (
 						<AccountManagementPanel
 							title="Refer a friend"
-							description="Share your link. When someone signs up with it, or an existing Free user adds you under Referred by within 72 hours of signing up and before their first payment, you both get one month of Pro once they verify their email and pay their first invoice. There is no cap."
+							description={
+								payload.org.personal
+									? 'Share your link. When someone signs up with it, or an existing Free user adds you under Referred by within 72 hours of signing up and before their first payment, you both get one month of Pro once they verify their email and pay their first invoice. There is no cap. This link credits your personal account; each organization has its own link on its billing page.'
+									: `Share ${orgName}'s link. When someone signs up with it, or an existing Free user adds @${payload.org.slug} under Referred by within 72 hours of signing up and before their first payment, ${orgName} gets one month of Pro and so do they, once they verify their email and pay their first invoice (an owner of ${orgName} also needs a verified email). There is no cap. Rewards from this link go to ${orgName}, not your personal account; your personal link is on your personal billing page.`
+							}
 						>
 							<div
 								css={{
@@ -473,12 +461,11 @@ export function AccountBillingPage({
 									gap: spacing.sm,
 								}}
 							>
-								<div css={accountFieldCss}>
-									<label
-										htmlFor="referral-share-url"
-										css={accountFieldLabelCss}
-									>
-										Your referral link
+								<div css={fieldCss}>
+									<label htmlFor="referral-share-url" css={fieldLabelCss}>
+										{payload.org.personal
+											? 'Your referral link'
+											: `${orgName}'s referral link`}
 									</label>
 									<div
 										css={{
@@ -488,14 +475,12 @@ export function AccountBillingPage({
 											alignItems: 'center',
 										}}
 									>
-										<input
+										<Input
 											id="referral-share-url"
 											type="url"
 											readOnly
 											value={billing.referralProgram.shareUrl}
-											data-field-ring
 											css={{
-												...accountInputCss,
 												flex: '1 1 16rem',
 											}}
 										/>
@@ -549,11 +534,11 @@ export function AccountBillingPage({
 												{item.status === 'rewarded' ? (
 													item.rewardedAt ? (
 														<>
-															earned you a month on{' '}
+															earned {rewardRecipient} a month on{' '}
 															{formatCancelDate(item.rewardedAt)}
 														</>
 													) : (
-														'earned you a month'
+														`earned ${rewardRecipient} a month`
 													)
 												) : (
 													'is referred and has not paid yet'
@@ -562,7 +547,7 @@ export function AccountBillingPage({
 										))}
 									</ul>
 								) : (
-									<p css={descriptionCss}>No one has used your link yet.</p>
+									<p css={descriptionCss}>No one has used this link yet.</p>
 								)}
 							</div>
 						</AccountManagementPanel>
@@ -570,6 +555,7 @@ export function AccountBillingPage({
 
 					{billing.referralProgram ? (
 						<ReferredByPanel
+							key={payload.org.slug}
 							orgSlug={payload.org.slug}
 							referredBy={billing.referralProgram.referredBy}
 						/>
@@ -582,13 +568,13 @@ export function AccountBillingPage({
 						>
 							{cancellationFeedbackSent ? (
 								<p css={descriptionCss}>
-									Thank you — your feedback is on its way.
+									Thank you. Your feedback is on its way.
 								</p>
 							) : (
 								<div css={{ display: 'grid', gap: spacing.sm }}>
 									<label css={{ display: 'grid', gap: spacing.xs }}>
 										<span css={visuallyHiddenCss}>Cancellation feedback</span>
-										<textarea
+										<Textarea
 											rows={3}
 											maxLength={8000}
 											placeholder="Too expensive, missing a feature, not useful enough…"
@@ -616,16 +602,16 @@ export function AccountBillingPage({
 										</AccountManagementMessage>
 									) : null}
 									<div>
-										<button
+										<Button
 											type="button"
 											disabled={cancellationFeedbackPending}
 											onClick={() => void submitCancellationFeedback()}
-											css={secondaryButtonCss}
+											variant="secondary"
 										>
 											{cancellationFeedbackPending
 												? 'Sending…'
 												: 'Send feedback'}
-										</button>
+										</Button>
 									</div>
 								</div>
 							)}
@@ -645,7 +631,7 @@ export function AccountBillingPage({
 									alignItems: 'center',
 								}}
 							>
-								<button
+								<Button
 									type="button"
 									disabled={portalPending}
 									onClick={async () => {
@@ -668,27 +654,27 @@ export function AccountBillingPage({
 											)
 										}
 									}}
+									variant={
+										statusInfo?.tone === 'action' ? 'primary' : 'secondary'
+									}
 									css={{
-										...(statusInfo?.tone === 'action'
-											? primaryButtonCss
-											: secondaryButtonCss),
 										display: 'inline-block',
 										textDecoration: 'none',
 										textAlign: 'center',
 									}}
 								>
 									Manage subscription
-								</button>
+								</Button>
 								{billing.creditsEligible &&
 								billing.manualPlan === 'free' &&
 								billing.stripePlan === 'pro' &&
 								!billing.cancelAt ? (
-									<SiteLink
+									<TextLink
+										tone="muted"
 										href={`${orgBillingPath(payload.org.slug)}/move-plan`}
-										css={mutedLinkCss}
 									>
 										Move this plan to another organization
-									</SiteLink>
+									</TextLink>
 								) : null}
 							</div>
 						</AccountManagementPanel>
@@ -719,20 +705,16 @@ export function AccountBillingPage({
 			) : null}
 
 			<p css={{ margin: 0 }}>
-				<SiteLink
+				<TextLink
 					href={
 						payload.org.personal
 							? '/account'
 							: orgOverviewPath(payload.org.slug)
 					}
-					css={primaryLinkCss}
 				>
 					{payload.org.personal ? 'Back to account' : `Back to ${orgName}`}
-				</SiteLink>
+				</TextLink>
 			</p>
 		</AccountManagementShell>
 	)
 }
-
-const primaryButtonCss = getPillButtonCss({ size: 'sm' })
-const secondaryButtonCss = getGhostButtonCss({ size: 'sm' })

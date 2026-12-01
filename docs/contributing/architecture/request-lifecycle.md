@@ -21,15 +21,18 @@ The default `fetch` handler delegates to `OAuthProvider` from
 infrastructure are available alongside normal app routes.
 
 The provider requires `resourceMetadata.resource` (canonical `<origin>/mcp`).
-That pins grant and access-token audiences and is the sole RFC 9728
-protected-resource metadata document, served at
-`/.well-known/oauth-protected-resource/mcp`. The root
-`/.well-known/oauth-protected-resource` path is not an alias. Preview, local,
-and production each construct a per-origin provider so the resource matches the
-host the client connected to (`getAppBaseUrl`). Production refuses non-canonical
-hosts (see [Non-canonical hosts](../security.md#non-canonical-hosts)), so MCP is
-not served on the production `workers.dev` trigger. `APP_BASE_URL` is only the
-fallback for background work with no request URL.
+That pins grant and access-token audiences. Its RFC 9728 protected-resource
+metadata document is served at `/.well-known/oauth-protected-resource/mcp`, and
+the `/mcp` challenge names that URL. The root
+`/.well-known/oauth-protected-resource` path is not an alias: it is a separate
+document for the origin (`resource` is `<origin>`, same authorization server and
+scopes) so scanners that probe the root find metadata. Tokens are still issued
+only for `<origin>/mcp`. Preview, local, and production each construct a
+per-origin provider so the resource matches the host the client connected to
+(`getAppBaseUrl`). Production refuses non-canonical hosts (see
+[Non-canonical hosts](../security.md#non-canonical-hosts)), so MCP is not served
+on the production `workers.dev` trigger. `APP_BASE_URL` is only the fallback for
+background work with no request URL.
 
 ## Routing order
 
@@ -82,8 +85,9 @@ Requests are handled in this order:
    - `/oauth/callback`
 4. Browser noise endpoint:
    - `/.well-known/appspecific/com.chrome.devtools.json` (returns 204)
-5. OAuth protected resource metadata (inside `OAuthProvider`, path-aware only):
-   - `/.well-known/oauth-protected-resource/mcp`
+5. OAuth protected resource metadata:
+   - `/.well-known/oauth-protected-resource/mcp` (inside `OAuthProvider`)
+   - `/.well-known/oauth-protected-resource` (origin document, `origin-handler`)
 6. MCP endpoint:
    - `/mcp` (requires OAuth bearer token; `OAuthProvider` `apiRoute`). Missing
      Bearer credentials are short-circuited with a JSON `401` (Gemini-friendly)
@@ -125,7 +129,11 @@ Requests are handled in this order:
 7. Public `@username` ingress handled in `packages/worker/src/index.ts` before
    the OAuth provider / app router (needs `ExecutionContext` for background
    work). Production forwards package-app paths to `kody-runtime` via
-   `RUNTIME_WORKER`; webhook ingress stays on origin:
+   `RUNTIME_WORKER`; webhook ingress stays on origin. A D1 storage blip
+   (overload, lock, export, network drop) that escapes a `kody-runtime` request
+   is answered with a `503` and `Retry-After: 5` carrying the shared "briefly
+   unavailable" message, so the forward never surfaces it as a Cloudflare 1101.
+   Other runtime errors still throw:
    - `POST /@{username}/webhooks/:packageKodyId/:webhookName/:urlSecret` —
      inbound package webhooks (see [Inbound webhooks](./webhooks.md))
    - Retired `/@{username}/connectors/...` paths return `404`. Use outbound MCP
@@ -251,19 +259,20 @@ workerd honors `stale-while-revalidate` and persists `caches.default` under
 `.wrangler/state`, so a stored page would keep replaying for minutes after the
 edit that changed it. The `workers-unit` suite still exercises the store.
 
-The public package surfaces (`/@:username/:kodyId`,
+The public profile (`/@:username`) and package surfaces (`/@:username/:kodyId`,
 `/@:username/:kodyId/tree/:ref/*`, `/@:username/:kodyId/raw/:ref/*`,
 `/community/:id`, `/community/:id/files/*`, `/community/:id/raw/*`) are shared
 too, but with `public, max-age=60` and no stale-while-revalidate
 (`anonymousDocumentCache: 'visibility'`): an owner can unpublish or make a
 package private and nothing purges shared caches, so a stale public response is
-bounded to one minute. They are shared only when the document is a `200` (a
-`401` or `404` to a stranger stays `no-store` so making a package public takes
-effect at once). The Cache API store is HTML-only. Landing-hero video metadata
-is KV-cached with SWR on the homepage load. The response stays `no-store` when
-the request carries a `kody_session` cookie, `loadSessionInfo` resolves a
-session, or the response sets a cookie. Auth, OAuth, account, and every other
-HTML path stay `no-store`.
+bounded to one minute. A profile's package list lags a publish or a visibility
+change by the same minute for signed-out visitors. They are shared only when the
+document is a `200` (a `401` or `404` to a stranger stays `no-store` so making a
+package public takes effect at once). The Cache API store is HTML-only.
+Landing-hero video metadata is KV-cached with SWR on the homepage load. The
+response stays `no-store` when the request carries a `kody_session` cookie,
+`loadSessionInfo` resolves a session, or the response sets a cookie. Auth,
+OAuth, account, and every other HTML path stay `no-store`.
 
 ## Request context
 
@@ -277,6 +286,13 @@ Artifacts HEAD from two loaders. Callers that hold the `Request` pass it, since
 SSR frames render after the async scope has exited; repo-layer code without a
 request falls back to the store. Without any context the helpers just run the
 load, so unit tests and jobs are unaffected.
+
+`memoizeReadPerRequest` is the same memo for the identity rows every layer of a
+page re-reads: the org by id or slug, a person's org binding, the personal-org
+check, one feature flag evaluation, the account organization list, and an entity
+source by id. The shell, the session check, page auth, and the handler share one
+read each. It only shares within `GET` and `HEAD` requests (page loads and `GET`
+server functions); a request that may write those rows reads them live.
 
 ## Page Server-Timing
 
@@ -404,11 +420,12 @@ line and never reach Sentry; genuine platform failures still do. New "not found
 `McpCallerError`.
 
 `search` also publishes exclusive wall-clock tiles (`rateLimitMs`,
-`usernameLookupMs`, `identityResolutionMs`, `loadAndRankMs`, suffix stamps,
-`waitingItemsMs`, `formattingMs`) plus `exclusiveMs` / `unaccountedMs` so named
-phases reconcile against `timing.durationMs`. Overlapping detail (memory
-enrichment and candidate plugins) stays beside those tiles and is not summed.
-Each call writes one privacy-safe point to `MCP_SEARCH_EVENTS` (see
+`usernameLookupMs`, `identityResolutionMs`, `loadAndRankMs`, `formattingMs`)
+plus `exclusiveMs` / `unaccountedMs` so named phases reconcile against
+`timing.durationMs`. Overlapping detail (memory enrichment, candidate plugins,
+and the first-search stamp, onboarding notice, and Waiting nudges that run
+beside ranking) stays beside those tiles and is not summed. Each call writes one
+privacy-safe point to `MCP_SEARCH_EVENTS` (see
 [Usage metering — MCP search duration](./usage-metering.md#mcp-search-duration)).
 Operators asking "is search slow this hour?" query that dataset; UWD surface
 attribution does not measure search latency. `/admin/insights` has no
@@ -448,10 +465,14 @@ documented in [setup-manifest.md](../setup-manifest.md), and the
 duplicate SDK traces) in
 [environment-variables.md](../environment-variables.md).
 
-Billing note: each span is one observability event sharing the Workers Logs
-quota (10M events/month included on Workers Paid). Sampling is controlled by
-`observability.traces.head_sampling_rate` (defaults to full sampling, fine at
-current traffic).
+Billing note: logs and spans are billed together by ingested GB (Workers Paid
+includes 50 GB ingested and 10 GB-month stored). Each span is one event of about
+1.7 KB and a `kody-production` request emits about 18, so production traces are
+head sampled at 2% via `observability.traces.head_sampling_rate`;
+`tools/ci/worker-observability.node.test.ts` pins every Worker's rates. Log
+`console.info` only for rare events: per-request success logs (for example one
+line per Cloudflare REST call) cost more than they help, so log those calls on
+failure with `console.warn`.
 
 ### Browser errors and session replay
 

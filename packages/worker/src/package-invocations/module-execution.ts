@@ -3,7 +3,10 @@ import { getErrorMessage } from '@kody-internal/shared/error-message.ts'
 import { persistableExecutionArtifacts } from '#mcp/downstream-mcp-result.ts'
 import { createMcpCallerContext } from '#mcp/context.ts'
 import { runBundledModuleWithRegistry } from '#mcp/run-kody-registry.ts'
-import type { AutomationRouting } from '#worker/execution-contexts/automation-execution.ts'
+import type {
+	AutomationRouting,
+	ContextRunDeferral,
+} from '#worker/execution-contexts/automation-execution.ts'
 import { resolvePackageAutomationRouting } from './automation-routing.ts'
 import type { AutomationExecutionTarget } from '#worker/execution-contexts/automation-settings.ts'
 import type {
@@ -56,7 +59,6 @@ import {
 	type PackageInvocationActor,
 	type PackageInvocationResponse,
 	type PackageModuleSelector,
-	type PackageRuntimeToolFactories,
 	type PackageSourceRevisionOptions,
 } from './common.ts'
 import {
@@ -64,6 +66,7 @@ import {
 	isMissingPackageModuleError,
 	isTransientModuleArtifactError,
 } from './module-artifacts.ts'
+import { entitlementEmailForOwner } from '#worker/request-context/owner-id.ts'
 import { buildSubscriptionInvocationRunMetadata } from './subscription-envelope.ts'
 import {
 	buildExecutionErrorResponse,
@@ -99,6 +102,7 @@ export type SavedPackageModuleRunOutcome =
 			response: PackageInvocationResponse
 			logs: Array<string>
 			result: unknown
+			deferredContextRun?: ContextRunDeferral
 	  }
 	| {
 			kind: 'failed'
@@ -134,7 +138,6 @@ export type SavedPackageModuleRunInput = {
 	topic: string | null
 	notFoundCode: 'export_not_found' | 'subscription_not_found'
 	runtimeInvokeDepth?: number
-	toolFactories: PackageRuntimeToolFactories
 	waitUntil?: (promise: Promise<unknown>) => void
 	/**
 	 * Artifact already prepared by a host invoke check phase moments
@@ -292,7 +295,7 @@ export async function runSavedPackageModuleOnce(
 					db: input.env.APP_DB,
 					env: input.env,
 					userId: input.actor.orgId,
-					email: user.email,
+					email: entitlementEmailForOwner({ user }, input.actor.orgId),
 					resource: automationInvocationsPerDayResource,
 					orgBudget: billedActor
 						? {
@@ -456,6 +459,7 @@ export async function runSavedPackageModuleOnce(
 				// the registry must not begin/finish a second one for this run.
 				// Still pass the observed surface so UWD is not inferred as
 				// package_export for subscription / webhook keyed runs.
+				// Permanent: stored data or clients from before this change still exist.
 				runRecord: externalHandle ? null : runRecord,
 				runSurface:
 					runRecord?.surface ??
@@ -561,15 +565,7 @@ export async function runSavedPackageModuleOnce(
 					},
 				},
 				packageContext,
-				packageEventTools: input.toolFactories.createPackageEventTools({
-					env: input.env,
-					baseUrl: input.baseUrl,
-					callerContext,
-					packageContext,
-					parentRunRecord: runRecord,
-					packageInvokeDepth: input.runtimeInvokeDepth ?? 0,
-					waitUntil: input.waitUntil,
-				}),
+				packageInvokeDepth: input.runtimeInvokeDepth ?? 0,
 				waitUntil: input.waitUntil,
 			},
 		)
@@ -607,6 +603,9 @@ export async function runSavedPackageModuleOnce(
 			}),
 			logs: executionResult.logs ?? [],
 			result: persistedArtifacts.result,
+			...(executionResult.executionContext
+				? { deferredContextRun: executionResult.executionContext }
+				: {}),
 		}
 	} catch (error) {
 		if (isAccountSuspendedError(error)) {

@@ -4,6 +4,7 @@ import { utcDayKey } from '@kody-internal/shared/date-keys.ts'
 import { z } from 'zod'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { planLimits } from '#universal/plans.ts'
+import { transientDatabaseUnavailableMessage } from '#worker/d1-retry.ts'
 import {
 	BudgetLimitError,
 	ComputeOverageLimitError,
@@ -19,7 +20,6 @@ import {
 	maxMcpContentBlockCount,
 	wrapDownstreamMcpToolResult,
 } from '#mcp/downstream-mcp-result.ts'
-import { executeInvokeRemovedMessage } from '#mcp/execute-invoke-removed.ts'
 import { createExecutorSandboxTimeoutMessage } from '#mcp/executor.ts'
 import type * as AccessControlModule from '#mcp/capabilities/access-control.ts'
 import type * as MemoryToolContextModule from './memory-tool-context.ts'
@@ -124,18 +124,27 @@ const mockModule = vi.hoisted(() => ({
 		async (
 			..._args: Parameters<typeof AccessControlModule.resolveCallerFeatureFlags>
 		) => ({
-			'mcp-skills-extension': false,
 			'mcp-events-extension': false,
 		}),
 	),
-	callerFeatureFlagEvaluationFailed: vi.fn(
+	callerFeatureFlagEvaluationFailure: vi.fn(
 		async (
 			..._args: Parameters<
-				typeof AccessControlModule.callerFeatureFlagEvaluationFailed
+				typeof AccessControlModule.callerFeatureFlagEvaluationFailure
 			>
-		) => false,
+		): Promise<{ cause: unknown } | null> => null,
 	),
 }))
+
+const observabilityMock = vi.hoisted(() => ({
+	logMcpEvent: vi.fn(),
+}))
+
+vi.mock('#mcp/observability.ts', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('#mcp/observability.ts')>()
+	observabilityMock.logMcpEvent.mockImplementation(actual.logMcpEvent)
+	return { ...actual, logMcpEvent: observabilityMock.logMcpEvent }
+})
 
 vi.mock('#mcp/run-kody-registry.ts', () => ({
 	runModuleWithRegistry: (...args: Array<unknown>) =>
@@ -174,11 +183,11 @@ vi.mock(
 					typeof AccessControlModule.resolveCallerFeatureFlags
 				>
 			) => mockModule.resolveCallerFeatureFlags(...args),
-			callerFeatureFlagEvaluationFailed: (
+			callerFeatureFlagEvaluationFailure: (
 				...args: Parameters<
-					typeof AccessControlModule.callerFeatureFlagEvaluationFailed
+					typeof AccessControlModule.callerFeatureFlagEvaluationFailure
 				>
-			) => mockModule.callerFeatureFlagEvaluationFailed(...args),
+			) => mockModule.callerFeatureFlagEvaluationFailure(...args),
 		}
 	},
 )
@@ -270,8 +279,6 @@ function mockPerformanceSequence(...values: Array<number>) {
 
 type ExecuteInput = {
 	code?: string
-	/** Removed field; still sent by legacy callers. */
-	invoke?: string
 	params?: Record<string, unknown>
 	responseLimit?: number
 	conversationId?: string
@@ -346,10 +353,9 @@ async function getExecuteRegistration(
 ) {
 	vi.clearAllMocks()
 	mockModule.resolveCallerFeatureFlags.mockResolvedValue({
-		'mcp-skills-extension': false,
 		'mcp-events-extension': false,
 	})
-	mockModule.callerFeatureFlagEvaluationFailed.mockResolvedValue(false)
+	mockModule.callerFeatureFlagEvaluationFailure.mockResolvedValue(null)
 	const registerTool = vi.fn()
 
 	await registerExecuteTool({
@@ -1382,7 +1388,7 @@ test('execute tool attaches entitlement metadata on denials and quota, not on su
 		throw new Error('Expected an entitlement upgrade hint on quota denial')
 	}
 	expect(quotaHint).toMatch(
-		/^This daily limit resets at 00:00 UTC, in (\d+d )?(\d+h )?\d+m\.(?: See usage at \/@[^/]+\/-\/usage\.)? Rerun code you already ran today and vary params; repeats are free\. Shell-capable hosts can run `npx -y @kodycodes\/cli@latest execute --local` \(Node 22\+\); if it is not signed in, call `api` with `cliCredentialBootstrap` and run its `cli_command`, or upgrade your plan at \/@[^/]+\/-\/billing\.$/,
+		/^This daily limit resets at 00:00 UTC, in (\d+d )?(\d+h )?\d+m\.(?: See usage at \/@[^/]+\/-\/usage\.)? Rerun code you already ran today and vary params; repeats are free\. Shell-capable hosts can run `npx -y @kodycodes\/cli@latest execute --local` \(Node 22\.19\+\); if it is not signed in, call `api` with `cliCredentialBootstrap` and run its `cli_command`, or upgrade your plan at \/@[^/]+\/-\/billing\.$/,
 	)
 	const quotaEntitlement = {
 		code: entitlementLimitErrorCode,
@@ -1483,7 +1489,7 @@ test('execute tool refuses an identical call loop but still runs changed params'
 	)
 })
 
-test('execute rejects the removed invoke field with the equivalent code', async () => {
+test('execute rejects a call that sends invoke instead of code as a missing code error', async () => {
 	const [name, config, handler] = await getExecuteRegistration({
 		baseUrl: 'https://example.com',
 		user: { userId: ownerIdFromStored('user-1') },
@@ -1497,53 +1503,26 @@ test('execute rejects the removed invoke field with the equivalent code', async 
 	expect(jsonSchema.properties).not.toHaveProperty('invoke')
 	expect(jsonSchema.required).toContain('code')
 
-	const expected = executeInvokeRemovedMessage('kody:@acme/github/listRepos')
-	expect(expected).toContain(
-		'import action from "kody:@acme/github/listRepos"\nexport default (params) => action(params)',
-	)
+	const codeRequired =
+		'execute requires `code`: a single ESM module string with a default export.'
 	const parsed = config.inputSchema.safeParse({
 		invoke: 'kody:@acme/github/listRepos',
 	})
 	expect(parsed.success).toBe(false)
-	expect(parsed.error?.issues.map((issue) => issue.message)).toContain(expected)
 	expect(
-		config.inputSchema.safeParse({ code: 'export default () => 1' }).success,
-	).toBe(true)
+		parsed.error?.issues.map((issue) => ({
+			path: issue.path,
+			message: issue.message,
+		})),
+	).toEqual([{ path: ['code'], message: codeRequired }])
 
 	const rejected = await handler({
-		invoke: '@acme/github#listRepos',
-		conversationId: 'conv-invoke-removed',
-	})
-	expect(rejected.isError).toBe(true)
-	expect(rejected.structuredContent.error).toBe(expected)
-
-	const both = await handler({
-		code: 'export default async function main() { return 1 }',
 		invoke: 'kody:@acme/github/listRepos',
-		conversationId: 'conv-invoke-both',
-	})
-	expect(both.isError).toBe(true)
-	expect(both.structuredContent.error).toBe(expected)
+		conversationId: 'conv-invoke-only',
+	} as ExecuteInput)
+	expect(rejected.isError).toBe(true)
+	expect(rejected.structuredContent.error).toBe(codeRequired)
 	expect(mockModule.runModuleWithRegistry).not.toHaveBeenCalled()
-
-	moduleReturns({ ok: true })
-	const ran = await handler({
-		code: 'import action from "kody:@acme/github/listRepos"\nexport default (params) => action(params)',
-		params: { limit: 5 },
-		conversationId: 'conv-code',
-	})
-	expect(ran.isError).toBe(false)
-	expect(mockModule.runModuleWithRegistry).toHaveBeenCalledWith(
-		expect.anything(),
-		expect.anything(),
-		expect.stringContaining('kody:@acme/github/listRepos'),
-		{ limit: 5 },
-		expect.objectContaining({
-			runRecord: expect.objectContaining({
-				metadata: { conversationId: 'conv-code', entry: 'code' },
-			}),
-		}),
-	)
 })
 
 test('execute does not run or reach the registry when live flag resolution fails', async () => {
@@ -1580,7 +1559,10 @@ test('execute does not run or reach the registry when flag evaluation fails clos
 			email: 'flag-fail-closed@example.com',
 		},
 	})
-	mockModule.callerFeatureFlagEvaluationFailed.mockResolvedValueOnce(true)
+	const cause = new Error(
+		'D1_ERROR: D1 DB is overloaded. Too many resources consumed within a 10 second window.',
+	)
+	mockModule.callerFeatureFlagEvaluationFailure.mockResolvedValueOnce({ cause })
 
 	const denied = await handler({
 		code: shouldNotRunCode,
@@ -1588,7 +1570,15 @@ test('execute does not run or reach the registry when flag evaluation fails clos
 	})
 
 	expect(denied.isError).toBe(true)
-	expect(denied.structuredContent.error).toBe('Feature flag evaluation failed')
+	expect(denied.structuredContent.error).toBe(
+		transientDatabaseUnavailableMessage,
+	)
+	expect(observabilityMock.logMcpEvent).toHaveBeenCalledWith(
+		expect.objectContaining({
+			errorMessage: transientDatabaseUnavailableMessage,
+			cause: expect.objectContaining({ cause }),
+		}),
+	)
 	expect(mockModule.runModuleWithRegistry).not.toHaveBeenCalled()
 	expect(mockModule.getCapabilityRegistryForContext).not.toHaveBeenCalled()
 })

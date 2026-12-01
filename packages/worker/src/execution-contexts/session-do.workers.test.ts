@@ -9,6 +9,10 @@ import {
 	ecpDeadlineCancelGraceMs,
 	ecpDefaultGrant,
 	ecpHttpSignaturePrefix,
+	ecpPingFrame,
+	ecpLostAfterDeadlineMs,
+	ecpRunReadyWindowMs,
+	ecpRunStartAckFeature,
 	importEd25519PrivateKey,
 	parseEnvelope,
 	decodeEnvelopePayload,
@@ -26,6 +30,8 @@ import {
 	runRecordStaleRunningTtlMsShortLived,
 } from '#worker/run-records/types.ts'
 import { runLogDurableObjectName } from '#worker/user-scoped-durable-object-name.ts'
+import { executionContextsFlagKey } from './flag.ts'
+import { insertExecutionContext, setOptIn } from './store.ts'
 import {
 	ExecutionContextSessionV1,
 	type ExecutionContextLease,
@@ -157,6 +163,59 @@ function lease(ecid: string, runId: string): ExecutionContextLease {
 	}
 }
 
+/**
+ * Seed the APP_DB rows a queue drain checks before it redispatches: the
+ * context row, live org memberships for the requester and operator, the
+ * requester's opt-in under all-members access, and the feature flag.
+ */
+async function seedRunnableContext(ecid: string) {
+	const { orgId, operatorUserId, name, publicKeyJwk, grant, grantVersion } =
+		snapshot(ecid)
+	const requester = lease(ecid, 'seed').requester.userId
+	const now = new Date().toISOString()
+	await insertExecutionContext(
+		env.APP_DB,
+		{
+			id: ecid,
+			org_id: orgId,
+			operator_user_id: operatorUserId,
+			name,
+			public_key_jwk: JSON.stringify(publicKeyJwk),
+			thumbprint: `thumb-${ecid}`,
+			created_at: now,
+			client_name: null,
+			client_version: null,
+			capabilities_json: null,
+			grant_json: JSON.stringify(grant),
+			grant_version: grantVersion,
+		},
+		{ perOperator: 10, perOrg: 10 },
+	)
+	await env.APP_DB.batch([
+		env.APP_DB.prepare(
+			`UPDATE execution_contexts SET all_members = 1 WHERE id = ?`,
+		).bind(ecid),
+		env.APP_DB.prepare(
+			`INSERT OR IGNORE INTO org_memberships (org_id, user_id, role, created_at)
+			 VALUES (?, ?, 'member', ?), (?, ?, 'member', ?)`,
+		).bind(orgId, requester, now, orgId, operatorUserId, now),
+		env.APP_DB.prepare(
+			`INSERT OR IGNORE INTO users (username, email, password_hash, stable_user_id)
+			 VALUES (?, ?, 'test-password-hash', ?)`,
+		).bind(requester, `${requester}@example.com`, requester),
+		env.APP_DB.prepare(
+			`INSERT OR IGNORE INTO feature_flag_user_overrides (flag_key, user_id, enabled)
+			 SELECT ?, id, 1 FROM users WHERE stable_user_id = ?`,
+		).bind(executionContextsFlagKey, requester),
+	])
+	await setOptIn(env.APP_DB, {
+		contextId: ecid,
+		userId: requester,
+		orgId,
+		now,
+	})
+}
+
 function runRequest(runId: string) {
 	return {
 		runId,
@@ -223,6 +282,72 @@ test('tickets are single use, a dispatch with no socket is offline, and nothing 
 	)
 	expect(second.status).toBe(401)
 	first.webSocket!.close()
+})
+
+test('packages served to a committed run are kept on its lease, and refused for a run that is not committed', async () => {
+	const ecid = 'ec_run_packages'
+	const { stub, next, send, key } = await connect(ecid)
+	expect(
+		await stub.recordRunPackages({
+			runId: 'run_pkgs',
+			entryPackageIds: ['pkg_a'],
+			packageIds: ['pkg_a'],
+		}),
+	).toEqual({ ok: false })
+	const dispatching = stub.dispatch({
+		request: runRequest('run_pkgs'),
+		lease: lease(ecid, 'run_pkgs'),
+		runRecord: null,
+		position: 1,
+	})
+	const request = await next('run.request')
+	await send('run.accept', { runId: 'run_pkgs' }, { re: request.seq })
+	expect(await dispatching).toEqual({ outcome: 'committed' })
+	await next('run.commit')
+
+	expect(
+		await stub.recordRunPackages({
+			runId: 'run_pkgs',
+			entryPackageIds: ['pkg_a'],
+			packageIds: ['pkg_a', 'pkg_dep'],
+		}),
+	).toEqual({ ok: true })
+	expect(
+		await stub.recordRunPackages({
+			runId: 'run_other',
+			entryPackageIds: ['pkg_x'],
+			packageIds: ['pkg_x'],
+		}),
+	).toEqual({ ok: false })
+	expect(
+		await stub.recordRunPackages({
+			runId: 'run_pkgs',
+			entryPackageIds: ['pkg_b'],
+			packageIds: ['pkg_b'],
+		}),
+	).toEqual({ ok: true })
+
+	const ts = Date.now()
+	const n = crypto.randomUUID().replaceAll('-', '')
+	const bodySha256 = await sha256Base64Url('{}')
+	const s = await signDetached({
+		prefix: ecpHttpSignaturePrefix,
+		message: ['POST', '/v1/capability-proxy', String(ts), n, bodySha256].join(
+			'\n',
+		),
+		privateKey: key,
+	})
+	const authorized = await stub.authorizeRunCall({
+		runId: 'run_pkgs',
+		signature: { ec: ecid, ts, n, s },
+		method: 'POST',
+		pathAndQuery: '/v1/capability-proxy',
+		bodySha256,
+	})
+	expect(authorized.ok && authorized.lease.packages).toEqual({
+		entries: ['pkg_a', 'pkg_b'],
+		all: ['pkg_a', 'pkg_b', 'pkg_dep'],
+	})
 })
 
 test('two-phase dispatch: accept, commit, result, then per-hop authorization ends with the lease', async () => {
@@ -409,6 +534,106 @@ test('a reject falls through, and cancel and revocation end leases', async () =>
 		).ok,
 	).toBe(false)
 	ws.close()
+}, 60_000)
+
+test('an unanswered run offer reads the context offline until its next heartbeat', async () => {
+	const ecid = 'ec_unanswered'
+	const { stub, next, send, ws } = await connect(ecid)
+	const dispatch = (runId: string, acceptWithinMs: number) =>
+		stub.dispatch({
+			request: { ...runRequest(runId), acceptBy: Date.now() + acceptWithinMs },
+			lease: lease(ecid, runId),
+			runRecord: null,
+			position: 1,
+		})
+	expect(await dispatch('run_asleep', 100)).toEqual({
+		outcome: 'timeout',
+		code: 'timeout',
+	})
+	await next('run.request')
+	expect(await dispatch('run_next', frameWaitMs)).toEqual({
+		outcome: 'offline',
+	})
+	expect((await stub.getStatus()).online).toBe(false)
+	await new Promise((resolve) => setTimeout(resolve, 5))
+	ws.send(ecpPingFrame)
+	await expect
+		.poll(async () => (await stub.getStatus()).online, {
+			timeout: frameWaitMs,
+		})
+		.toBe(true)
+	const awake = dispatch('run_awake', frameWaitMs)
+	const offered = await next('run.request')
+	expect(offered.body).toMatchObject({ runId: 'run_awake' })
+	await send(
+		'run.reject',
+		{ runId: 'run_awake', code: 'busy' },
+		{ re: offered.seq },
+	)
+	expect(await awake).toEqual({ outcome: 'busy' })
+	ws.close()
+}, 60_000)
+
+test('a run queued behind an unanswered offer is rechecked soon and redispatched once heartbeats resume', async () => {
+	const ecid = 'ec_unanswered_queue'
+	await seedRunnableContext(ecid)
+	const { stub, next, send, ws } = await connect(ecid, {
+		capabilities: { features: [ecpRunStartAckFeature] },
+	})
+	expect(
+		await stub.dispatch({
+			request: { ...runRequest('run_asleep'), acceptBy: Date.now() + 100 },
+			lease: lease(ecid, 'run_asleep'),
+			runRecord: null,
+			position: 1,
+		}),
+	).toEqual({ outcome: 'timeout', code: 'timeout' })
+	await next('run.request')
+	const before = Date.now()
+	await stub.enqueue({
+		request: runRequest('run_waiting'),
+		lease: lease(ecid, 'run_waiting'),
+		runRecord: null,
+		requires: [],
+		position: 1,
+		expiresAt: before + 10 * 60_000,
+	})
+	await runInDurableObject(stub, async (_instance, state) => {
+		const alarm = await state.storage.getAlarm()
+		expect(alarm ?? Infinity).toBeGreaterThanOrEqual(before)
+		expect(alarm ?? Infinity).toBeLessThan(before + 60_000)
+	})
+	await new Promise((resolve) => setTimeout(resolve, 5))
+	ws.send(ecpPingFrame)
+	await expect
+		.poll(async () => (await stub.getStatus()).online, {
+			timeout: frameWaitMs,
+		})
+		.toBe(true)
+	// The alarm drains only for a live socket.
+	const drained = runInDurableObject(stub, async (instance) => {
+		await instance.alarm()
+	})
+	const offered = await next('run.request')
+	expect(offered.body).toMatchObject({ runId: 'run_waiting' })
+	await send('run.accept', { runId: 'run_waiting' }, { re: offered.seq })
+	await drained
+	// A queued run has no waiting caller to send it elsewhere, so there is
+	// no startAck: the daemon starts on run.commit and a drop records the loss.
+	expect((await next('run.commit')).body).toEqual({ runId: 'run_waiting' })
+	expect(await stub.listQueued()).toEqual([])
+	ws.close()
+	await runInDurableObject(stub, async (instance, state) => {
+		state.storage.sql.exec(
+			`UPDATE runs SET deadline = ? WHERE run_id = 'run_waiting'`,
+			Date.now() - ecpLostAfterDeadlineMs - 1,
+		)
+		await instance.alarm()
+	})
+	expect(await stub.awaitResult({ runId: 'run_waiting', waitMs: 0 })).toEqual({
+		state: 'lost',
+		mayHaveStarted: true,
+	})
 }, 60_000)
 
 test('runs awaiting the daemon hold a slot, so a third concurrent dispatch at maxConcurrent 2 is busy', async () => {
@@ -903,7 +1128,8 @@ test('a reconnecting daemon ends the committed runs it no longer holds at once',
 	})
 	expect(
 		await second.stub.awaitResult({ runId: 'run_dropped', waitMs: 0 }),
-	).toEqual({ state: 'lost' })
+		// This daemon starts on run.commit, so the run may have started.
+	).toEqual({ state: 'lost', mayHaveStarted: true })
 	expect(
 		await second.stub.awaitResult({ runId: 'run_finished_offline', waitMs: 0 }),
 	).toMatchObject({
@@ -938,6 +1164,73 @@ test('a reconnecting daemon ends the committed runs it no longer holds at once',
 		await second.stub.awaitResult({ runId: 'run_still_held', waitMs: 1_000 }),
 	).toMatchObject({ state: 'succeeded' })
 	second.ws.close()
+}, 60_000)
+
+test('a daemon that confirms it is ready starts on run.start, and a run it never confirmed is lost unstarted', async () => {
+	const ecid = 'ec_start_ack'
+	const { stub, ws, next, send } = await connect(ecid, {
+		capabilities: { features: [ecpRunStartAckFeature] },
+		status: { acceptingRuns: true, running: 0, maxConcurrent: 4 },
+	})
+	const commit = async (runId: string) => {
+		const dispatching = stub.dispatch({
+			request: runRequest(runId),
+			lease: lease(ecid, runId),
+			runRecord: null,
+			position: 1,
+		})
+		const request = await next('run.request')
+		await send('run.accept', { runId }, { re: request.seq })
+		expect((await dispatching).outcome).toBe('committed')
+		expect((await next('run.commit')).body).toEqual({ runId, startAck: true })
+	}
+	await commit('run_started')
+	await send('run.ready', { runId: 'run_started' })
+	expect((await next('run.start')).body).toEqual({ runId: 'run_started' })
+
+	// No run.ready within the window: lost, and the late run.ready is refused.
+	await commit('run_slow')
+	await runInDurableObject(stub, async (instance, state) => {
+		state.storage.sql.exec(
+			`UPDATE runs SET started_at = started_at - ? WHERE run_id = 'run_slow'`,
+			ecpRunReadyWindowMs,
+		)
+		await instance.alarm()
+	})
+	expect(await stub.awaitResult({ runId: 'run_slow', waitMs: 0 })).toEqual({
+		state: 'lost',
+		mayHaveStarted: false,
+	})
+	await send('run.ready', { runId: 'run_slow' })
+	expect((await next('run.abort')).body).toEqual({ runId: 'run_slow' })
+
+	// A run.ready after the window is refused even before the alarm runs.
+	await commit('run_late')
+	await runInDurableObject(stub, async (_instance, state) => {
+		state.storage.sql.exec(
+			`UPDATE runs SET started_at = started_at - ? WHERE run_id = 'run_late'`,
+			ecpRunReadyWindowMs,
+		)
+	})
+	await send('run.ready', { runId: 'run_late' })
+	expect((await next('run.abort')).body).toEqual({ runId: 'run_late' })
+	expect(await stub.awaitResult({ runId: 'run_late', waitMs: 0 })).toEqual({
+		state: 'lost',
+		mayHaveStarted: false,
+	})
+
+	// The socket drops before run.ready: the waiting caller hears at once.
+	await commit('run_unstarted')
+	const waiting = stub.awaitResult({ runId: 'run_unstarted', waitMs: 20_000 })
+	ws.close()
+	expect(await waiting).toEqual({ state: 'lost', mayHaveStarted: false })
+	expect(await stub.recordLostRun({ runId: 'run_unstarted' })).toEqual({
+		recorded: true,
+	})
+	// The confirmed run keeps running for the daemon's next connection.
+	expect(await stub.awaitResult({ runId: 'run_started', waitMs: 0 })).toEqual({
+		state: 'pending',
+	})
 }, 60_000)
 
 test('an older daemon that omits heldRuns leaves committed runs to the alarm', async () => {
@@ -1328,4 +1621,27 @@ test('control requests round-trip over the signed socket, and fail fast when the
 		ok: false,
 		code: 'daemon_timeout',
 	})
+})
+
+test('shell commands are listed newest first for one org, without named commands', async () => {
+	const stub = env.EXECUTION_CONTEXT_SESSION.get(
+		env.EXECUTION_CONTEXT_SESSION.idFromName('ec_shell_use'),
+	)
+	const started = (orgId: string, detail: Record<string, unknown>) =>
+		stub.recordAudit({ event: 'command_started', orgId, detail })
+	await started('org_a', { command: 'ls' })
+	await started('org_a', { command: 'kdocker', capability: 'kdocker' })
+	await started('org_b', { command: 'whoami' })
+	await started('org_a', { command: 'docker ps', entryPackageIds: ['pkg_1'] })
+	await stub.recordAudit({ event: 'command_finished', orgId: 'org_a' })
+
+	const all = await stub.listShellCommands({ orgId: 'org_a', limit: 10 })
+	expect(all.more).toBe(false)
+	expect(all.rows.map((row) => JSON.parse(row.detailJson).command)).toEqual([
+		'docker ps',
+		'ls',
+	])
+	const first = await stub.listShellCommands({ orgId: 'org_a', limit: 1 })
+	expect(first.rows).toHaveLength(1)
+	expect(first.more).toBe(true)
 })

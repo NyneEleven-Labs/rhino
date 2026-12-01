@@ -113,6 +113,7 @@ export const routes = {
 	},
 	adminRoles: { href: () => '/admin/roles' },
 	adminReservedUsernames: { href: () => '/admin/reserved-usernames' },
+	adminStarterTemplates: { href: () => '/admin/starter-templates' },
 	adminFeatureFlags: { href: () => '/admin/feature-flags' },
 	youtubeThumb: {
 		href: (params: { videoId: string | number }) =>
@@ -241,6 +242,10 @@ export const routes = {
 	orgBilling: {
 		href: (params: { orgSlug: string | number }) =>
 			`/@${segment(params.orgSlug)}/-/billing`,
+	},
+	orgBillingCheckout: {
+		href: (params: { orgSlug: string | number }) =>
+			`/@${segment(params.orgSlug)}/-/billing/checkout`,
 	},
 	orgBillingMovePlan: {
 		href: (params: { orgSlug: string | number }) =>
@@ -548,6 +553,11 @@ export const routes = {
 	featureTriggers: { href: () => '/features/triggers' },
 	featureIntegrations: { href: () => '/features/integrations' },
 	featureApps: { href: () => '/features/apps' },
+	featureSkills: { href: () => '/features/skills' },
+	featureAgentProfiles: { href: () => '/features/agent-profiles' },
+	featureContext: { href: () => '/features/context' },
+	featureEmail: { href: () => '/features/email' },
+	featureFiles: { href: () => '/features/files' },
 	business: { href: () => '/for/business' },
 	pricing: { href: () => '/pricing' },
 	faq: { href: () => '/faq' },
@@ -565,6 +575,7 @@ export const routes = {
 	automation: { href: () => '/use-cases/ai-workflow-automation' },
 	support: { href: () => '/support' },
 	about: { href: () => '/about' },
+	newsletter: { href: () => '/newsletter' },
 	brandGuide: { href: () => '/brand-guide' },
 	contact: { href: () => '/contact' },
 	privacy: { href: () => '/privacy' },
@@ -596,6 +607,7 @@ export const routes = {
 	pendingVerification: { href: () => '/pending-verification' },
 	signup: { href: () => '/signup' },
 	signupChooseUsername: { href: () => '/signup/choose-username' },
+	restoreAccount: { href: () => '/restore-account' },
 	account: { href: () => '/account' },
 	accountSecurity: { href: () => '/account/security' },
 	accountData: { href: () => '/account/data' },

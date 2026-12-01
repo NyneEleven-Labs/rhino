@@ -1,4 +1,6 @@
 /** @jsxImportSource @emotion/react */
+import { Badge } from '../components/badge.tsx'
+import { Button } from '../components/button.tsx'
 import { SiteLink } from '../components/site-link.tsx'
 import type { CSSObject } from '@emotion/react'
 import { buildCredentialApprovalHref } from '#universal/credential-contracts.ts'
@@ -20,10 +22,6 @@ import {
 	spacing,
 	typography,
 } from '#universal/styles/tokens.ts'
-import {
-	getDangerPillCss,
-	getGhostButtonCss,
-} from '#universal/styles/style-primitives.ts'
 import type { EmailClassification } from '#universal/email-message-view.ts'
 import type { AccountEmailMessageDetail } from '#universal/loader-data.ts'
 import { EmailTriageBadges } from './email-triage-controls.tsx'
@@ -32,9 +30,9 @@ import {
 	type DeleteState,
 	directionLabel,
 	messageDate,
-	senderBadgeCss,
 	senderClassificationLabel,
 } from './account-email-shared.ts'
+import { Input, Select } from '../components/input.tsx'
 
 const emailBodyPreCss: CSSObject = {
 	margin: 0,
@@ -73,6 +71,10 @@ export type AccountEmailDetailProps = {
 	onBlockSender: () => void
 	onDismissBlockOffer: () => void
 	onNavigate: (href: string) => void
+	narrowState: { pendingId: string | null; error: string | null }
+	narrowArmedId: string | null
+	onNarrowArm: (enablementId: string | null) => void
+	onNarrowCatchAll: (input: { kodyId: string; enablementId: string }) => void
 	onDelete: () => void
 }
 
@@ -91,8 +93,6 @@ export function renderAccountEmailDetail(props: AccountEmailDetailProps) {
 		onDismissBlockOffer,
 		onDelete,
 	} = props
-	const secondaryButtonCss = getGhostButtonCss({ size: 'sm' })
-	const dangerButtonCss = getDangerPillCss({ size: 'sm' })
 	const isMutating =
 		classifyState !== 'idle' || deleteState !== 'idle' || blockState !== 'idle'
 	const classification = selectedMessage.classification
@@ -125,12 +125,11 @@ export function renderAccountEmailDetail(props: AccountEmailDetailProps) {
 						archivedAt={selectedMessage.archived_at}
 					/>
 					{senderClassificationLabel(selectedMessage.sender_classification) ? (
-						<span
+						<Badge
 							title={selectedMessage.sender_classification_reason ?? undefined}
-							css={senderBadgeCss}
 						>
 							{senderClassificationLabel(selectedMessage.sender_classification)}
-						</span>
+						</Badge>
 					) : null}
 				</div>
 				<p css={{ margin: 0, color: colors.textMuted }}>
@@ -158,43 +157,43 @@ export function renderAccountEmailDetail(props: AccountEmailDetailProps) {
 			>
 				{selectedMessage.direction === 'inbound' &&
 				classification !== 'accepted' ? (
-					<button
+					<Button
 						type="button"
 						disabled={isMutating}
 						onClick={() => {
 							onTriage({ classification: 'accepted' })
 						}}
-						css={secondaryButtonCss}
+						variant="secondary"
 					>
 						{classifyState === 'saving' ? 'Updating…' : 'Not spam'}
-					</button>
+					</Button>
 				) : null}
 				{selectedMessage.direction === 'inbound' &&
 				classification !== 'spam' ? (
-					<button
+					<Button
 						type="button"
 						disabled={isMutating}
 						onClick={() => {
 							onTriage({ classification: 'spam' })
 						}}
-						css={dangerButtonCss}
+						variant="danger"
 					>
 						{classifyState === 'saving' ? 'Updating…' : 'Mark as spam'}
-					</button>
+					</Button>
 				) : null}
 				{selectedMessage.direction === 'inbound' ? (
-					<button
+					<Button
 						type="button"
 						disabled={isMutating}
 						onClick={() => {
 							onTriage({ archived: !selectedMessage.archived_at })
 						}}
-						css={secondaryButtonCss}
+						variant="secondary"
 					>
 						{selectedMessage.archived_at ? 'Unarchive' : 'Archive'}
-					</button>
+					</Button>
 				) : null}
-				<button
+				<Button
 					type="button"
 					disabled={isMutating}
 					aria-label={
@@ -207,7 +206,7 @@ export function renderAccountEmailDetail(props: AccountEmailDetailProps) {
 							? 'Click again to permanently delete this message'
 							: 'Delete this message and free a stored-message slot'
 					}
-					css={dangerButtonCss}
+					variant="danger"
 					onBlur={onDeleteReset}
 					onClick={() => {
 						if (deleteArmed) onDelete()
@@ -219,7 +218,7 @@ export function renderAccountEmailDetail(props: AccountEmailDetailProps) {
 						: deleteArmed
 							? 'Confirm delete'
 							: 'Delete'}
-				</button>
+				</Button>
 			</div>
 			{blockOffer &&
 			classification === 'spam' &&
@@ -244,22 +243,22 @@ export function renderAccountEmailDetail(props: AccountEmailDetailProps) {
 						</code>
 						?
 					</span>
-					<button
+					<Button
 						type="button"
 						disabled={isMutating}
 						onClick={onBlockSender}
-						css={secondaryButtonCss}
+						variant="secondary"
 					>
 						{blockState === 'blocking' ? 'Blocking…' : 'Block sender'}
-					</button>
-					<button
+					</Button>
+					<Button
 						type="button"
 						disabled={isMutating}
 						onClick={onDismissBlockOffer}
-						css={secondaryButtonCss}
+						variant="secondary"
 					>
 						No thanks
-					</button>
+					</Button>
 				</div>
 			) : null}
 			{selectedMessage.enable_sender ? (
@@ -290,35 +289,29 @@ export function renderAccountEmailDetail(props: AccountEmailDetailProps) {
 					}}
 				>
 					{selectedMessage.enable_sender.packages.length > 0 ? (
-						<select
+						<Select
+							size="sm"
 							name="kodyId"
 							aria-label="Package to enable for this sender"
-							css={{
-								fontSize: typography.fontSize.sm,
-								color: colors.text,
-							}}
 						>
 							{selectedMessage.enable_sender.packages.map((pkg) => (
 								<option key={pkg.kody_id} value={pkg.kody_id}>
 									{pkg.kody_id}
 								</option>
 							))}
-						</select>
+						</Select>
 					) : (
-						<input
+						<Input
+							size="sm"
 							name="kodyId"
 							required
 							aria-label="Package to enable for this sender"
 							placeholder="Package name"
-							css={{
-								fontSize: typography.fontSize.sm,
-								color: colors.text,
-							}}
 						/>
 					)}
-					<button type="submit" css={secondaryButtonCss}>
+					<Button type="submit" variant="secondary">
 						Enable a package for this sender
-					</button>
+					</Button>
 					<SiteLink
 						href={selectedMessage.enable_sender.packages_href}
 						css={{
@@ -329,7 +322,86 @@ export function renderAccountEmailDetail(props: AccountEmailDetailProps) {
 						Browse packages
 					</SiteLink>
 				</form>
-			) : selectedMessage.direction === 'inbound' &&
+			) : null}
+			{selectedMessage.narrow_catch_alls.length > 0 ? (
+				<div
+					data-testid="email-narrow-catch-alls"
+					css={{ display: 'grid', gap: spacing.sm }}
+				>
+					{selectedMessage.narrow_catch_alls.map((rule) => (
+						<div
+							key={rule.enablement_id}
+							css={{
+								display: 'flex',
+								flexWrap: 'wrap',
+								gap: spacing.sm,
+								alignItems: 'center',
+							}}
+						>
+							<p css={{ margin: 0, fontSize: typography.fontSize.sm }}>
+								{rule.kody_id} runs for mail from any authenticated sender.
+							</p>
+							{props.narrowArmedId === rule.enablement_id ? (
+								<>
+									<p css={{ margin: 0, fontSize: typography.fontSize.sm }}>
+										This rule will stop running for mail from anyone else.
+									</p>
+									<Button
+										type="button"
+										size="sm"
+										disabled={props.narrowState.pendingId !== null}
+										aria-busy={
+											props.narrowState.pendingId === rule.enablement_id
+										}
+										onClick={() =>
+											props.onNarrowCatchAll({
+												kodyId: rule.kody_id,
+												enablementId: rule.enablement_id,
+											})
+										}
+									>
+										Limit to this sender
+									</Button>
+									<Button
+										type="button"
+										variant="secondary"
+										size="sm"
+										autoFocus
+										disabled={props.narrowState.pendingId !== null}
+										onClick={() => props.onNarrowArm(null)}
+									>
+										Cancel
+									</Button>
+								</>
+							) : (
+								<Button
+									type="button"
+									variant="secondary"
+									size="sm"
+									disabled={props.narrowState.pendingId !== null}
+									onClick={() => props.onNarrowArm(rule.enablement_id)}
+								>
+									Only run it for this sender
+								</Button>
+							)}
+						</div>
+					))}
+					{props.narrowState.error ? (
+						<p
+							role="alert"
+							css={{
+								margin: 0,
+								color: colors.danger,
+								fontSize: typography.fontSize.sm,
+							}}
+						>
+							{props.narrowState.error}
+						</p>
+					) : null}
+				</div>
+			) : null}
+			{selectedMessage.enable_sender ? null : selectedMessage.direction ===
+					'inbound' &&
 			  selectedMessage.sender_classification === 'unverified' ? (
 				<p
 					css={{

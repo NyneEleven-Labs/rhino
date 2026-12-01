@@ -10,6 +10,7 @@ import {
 	handleMcpRequest,
 	mcpInvalidTokenDescription,
 	mcpParsedBodyNeedsAccountWriteLease,
+	mcpParsedBodyReadsOnly,
 	mcpProtectedResourceMetadataUrl,
 	mcpResourcePath,
 	protectedResourceMetadataPath,
@@ -700,6 +701,7 @@ test('mcp requests route by protocol era and record lane metrics', async () => {
 				'user',
 				'example.com',
 				'',
+				'',
 			],
 			doubles: [1],
 		},
@@ -713,6 +715,7 @@ test('mcp requests route by protocol era and record lane metrics', async () => {
 				'2.0.0',
 				'user',
 				'example.com',
+				'',
 				'',
 			],
 			doubles: [1],
@@ -943,6 +946,24 @@ test('mcp write lease is scoped to mutating tools/call and still rejects deletin
 		leaseCases.filter(
 			([body, needsLease]) =>
 				mcpParsedBodyNeedsAccountWriteLease(body) !== needsLease,
+		),
+	).toEqual([])
+
+	// Replica reads are narrower: notifications, `execute`, and any batch
+	// with a write read the primary.
+	const replicaCases: Array<[body: unknown, readsOnly: boolean]> = [
+		[undefined, false],
+		[[], false],
+		[rpc(1, listCall), true],
+		[rpc(2, searchCall), true],
+		[rpc(3, executeCall), false],
+		[{ jsonrpc: '2.0', method: 'notifications/initialized' }, false],
+		[[rpc(4, listCall), rpc(5, searchCall)], true],
+		[[rpc(6, searchCall), rpc(7, executeCall)], false],
+	]
+	expect(
+		replicaCases.filter(
+			([body, readsOnly]) => mcpParsedBodyReadsOnly(body) !== readsOnly,
 		),
 	).toEqual([])
 

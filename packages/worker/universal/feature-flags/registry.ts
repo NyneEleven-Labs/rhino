@@ -53,7 +53,20 @@ export type FeatureFlagExposureRecording =
 	| 'mcp-events-clients'
 	| 'repo-push-owners'
 
-export type FeatureFlagDefinition = {
+/** Calendar date in `YYYY-MM-DD` form. */
+type FeatureFlagReviewDate = `${number}-${number}-${number}`
+
+/**
+ * How the flag ends. `removeWhen` names the issue or metric that retires the
+ * flag and its gate sites; `reviewBy` is the date someone decides again.
+ * Every flag declares at least one, and `registry.node.test.ts` fails once a
+ * `reviewBy` date has passed.
+ */
+type FeatureFlagLifecycle =
+	| { removeWhen: string; reviewBy?: FeatureFlagReviewDate }
+	| { removeWhen?: string; reviewBy: FeatureFlagReviewDate }
+
+export type FeatureFlagDefinition = FeatureFlagLifecycle & {
 	key: string
 	description: string
 	defaultEnabled: boolean
@@ -74,6 +87,9 @@ export type FeatureFlagDefinition = {
 export const featureFlagDefinitions = [
 	{
 		key: 'files-workspace',
+		removeWhen:
+			'Workspace Files is on for everyone; delete the flag and gate sites.',
+		reviewBy: '2027-02-15',
 		defaultEnabled: false,
 		defaultAudience: 'experiments_opt_in',
 		description:
@@ -87,7 +103,19 @@ export const featureFlagDefinitions = [
 		},
 	},
 	{
+		key: 'd1-replica-reads',
+		removeWhen:
+			'Factory plan plan_b06be7edb75a49ef ships replica reads to everyone or drops them; delete the flag and its rollout read.',
+		reviewBy: '2027-02-01',
+		defaultEnabled: false,
+		description:
+			'Read-only requests read the app database from the nearest D1 read replica: plain page GET and HEAD loads, GET server functions, POST server functions marked read-only, and read-only /mcp calls (search, tools/list) on the stateless lane. Writes, and every other request, read the primary. Only the global switch and rollout percent apply (audience and per-user or per-org overrides are ignored), and a change takes up to 30 seconds to reach every Worker instance.',
+		// Intentionally no successMetric: judged by the d1 Server-Timing
+		// fields per region, which no usage event stream records.
+	},
+	{
 		key: 'demo-indicator',
+		reviewBy: '2027-05-19',
 		defaultEnabled: false,
 		description:
 			'Reserved for exercising the feature flag system end-to-end. When enabled it shows a small demo indicator in the app UI. Safe to toggle.',
@@ -96,35 +124,21 @@ export const featureFlagDefinitions = [
 		// admin notice), not to move a product metric.
 	},
 	{
-		key: 'profiles',
+		key: 'package-wasm-modules',
+		removeWhen:
+			'Direct WebAssembly imports in packages ship to every org; delete the flag and the publish gate.',
+		reviewBy: '2027-03-01',
 		defaultEnabled: false,
-		defaultAudience: 'experiments_opt_in',
 		description:
-			'Profiles (ADR 0092): scoped identities a person creates for agents and bots, with snapshot grants capped by the parent chain, shorten-only expiry, and terminal revoke. Off by default; experimenters opt in at /account/experiments. Delete the flag and gate sites when profiles graduate.',
-		successMetric: {
-			eventType: 'execute',
-			measure: 'event_count',
-			goal: 'increase',
-			hypothesis:
-				'Experimenters who create profiles give their agents narrower identities and keep executing through them.',
-		},
-	},
-	{
-		key: 'mcp-skills-extension',
-		defaultEnabled: false,
-		defaultAudience: 'experiments_opt_in',
-		description:
-			'Skills-over-MCP (SEP-2640) for package-shipped Agent Skills: packages may ship `skills/<name>/SKILL.md`, and when an MCP client advertises the skills extension Kody exposes those skills via skills/list, skills/get, and resources/read as a progressive enhancement. Signed-in users can opt in from /docs/package-skills; enable for experimenters via admin (adminFeatureFlagSet with audience experiments_opt_in). Off by default. Delete the flag and gate sites when the experiment ends.',
-		successMetric: {
-			eventType: 'execute',
-			measure: 'event_count',
-			goal: 'increase',
-			hypothesis:
-				'Skill-aware hosts that load package skills over MCP then act via execute, so experimenters with the extension on run more execute calls against skill-guided packages.',
-		},
+			'Lets packages owned by an org publish `.wasm` imports (server bundles). Enable per org with an org override on the owning org; readers in every Worker hydrate stored Wasm, so turning it off never strands a published package.',
+		// Intentionally no successMetric yet: the production probe decides
+		// whether the flag widens past the first org.
 	},
 	{
 		key: 'mcp-events-extension',
+		removeWhen:
+			'The MCP Events experiment ends; delete the flag and gate sites.',
+		reviewBy: '2027-01-15',
 		defaultEnabled: false,
 		defaultAudience: 'experiments_opt_in',
 		description:
@@ -140,6 +154,8 @@ export const featureFlagDefinitions = [
 	},
 	{
 		key: 'package-credential-suppliers',
+		removeWhen: 'The follow-up removes supplier aliases and legacy paths.',
+		reviewBy: '2027-01-15',
 		defaultEnabled: false,
 		description:
 			'Gate publisher- and executor-supplied package credentials, including visitor grant mappings. Off by default. Delete this flag after the follow-up removes supplier aliases and legacy paths.',
@@ -148,10 +164,12 @@ export const featureFlagDefinitions = [
 	},
 	{
 		key: 'repo-push-queue',
-		defaultEnabled: false,
-		defaultAudience: 'experiments_opt_in',
+		removeWhen:
+			'Two clean weeks on the queue by git_push error_rate; remove the isolate-local proxy with this flag.',
+		reviewBy: '2026-12-15',
+		defaultEnabled: true,
 		description:
-			'Per-repo Durable Object write queue for plain-repo git pushes (git-receive-pack): pushes land in the kody-push-queue Worker (RepoPushQueueV1) and reach Artifacts one at a time in FIFO order, with a 90s per-push budget and a clean 503 + Retry-After instead of a raw busy error. Evaluated per repo: repo allowlist (adminFeatureFlagRepoOverride), then the repo owner override, then the global switch with percentage rollout bucketed by repo, then the audience gate on the repo owner. Off repos keep the isolate-local wait-and-retry proxy. Kept as a kill switch after the global rollout. Every push records an observe-only git_push usage event (path, outcome, Durable Object wall time, wait, queue depth, attempts) and an exposure for the repo owner; read queue cost with adminRepoPushQueueCost.',
+			'Per-repo Durable Object write queue for plain-repo git pushes (git-receive-pack): pushes land in the kody-push-queue Worker (RepoPushQueueV1) and reach Artifacts one at a time in FIFO order, with a 90s per-push budget and a clean 503 + Retry-After instead of a raw busy error. Evaluated per repo: repo allowlist (adminFeatureFlagRepoOverride), then the repo owner override, then the global switch with percentage rollout bucketed by repo, then the audience gate on the repo owner. On for everyone; off repos keep the isolate-local wait-and-retry proxy, which is removed (with this flag) after two clean weeks on the queue. Every push records an observe-only git_push usage event (path, outcome, Durable Object wall time, wait, queue depth, attempts) and an exposure for the repo owner; read queue cost with adminRepoPushQueueCost.',
 		exposureRecording: 'repo-push-owners',
 		successMetric: {
 			eventType: 'git_push',
@@ -163,6 +181,9 @@ export const featureFlagDefinitions = [
 	},
 	{
 		key: 'execution-contexts',
+		removeWhen:
+			'Execution contexts ship to everyone; delete the flag and gate sites.',
+		reviewBy: '2027-02-01',
 		defaultEnabled: false,
 		defaultAudience: 'experiments_opt_in',
 		description:
@@ -177,6 +198,9 @@ export const featureFlagDefinitions = [
 	},
 	{
 		key: 'publish-offload',
+		removeWhen:
+			'Publish offload ships to everyone; delete the flag and gate sites.',
+		reviewBy: '2027-02-01',
 		defaultEnabled: false,
 		defaultAudience: 'experiments_opt_in',
 		description:
@@ -184,6 +208,9 @@ export const featureFlagDefinitions = [
 	},
 	{
 		key: 'credential-need-enforcement',
+		removeWhen:
+			'Enforcement is on for everyone with no new credential_need_undeclared regressions; delete the flag and gate sites.',
+		reviewBy: '2027-01-15',
 		defaultEnabled: false,
 		description:
 			'Global switch (audience and rollout are ignored) for packages that have no credential stamp. When on, a package run by anyone but its author (a team-org package, a Use collaborator, an unadopted community fork, or any internet-visible package) may fill {{secret:…}}, {{integration-token:…}}, and vault placeholders and call credential(key) only for credentials its kody.credentials closure declares; anything else fails with credential_need_undeclared. Packages that stored a credential stamp are limited to those slots whether or not this flag is on (issue #3836). Do not flip this flag to enforce stamped packages: it would also change unstamped packages. Self-publish auto-approval also waits for this flag.',
@@ -191,19 +218,38 @@ export const featureFlagDefinitions = [
 		// metric; the readout is the codemod rescan and credential_need_undeclared errors.
 	},
 	{
-		key: 'credential-allowed-packages-safety-window',
-		defaultEnabled: true,
+		key: 'desktop-install-package-apps',
+		removeWhen:
+			'Installing package apps as desktop apps is on for everyone, or we drop it; delete the flag and every gate site.',
+		reviewBy: '2027-02-25',
+		defaultEnabled: false,
 		description:
-			"Global switch (audience and rollout are ignored) for the issue #4129 30-day safety window before allowed-packages enforcement cutover. While on and inside the window, nothing is refused for a self-authored or adopted package that a user credential's non-empty allowed-packages list leaves out. The use is allowed with a log line (credential_allowed_packages_safety_window_allow) and keeps its would-block marker; the allowed-packages list is never written, so an owner's removal sticks. The owner is never notified. From cutover the rule is strict whether or not this flag is on. Delete the flag and gate sites once the window has closed.",
-		// Intentionally no successMetric: a credential authority boundary, not
-		// a product experiment; the readout is the safety_window_allow log lines and would-block markers.
+			'Install package apps as desktop apps: the Install control on package pages and hosted apps, per-app windows and OS launchers in the Kody desktop shell, kody://app links, and the permissioned app desktop bridge. Off by default; dogfood with org overrides. Anonymous visitors always see it off. When off, Install is hidden, kody://app install links are ignored, and installed app windows get no desktop bridge.',
+		// Intentionally no successMetric yet: no usage event records installs.
+		// Add one when install is instrumented.
+	},
+	{
+		key: 'search-confident-match-detail',
+		removeWhen:
+			'search_followup_entity_lookups per session drops with the flag on and marked items stay correct; make exact-match detail always on and delete the flag.',
+		reviewBy: '2027-01-31',
+		defaultEnabled: false,
+		description:
+			'In the Jev call ranked search already makes, every item Jev judges very likely exactly what was searched for (its own score and confidence, any entity kind) is marked, and the response includes the full search({ entity }) detail for each marked item. When Jev skips, nothing is marked. Results and ranking do not change. Off by default (no inlined detail); dogfood with org overrides.',
+		successMetric: {
+			eventType: 'search_followup_entity_lookup',
+			measure: 'event_count',
+			goal: 'decrease',
+			hypothesis:
+				'Including full detail for Jev-marked exact matches means fewer follow-up search({ entity }) calls per session without worse results.',
+		},
 	},
 ] as const satisfies ReadonlyArray<FeatureFlagDefinition>
 
-export type FeatureFlagKey = (typeof featureFlagDefinitions)[number]['key']
+export const searchConfidentMatchDetailFlagKey =
+	'search-confident-match-detail' satisfies FeatureFlagKey
 
-export const mcpSkillsExtensionFlagKey =
-	'mcp-skills-extension' satisfies FeatureFlagKey
+export type FeatureFlagKey = (typeof featureFlagDefinitions)[number]['key']
 
 export const mcpEventsExtensionFlagKey =
 	'mcp-events-extension' satisfies FeatureFlagKey
@@ -216,15 +262,12 @@ export const repoPushQueueFlagKey = 'repo-push-queue' satisfies FeatureFlagKey
 export const executionContextsFlagKey =
 	'execution-contexts' satisfies FeatureFlagKey
 
-export const profilesFlagKey = 'profiles' satisfies FeatureFlagKey
-
 export const publishOffloadFlagKey = 'publish-offload' satisfies FeatureFlagKey
+export const packageWasmModulesFlagKey =
+	'package-wasm-modules' satisfies FeatureFlagKey
 
 export const credentialNeedEnforcementFlagKey =
 	'credential-need-enforcement' satisfies FeatureFlagKey
-
-export const credentialAllowedPackagesSafetyWindowFlagKey =
-	'credential-allowed-packages-safety-window' satisfies FeatureFlagKey
 
 export const featureFlagKeys: ReadonlyArray<FeatureFlagKey> =
 	featureFlagDefinitions.map((definition) => definition.key)

@@ -106,7 +106,9 @@ const productionArgs = (outConfigPath: string) => ({
 	emailBlobsBucketName: 'kody-email-blobs',
 	repoSessionBlobsBucketName: 'kody-repo-session-blobs',
 	fileBlobsBucketName: 'kody-file-blobs',
+	packageWasmBucketName: 'kody-package-wasm',
 	operatorBackupsBucketName: 'kody-operator-backups',
+	recapArchiveBucketName: 'kody-recap-archive',
 })
 
 type GeneratedEnv = {
@@ -264,8 +266,10 @@ test('writeGeneratedWranglerConfig preserves migrations and copies environment a
 		{ binding: 'COMMUNITY_ASSETS', bucket_name: 'kody-community-assets' },
 		{ binding: 'EMAIL_BLOBS', bucket_name: 'kody-email-blobs' },
 		{ binding: 'REPO_SESSION_BLOBS', bucket_name: 'kody-repo-session-blobs' },
+		{ binding: 'PACKAGE_WASM', bucket_name: 'kody-package-wasm' },
 		{ binding: 'FILE_BLOBS', bucket_name: 'kody-file-blobs' },
 		{ binding: 'OPERATOR_BACKUPS', bucket_name: 'kody-operator-backups' },
+		{ binding: 'RECAP_ARCHIVE', bucket_name: 'kody-recap-archive' },
 	])
 	// Routes are generated from the base-URL vars rather than committed (a
 	// committed route would make `wrangler dev` resolve every local request as
@@ -296,7 +300,9 @@ test('writeGeneratedWranglerConfig preserves migrations and copies environment a
 		emailBlobsBucketName: 'kody-pr-123-email-blobs',
 		repoSessionBlobsBucketName: 'kody-pr-123-repo-session-blobs',
 		fileBlobsBucketName: 'kody-pr-123-file-blobs',
+		packageWasmBucketName: 'kody-pr-123-package-wasm',
 		operatorBackupsBucketName: 'kody-pr-123-operator-backups',
+		recapArchiveBucketName: 'kody-pr-123-recap-archive',
 		queueBindings: [
 			{
 				binding: 'WEBHOOK_DISPATCH_QUEUE',
@@ -335,11 +341,13 @@ test('writeGeneratedWranglerConfig preserves migrations and copies environment a
 			binding: 'REPO_SESSION_BLOBS',
 			bucket_name: 'kody-pr-123-repo-session-blobs',
 		},
+		{ binding: 'PACKAGE_WASM', bucket_name: 'kody-pr-123-package-wasm' },
 		{ binding: 'FILE_BLOBS', bucket_name: 'kody-pr-123-file-blobs' },
 		{
 			binding: 'OPERATOR_BACKUPS',
 			bucket_name: 'kody-pr-123-operator-backups',
 		},
+		{ binding: 'RECAP_ARCHIVE', bucket_name: 'kody-pr-123-recap-archive' },
 	])
 	expect(preview?.queues).toEqual(
 		expect.objectContaining({

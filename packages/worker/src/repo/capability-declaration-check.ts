@@ -1,3 +1,4 @@
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
 /**
  * Warn-only publish check that a package declares the Kody capabilities its
  * own modules call (ADR 0089). Publish and `kody dev check` both run it through
@@ -30,7 +31,11 @@ type CapabilityDeclarationFinding =
 /** Publish waits at most this long for the closure walk; it never blocks. */
 const closureBudgetMs = 5_000
 
-/** `kody.capabilities` plus, for an app, `kody.app.capabilities`. */
+/**
+ * Declared capabilities for this package's own modules: `kody.app.capabilities`
+ * for an app, else `kody.capabilities` (see `declaredCapabilitiesOf`). Never
+ * both.
+ */
 export function declaredPackageCapabilities(
 	manifest: Pick<AuthoredPackageJson, 'kody'>,
 ) {
@@ -39,16 +44,18 @@ export function declaredPackageCapabilities(
 	return new Set(declaredCapabilitiesOf(manifest))
 }
 
-export function findCapabilityDeclarationGaps(input: {
+export async function findCapabilityDeclarationGaps(input: {
 	manifest: Pick<AuthoredPackageJson, 'kody'>
 	sourceFiles: Record<string, string>
-}): Array<CapabilityDeclarationFinding> {
+}): Promise<Array<CapabilityDeclarationFinding>> {
 	const declared = declaredPackageCapabilities(input.manifest)
 	const findings: Array<CapabilityDeclarationFinding> = []
-	for (const path of listScannableModulePaths(input.sourceFiles).sort()) {
+	for (const path of (
+		await listScannableModulePaths(input.sourceFiles)
+	).sort()) {
 		const source = input.sourceFiles[path]
 		if (typeof source !== 'string') continue
-		const parsed = parseModule(source)
+		const parsed = await parseModule(source)
 		if (!parsed) continue
 		const calls = collectModuleKodyCalls(parsed)
 		const undeclared = [...calls.names]
@@ -68,11 +75,12 @@ export function findCapabilityDeclarationGaps(input: {
 }
 
 /**
- * The package's effective capabilities: its own declaration plus the
- * declarations of every package its static imports reach (ADR 0089), and the
- * closure calls that set does not cover. The runtime still caps an app to
- * `kody.app.capabilities` alone, so for an app imported needs count only once
- * that list holds them.
+ * The package's own declaration plus the declarations of every package its
+ * static imports reach (ADR 0089), and the closure calls that set does not
+ * cover. For an app, this check still asks `kody.app.capabilities` to list
+ * imported needs. The running app already unions bundled dependency
+ * declarations (`effectivePackageAppCapabilities`); older bundles that never
+ * recorded those declarations still use the app's list alone.
  */
 export async function computeCapabilityClosure(input: {
 	manifest: Pick<AuthoredPackageJson, 'kody' | 'name'>
@@ -128,7 +136,10 @@ async function findClosureGaps(input: {
 		findings.push({ kind: 'closure-undeclared', names: closure.uncovered })
 	}
 	if (closure.unverifiable > 0) {
-		findings.push({ kind: 'closure-unverifiable', calls: closure.unverifiable })
+		findings.push({
+			kind: 'closure-unverifiable',
+			calls: closure.unverifiable,
+		})
 	}
 	if (closure.unresolvedImports > 0) {
 		findings.push({
@@ -167,7 +178,7 @@ export async function buildCapabilityDeclarationCheck(input: {
 	loadPackage?: ClosurePackageLoader
 	closureBudgetMs?: number
 }) {
-	const findings = findCapabilityDeclarationGaps(input)
+	const findings = await findCapabilityDeclarationGaps(input)
 	if (input.loadPackage) {
 		const budgetMs = input.closureBudgetMs ?? closureBudgetMs
 		const deadline = Date.now() + budgetMs
@@ -182,7 +193,11 @@ export async function buildCapabilityDeclarationCheck(input: {
 			}
 			try {
 				return await loadPackage(packageName)
-			} catch {
+			} catch (error) {
+				reportHandledError(
+					'build-capability-declaration-check-load-package',
+					error,
+				)
 				return null
 			}
 		}
@@ -202,7 +217,8 @@ export async function buildCapabilityDeclarationCheck(input: {
 			if (closure === 'timeout' || overBudget) {
 				findings.push({ kind: 'closure-timeout' })
 			}
-		} catch {
+		} catch (error) {
+			reportHandledError('build-capability-declaration-check-closure', error)
 			findings.push({ kind: 'closure-unresolved', imports: 1 })
 		} finally {
 			clearTimeout(timer)

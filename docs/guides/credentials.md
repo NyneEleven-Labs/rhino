@@ -3,12 +3,11 @@ id: credentials
 title: Credentials
 summary:
   What a Kody credential is and every kind it comes in (Key, OAuth, MCP server,
-  URL, login, signing), how `{{secret:name}}` placeholders and scoped
-  `credential(key)` clients place a value at the network boundary, how packages
-  declare needs in `kody.credentials` (including publisher and executor
-  credential needs that app visitors fill with `credential.visitor(key)`), how
-  callers pick between credentials with names and call maps, the
-  `credential_ambiguous` / `credential_unbound` errors, and webhook
+  URL, login, signing), how scoped `credential(key)` clients place a value at
+  the network boundary, how packages declare needs in `kody.credentials`
+  (including publisher and executor credential needs that app visitors fill with
+  `credential.visitor(key)`), how callers pick between credential IDs with call
+  maps, the `credential_ambiguous` / `credential_unbound` errors, and webhook
   verification. Load this when someone asks how credentials work, which kind to
   use, or why a credential did not resolve.
 category: platform
@@ -21,26 +20,27 @@ OAuth connection, an MCP server, a webhook URL, a username and password, or a
 signing key. Credentials belong to an org (or to you, as personal credentials)
 and show up together on your org's **Credentials** page.
 
-One rule holds for every kind: **a credential's value never enters package code
-or your code.** Code names a credential. Kody puts the value into the outgoing
-request at the network boundary, only for the hosts that credential allows, and
-only over HTTPS. Agents, packages, logs, and tool output never see it. The one
-thing code can get back is a signature from a signing credential: a token
-derived from the key, never the key. Treat it like any other bearer token.
+Code names a credential and requests an operation rather than reading the stored
+value. For a fetch, the gateway fills the outgoing request; see
+[Requests with credentials](#requests-with-credentials) for host checks and the
+limits of echo redaction. A
+[signing credential](../../packages/worker/src/credentials/credential-client.ts)
+returns a signature, not the key. Treat a signed bearer token like any other
+bearer token.
 
 > [!WATCH] https://www.youtube.com/watch?v=YlbJd-amFoQ Watch: Kody packages and
 > credentials: declare, map, and lock
 
 ## The kinds
 
-| Kind       | What it holds                                                | How code uses it                                           |
-| ---------- | ------------------------------------------------------------ | ---------------------------------------------------------- |
-| Key        | An API key, personal access token, or webhook signing secret | `{{secret:name}}` placeholders, or `credential(key).fetch` |
-| OAuth      | A connection you signed in to (GitHub, Google, Slack, …)     | `credential(key).fetch`, or `{{integration-token:name}}`   |
-| MCP server | A remote MCP server connection                               | `credential(key).callTool`                                 |
-| URL        | A whole secret URL (a chat webhook, a `/bot<token>` base)    | `credential(key).fetch` with a relative path               |
-| Login      | Login fields Kody exchanges for a session token              | `credential(key).fetch`                                    |
-| Signing    | A signing secret or private key                              | `credential(key).sign`                                     |
+| Kind       | What it holds                                                | How code uses it                             |
+| ---------- | ------------------------------------------------------------ | -------------------------------------------- |
+| Key        | An API key, personal access token, or webhook signing secret | `credential(key).fetch`                      |
+| OAuth      | A connection you signed in to (GitHub, Google, Slack, …)     | `credential(key).fetch`                      |
+| MCP server | A remote MCP server connection                               | `credential(key).callTool`                   |
+| URL        | A whole secret URL (a chat webhook, a `/bot<token>` base)    | `credential(key).fetch` with a relative path |
+| Login      | Login fields Kody exchanges for a session token              | `credential(key).fetch`                      |
+| Signing    | A signing secret or private key                              | `credential(key).sign`                       |
 
 Secrets (the Key kind) and integrations (the OAuth kind) are both credentials.
 The kind names in manifests and APIs are `secret`, `oauth`, `mcp`, `url`,
@@ -55,8 +55,9 @@ No saved credential ever fills that need.
 
 Every credential has:
 
-- **name**: yours to choose, such as `work` or `personal`. Callers pick a
-  credential by name.
+- **name**: a label, such as `work` or `personal`.
+- **ID**: the stable identity used in picks and mappings. Renaming a credential
+  does not change its ID.
 - **scope**: who owns it, seen from the run's org. `org` means the run's org
   owns it: every Key, login, OAuth connection, or MCP server stored in that org
   reads `org`, including a credential saved with `secretSet({ scope: 'user' })`
@@ -72,36 +73,17 @@ Every credential has:
   Basic auth, or a query parameter. The default is
   `Authorization: Bearer {value}`.
 
-## Keys and placeholders
+## Requests with credentials
 
-A Key is a saved secret. Write `{{secret:name}}` anywhere in a `fetch` request:
-a header, the URL path or query, or a text body. When the request leaves Kody,
-the gateway checks it and fills in the value.
+Declare a credential need for each service the package uses. The owner maps the
+need to a credential ID, then Kody supplies the value only at the network
+boundary. Use a Key for header, Basic auth, or query placement; a URL credential
+for a webhook URL or fixed secret URL prefix; and a Login credential for a token
+exchange.
 
-> [!DIAGRAM] placeholder-fill Your code sends `{{secret:github}}`. The Kody
-> gateway checks that the request is HTTPS and goes to a host the credential
-> allows, swaps in the value, and redacts the value if the response echoes it
-> back.
-
-```ts
-const response = await fetch('https://api.github.com/user/repos', {
-	headers: { Authorization: 'Bearer {{secret:github}}' },
-})
-```
-
-For a webhook URL (Slack, Discord, and similar), keep the path prefix literal
-and put only the one-segment token in the secret:
-
-```ts
-await fetch('https://hooks.example.com/services/{{secret:webhookToken}}', {
-	method: 'POST',
-	body,
-})
-```
-
-A path placeholder is filled as one encoded segment, so a `/` inside the secret
-becomes `%2F` and cannot change the route. The MCP reference has the full rule:
-[Secrets and host approval](../use/secrets-and-values.md#placeholders-in-fetch).
+Existing packages that use legacy credential references can keep running during
+migration. Publish and runtime warn on legacy use. Do not introduce new legacy
+references.
 
 - The request must be HTTPS and its host must be one you approved for that
   secret. Otherwise it is refused with an error naming the secret and host; a
@@ -114,8 +96,23 @@ becomes `%2F` and cannot change the route. The MCP reference has the full rule:
   wildcards, ports, or paths. An OAuth connection always keeps its API base and
   token hosts; a connection to a built-in app keeps the hosts Kody sets for it.
   Each change is recorded in the org audit log. Agents cannot edit hosts.
-- If the remote service echoes the value back, the gateway replaces it with
-  `[REDACTED SECRET]` before your code reads the response.
+- The gateway
+  [redacts echoed credential values](../../packages/worker/src/mcp/secrets/echo-redaction.node.test.ts)
+  in the response. A value with at least 12 characters and 5 distinct characters
+  is eligible for substring redaction. For a shorter or repetitive value, the
+  gateway matches standalone occurrences and leaves embedded occurrences (such
+  as digits within an ID) intact. For a full JSON body it matches these weak
+  values inside strings, not JSON numbers. A response to a request filled with a
+  weak value carries an `x-kody-secret-redaction-warning` header, which
+  sandboxed runs copy to the log.
+- [Run output redaction](../../packages/worker/src/mcp/secrets/execution-secret-redactor.node.test.ts)
+  applies to values tracked by the run. It matches standalone weak values in
+  results and logs, including inside strings in JSON text. It warns when
+  standalone matching leaves an occurrence intact. In errors it masks tracked
+  values even inside longer text.
+- If filling a non-empty streamed request body would leave no bytes, the
+  [gateway fails the fetch](../../packages/worker/src/mcp/secrets/placeholder-stream-fill.node.test.ts)
+  with an error naming the body size instead of forwarding an empty body.
 - `{{integration-token:name}}` works the same way for an OAuth connection, on
   the integration's own hosts.
 
@@ -126,34 +123,31 @@ sent. If that name is not saved, the fetch fails with
 `Secret "name" was not found`. When the body forwards someone else's text, set
 `x-kody-secret-resolution: headers-only` so only headers are filled:
 
-```ts
-await fetch('https://api.github.com/repos/acme/widgets/issues', {
-	method: 'POST',
-	headers: {
-		Authorization: 'Bearer {{secret:github}}',
-		'content-type': 'application/json',
-		'x-kody-secret-resolution': 'headers-only',
-	},
-	body: JSON.stringify({ title: 'Widget broke', body: userReport }),
-})
-```
-
 `off` sends every placeholder as written, including headers. Kody strips the
 header before the request leaves. `kody dev check` and a successful publish
 print a warning for a clear case: a fetch (or `new Request`) whose init object
 is a literal, whose body is not a literal (or `JSON.stringify` /
 `new URLSearchParams` of literals), and whose headers do not set
-`x-kody-secret-resolution` to `headers-only` or `off`. That includes helpers
-that build headers in a variable and header spreads — the scanner cannot see
-`headers-only` on those bags. Variable whole-`init` values (`fetch(url, init)`)
-are still skipped. The warning does not fail the check or block publish.
+`x-kody-secret-resolution` to `headers-only` or `off`. An init or headers object
+held in a `const` the module binds once (`const headers = { ... }`, then
+`fetch(url, { headers, body })`) is read like an inline literal. Headers from a
+helper, header spreads, and names bound more than once still warn, because the
+scanner cannot see `headers-only` on those bags. Other variable `init` values
+are skipped, and so is a fetch written inside a string or template (a browser
+script sent to the page). The warning does not fail the check or block publish.
 
 Publish fails when a fetch puts a credential placeholder in the request body,
-URL path, URL query, or whole URL. The error lists each file, line, and
-credential name (never a value) and says to send the credential in a request
-header instead. Community installs and platform codemods only warn, so existing
-published packages keep running and republishing; the next authoring publish has
-to move the credential. The switch is
+URL path, or URL query and the publishing org's credential of that name does not
+allow that part in its effective fill placement (the same placement the fetch
+gateway enforces, described below). A whole-URL placeholder always fails. The
+error lists each file, line, and credential name (never a value), says to send
+the credential in a request header instead, and links the owner approval page
+for each credential (`/connect/secrets?name=<key>&placement=<part>` for a
+secret, the credential page for an integration token). When the owner approves
+the part, publish again. When the credential already allows the part, including
+an older Key with no stored placement that Kody already fills there, publish
+passes with a warning. Community installs and platform codemods only warn, so
+existing published packages keep running and republishing. The switch is
 `secretPlaceholderRequestPlacementPublishMode` in the publish check.
 
 Each credential also stores an allowed **fill placement** (headers, optionally
@@ -178,19 +172,38 @@ host in the same click). The owner sees the credential, the requested part, and
 the "host may store this" warning, then approves or declines. Agents can build
 the same link with `credentialPlacementApprovalLink` (MCP `api`, or
 `kody api credentialPlacementApprovalLink --params '{"name":"plaidSecret","parts":["body"],"hosts":["production.plaid.com"]}'`),
-which never changes placement itself. Other refusals link to the credential's
-fill placement setting (`/@<org>/-/credentials/<credential>#fill-placement`).
+which never changes placement itself. An older credential with no placement set
+still asks for approval of a part it already fills, so the owner's approval is
+saved on the credential and `secretList` shows it. Other refusals link to the
+credential's fill placement setting
+(`/@<org>/-/credentials/<credential>#fill-placement`).
 
 Full placeholder rules (encodings, multipart, the inert `{{secret:<name>}}`
 mention form):
 [Secrets and host approval](../use/secrets-and-values.md#placeholders-in-fetch).
 
+### Approve an exact request
+
+For new Key integrations that need a JSON body field, a URL path segment, or
+several credentials in one request, use an approved request profile and
+`credential(key).fetch()`. A profile describes the package, destination, method,
+and credential locations. It is separate from the Key's allowed hosts and **Fill
+placement** settings. The
+[credential client](../../packages/worker/src/credentials/client-resolver.ts)
+refuses a body or path profile request until the owner also allows the matching
+part under **Fill placement**.
+
+An org Owner with credential Write access saves or removes the JSON profile
+under **Approve an exact request** on the Key's page
+([approval handler](../../packages/worker/src/app/credential-placement-mutation.ts)).
+See [approved request profiles](../contributing/credential-request-profiles.md)
+for the three profile types.
+
 ## Scoped clients: `credential(key)`
 
-With a placeholder, the code decides where the value goes. With a scoped client,
-the **credential** decides: its hosts and inject rule say where the value is
-placed, and it is never placed in a request body. Code gets a client that holds
-an opaque handle, not a value.
+The **credential** decides where its value goes. Code gets an opaque client
+handle, not a value. The credential's hosts and placement determine where Kody
+sends the value.
 
 ```ts
 import { credential } from 'kody:runtime'
@@ -263,7 +276,7 @@ export default async function checkPortal() {
 ```
 
 To require one specific credential, declare the need with a `provider` and
-`kind`, and let the caller map it by `{ name, scope }` (see
+`kind`, and let the caller map it by `{ id }` (see
 [Picking a credential](#picking-a-credential)) instead of checking `scope` in
 code.
 
@@ -310,6 +323,22 @@ Declare `kind` only when the package needs a specific shape:
   example).
 - A second account from the same provider gets its own key with an explicit
   `provider`.
+- `"prefix": true` makes a need also cover names that are its key, a hyphen,
+  then a purpose: `"google": { "prefix": true, ... }` covers `google` and
+  `google-work`, not `googlework` or `github`. Use it when the package takes an
+  account name at run time and fills it by name (`{{secret:NAME}}`,
+  `{{integration-token:NAME}}`, `createAuthenticatedFetch(name)`, a secret
+  mount). `credential(key)` still takes the exact key. It is valid with no
+  `kind`, or `secret` or `oauth`. There is no wider wildcard.
+- Write these slots by hand for a package that builds names at run time from
+  `account` or `secretName` parameters, such as
+  `` `{{secret:${name}|scope=user}}` ``. Publish checks that each slot has a
+  description and a valid `prefix`, and that the static scanner's
+  [recognized names and conventions](../../packages/worker/src/credentials/credential-stamp.node.test.ts)
+  match an exact or prefix slot. At run time a package subject to credential
+  declaration enforcement
+  [cannot use a name outside its slots](../../packages/worker/src/credentials/credential-need-enforcement.node.test.ts).
+  Callers can keep passing `account` or `secretName`.
 - Needs have no hosts or inject fields (those belong to the credential). An
   optional `placement` on a need is the reviewable default for package-scope
   secrets that need inserts as that name (Connect / `secretSet` when no row
@@ -378,6 +407,55 @@ publish, or change it, and sharing Contribute or Manage warns by credential
 name. An Owner can allow a specific collaborator per grant. See
 [Unmappable credentials](./package-sharing.md#unmappable-credentials).
 
+## Renaming a credential
+
+Secrets, OAuth connections, and MCP servers rename in place. Rename a secret by
+editing **Name** on its page; rename an OAuth connection or MCP server with
+**Rename** on its credential page. Or call `credentialUpdate` with the
+credential id and a new `name`:
+
+```json
+{
+	"operationId": "credentialUpdate",
+	"params": {
+		"credential_id": "cred_…",
+		"name": "work-google"
+	}
+}
+```
+
+The credential keeps its id, so grants, package credential mappings, trigger
+overrides, `--credential key=id:<credential id>` picks, read history, and audit
+history stay attached. OAuth tokens and MCP OAuth state carry over; nothing
+needs reconnecting. The
+[`credentialUpdate` handler](../../packages/worker/src/mcp/capabilities/secrets/credential-update.ts)
+requires Write on the credential and records the rename as `credential.renamed`
+in the audit log.
+
+Rules for the new name:
+
+- Secrets: letters, numbers, dots, underscores, hyphens; unique in the scope.
+- OAuth connections: lowercase letters, numbers, dots, underscores, hyphens, up
+  to 100, not starting or ending with a hyphen. The `kody-sealed.` prefix is
+  reserved.
+- MCP servers: lowercase letters, numbers, and dashes, up to 64.
+- OAuth connections and MCP servers
+  [share one namespace in the org](../../packages/worker/src/credentials/credential-rename.node.test.ts),
+  so a name either already uses is refused.
+
+References by name do not follow, and there is no alias for the old name:
+`{{secret:<old name>}}` and `{{integration-token:<old name>}}` placeholders,
+`--credential key=<old name>` picks, and package or execute code that names the
+credential fail until you update them. Pick by id
+(`--credential key=id:<credential id>`) in scripts so a rename, or a new
+credential that later takes the old name, never changes what they resolve to.
+
+Vault bindings
+[cannot be renamed](../../packages/worker/src/credentials/credential-rename.node.test.ts):
+their name is the provider id that the provider package declares
+(`kody.secretProvider.id`), which is also the `{{secret/<provider>:ref}}`
+prefix.
+
 ## Each kind through `credential()`
 
 ### Key
@@ -388,7 +466,9 @@ one-time setup on the credential's page on the website, or with the MCP `api`
 tool (`credentialUpdate`). Changing inject or widening placement is refused from
 `execute` (hosted or `--local`), package, and app code, with a link to the
 credential's page; narrowing placement and setting the provider still work
-there. `credentialList` returns each credential's `id`:
+there. `credentialUpdate` also renames a Key in place with `name`; see
+[Renaming a credential](#renaming-a-credential). `credentialList` returns each
+credential's `id`:
 
 ```json
 {
@@ -421,8 +501,35 @@ const response = await anthropic.fetch(
 The inject options are `{ kind: 'header', name, format }` (the format holds
 `{value}` once), `{ kind: 'basic', valueAs: 'password', other: 'api' }` (the
 value is the password and `other` is a literal username, or the reverse), and
-`{ kind: 'query', param }`. The same Key keeps filling `{{secret:name}}`
-placeholders; inject and provider only affect clients.
+`{ kind: 'query', param }`. An owner can also approve typed JSON body fields for
+an exact package, HTTPS endpoint, and method. Leave the protected fields out of
+the request body. Kody rejects any caller-supplied value at those paths and does
+not follow redirects. A GraphQL rule also binds the document and operation, with
+selectors to constrain the target resource. An owner can choose sealed-box
+output to encrypt the value to the approved recipient key.
+
+In the credential detail page, **Approve an exact request** accepts a typed JSON
+profile. A body profile names `kind: "body"`, `packageId`, `endpoint`, `method`,
+`mediaType: "application/json"`, and protected `fields`, as arrays of field
+names or array indexes. Use `selectors` to bind public resource identifiers. A
+path profile uses an approved origin and route, with one credential segment and
+optional slug, integer, or UUID parameters.
+
+A composition profile pins multiple IDs and their exact locations to one
+package, HTTPS endpoint, and method. Save the same profile on every
+participating Key. Map the package need to the entry Key and call its scoped
+fetch. Omit approved headers, query parameters, and body fields from the
+request. An owner can include two Keys for Basic auth, several values in one
+header, or an approved OAuth or Login connection with another Key in the JSON
+body. Keep secret values out of profiles and review **Fill placement** for each
+Key. For a request with no protected body fields, approve caller-supplied JSON
+explicitly with `publicBody: "application/json"` on the composition profile.
+
+To create a vault-backed Key, choose a provider binding, item ID, and field in
+**Secret providers**. Map the resulting Key by ID like any other. The package
+needs its provider item grant, and the destination must match both the approved
+hosts and the item's website allowlist. The package receives neither the vault
+reference nor the value.
 
 ### OAuth
 
@@ -490,6 +597,34 @@ of the credential's hosts), `bodyFormat` (`json` or `form`), a `body` template
 where `{field}` is replaced by a login field, and `tokenPath`, the dot path to
 the token in the JSON response.
 
+For example, a Bluesky login holds the handle and an app password, and Kody
+signs in with `com.atproto.server.createSession`:
+
+```ts
+await kody.secretSet({
+	name: 'bluesky',
+	scope: 'user',
+	kind: 'login',
+	hosts: ['bsky.social'],
+	value: JSON.stringify({ identifier: '<handle>', password: '<app password>' }),
+	login_exchange: {
+		url: 'https://bsky.social/xrpc/com.atproto.server.createSession',
+		bodyFormat: 'json',
+		body: { identifier: '{identifier}', password: '{password}' },
+		tokenPath: 'accessJwt',
+		ttlSeconds: 3600,
+	},
+})
+```
+
+The package then calls
+`(await credential('bluesky')).fetch('https://bsky.social/xrpc/app.bsky.feed.searchPosts?q=kody')`.
+
+A fetch that sends a password or token in a sign-in body itself (a
+`{{secret:name}}` placeholder in the body of a request to a login, session, or
+token path) fails the publish check, and the check names a login credential as
+the fix, because that value cannot move to a header.
+
 A login also keeps a refresh token. The value holds the token as a field, and
 the exchange is the token request:
 
@@ -525,6 +660,30 @@ never sees the refresh token or the access token. The owner creates or rotates
 the credential on the website or with `secretSet` outside a package: package
 code cannot set `kind`, `hosts`, or `login_exchange`.
 
+#### One request per login
+
+For providers that require sign-out after each operation, the credential owner
+can add a single-request profile to `login_exchange` with `secretSet`:
+
+```ts
+singleRequest: {
+	logoutUrl: 'https://api.example.com/v1/logout',
+	headers: [{ name: 'X-Client-Key', field: 'clientKey' }],
+},
+```
+
+Set the session header with the credential's `inject` option (use a header, not
+a query parameter). Each optional extra header names a field already used in the
+login body. Omit `refreshToken`; the
+[single-request schema](../../packages/worker/src/credentials/login-resolver.ts)
+rejects that combination. Kody logs in, sends exactly one request, then attempts
+a POST to the logout URL when the response ends, the caller cancels, or the
+request fails. Both requests use the approved session and extra headers on the
+login's HTTPS origin. The
+[single-request fetch test](../../packages/worker/src/credentials/login-rotation.node.test.ts)
+covers cleanup, manual redirects, and the one protected request. Use this
+profile directly with `credential().fetch()`.
+
 `refreshToken` is for providers that rotate refresh tokens: `path` is where the
 response carries the new one, and `field` is the login field it replaces (a
 field the body sends). When the response has a new one, Kody saves it in place
@@ -532,15 +691,15 @@ of the old one together with the new session, only if the credential did not
 change meanwhile, and records a value replacement in the audit log without the
 value.
 
-What Kody keeps: the session, encrypted, for this credential and its current
-value, exchange, hosts, and inject, until it expires (the 30 second early margin
-included). Every isolate reuses it, and only one exchange runs at a time per
-credential, so a rotating provider never sees the same refresh token twice.
-Editing the value, exchange, hosts, or inject, or deleting the credential, drops
-it. When one of the credential's hosts answers 401 to a request without a body,
-Kody drops the session, runs the exchange once more, and retries the request
-once (with the same host and placement checks). A request with a body is
-returned as is.
+For a reusable login session, Kody keeps the session, encrypted, for this
+credential and its current value, exchange, hosts, and inject, until it expires
+(including a 30-second early margin). Isolates share the durable session and
+[coordinate exchanges by credential and revision](../../packages/worker/src/credentials/login-session-store.ts).
+Editing the value, exchange, hosts, or inject, or deleting the credential,
+invalidates that session. When one of the credential's hosts answers 401 to a
+request without a body, Kody drops the session, runs the exchange once more, and
+retries the request once (with the same host and placement checks). A request
+with a body is returned as is.
 
 When the exchange fails, Kody records the failure for the credential's current
 revision and does not run the exchange again until a cooldown passes, so apps
@@ -622,9 +781,9 @@ const signature = await partner.sign({
 })
 ```
 
-JWTs support `RS*`, `PS*`, `ES*`, `EdDSA` (PKCS#8 PEM private keys), and `HS256`
-/ `HS384` / `HS512`. Kody signs only for one of the credential's hosts; pass
-`host` to pick one, or it uses the first exact host.
+JWTs support `RS*`, `PS*`, `ES*`, `EdDSA` (PKCS#8, PKCS#1 RSA, or SEC1 EC PEM
+private keys), and `HS256` / `HS384` / `HS512`. Kody signs only for one of the
+credential's hosts; pass `host` to pick one, or it uses the first exact host.
 
 For APIs that sign whole HTTP requests with an RSA key, like Oracle Cloud, use
 `http-signature`. Code describes the request; Kody builds the draft-cavage
@@ -717,25 +876,20 @@ Pass a map on `execute` next to its `code`:
 {
 	"code": "import action from 'kody:@you/pr-digest/summarize'\nexport default (params) => action(params)",
 	"credentials": {
-		"github": "work",
-		"slack": { "name": "work", "scope": "org" }
+		"github": { "id": "github-credential-id" },
+		"slack": { "id": "slack-credential-id" }
 	}
 }
 ```
 
-A string picks by name, and an object adds `scope` when an org and a personal
-credential share a name. Package-bound Keys also read `org` scope, so when a
-`user`-scope Key and a package Key share a name, a `{ name, scope }` pick always
-gets the `user`-scope Key. Give them distinct names, or map a need that must use
-the package Key in the package's credential settings. For a `multiple` need, an
-array picks several for `credentials(key)` (`"google": ["work", "personal"]`),
-and `[]` picks none on purpose. On `execute`, a key that no package in the run
-declares gets a warning, not a failure. The CLI takes the same picks (`--invoke`
-writes the passthrough for you):
+Get IDs from the Credentials page or `credentialList`. For a `multiple` need,
+provide an array of ID picks; `[]` picks none on purpose. On `execute`, a key
+that no package in the run declares gets a warning, not a failure. The CLI takes
+the same picks:
 
 ```bash
 npx @kodycodes/cli execute --invoke kody:@you/pr-digest/summarize \
-  --credential github=work --credential slack=org:work
+  --credential github=id:github-credential-id --credential slack=id:slack-credential-id
 ```
 
 A pick grants nothing. It chooses only among credentials you can already Use.

@@ -1,3 +1,5 @@
+import { reportConsumerWarning } from '#worker/outbound/consumer-errors.ts'
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
 import { allStorageRows } from './storage-pages.ts'
 import { isCredentialInvalidatedByStoredPasswordChange } from '#worker/password-change-lockout.ts'
 import { DurableObject } from 'cloudflare:workers'
@@ -6,7 +8,10 @@ import * as Y from 'yjs'
 import type { RequestContext } from '@kody-internal/shared/request-context.ts'
 import type { OwnerId } from '@kody-internal/shared/owner-person-ids.ts'
 import { fileStoreRpc } from './client.ts'
-import { fileCollaborationAccess } from './collaboration-access.ts'
+import {
+	fileCollaborationAccess,
+	type FileAccessLookups,
+} from './collaboration-access.ts'
 import { commentAnchorExists } from '#universal/comment-anchor.ts'
 import { CommentLedger } from './comment-ledger.ts'
 import {
@@ -28,6 +33,10 @@ import {
 } from '#universal/file-collaboration.ts'
 import type { FileMetadata } from '#universal/files.ts'
 import { sha256Hex } from '@kody-internal/shared/sha256.ts'
+import {
+	outboundTimeoutMs,
+	withDeadline,
+} from '@kody-internal/shared/with-deadline.ts'
 
 type RoomState = {
 	ownerId: OwnerId
@@ -56,7 +65,21 @@ type SessionAccess = Awaited<ReturnType<typeof fileCollaborationAccess>>
  * same session share one lookup; the next handler run resolves again, so a
  * revoked grant still closes its sockets on the next broadcast.
  */
-type AccessPass = Map<string, Promise<SessionAccess>>
+type AccessPass = ReturnType<typeof createAccessPass>
+type LiveUserRow = {
+	stable_user_id: string
+	password_changed_at: string | null
+	suspended_at: string | null
+	deleting_at: string | null
+}
+function createAccessPass() {
+	const lookups: FileAccessLookups = { bindings: new Map(), enabled: new Map() }
+	return {
+		sessions: new Map<string, Promise<SessionAccess>>(),
+		liveUsers: new Map<string, Promise<LiveUserRow | null>>(),
+		lookups,
+	}
+}
 const sessionKey = (attachment: Attachment) =>
 	JSON.stringify([attachment.request, attachment.session.issuedAt])
 function assertUnexpired(session: FileSessionProof | undefined) {
@@ -93,7 +116,10 @@ export class FileRoom extends DurableObject<Env> {
 		const verified = await fileCollaborationAccess(this.env, request, fileId)
 		if (!verified.access.read) throw new Error('File access was revoked.')
 		const store = fileStoreRpc(this.env, request.org.id),
-			file = await store.metadata(request.org.id, fileId)
+			file = await withDeadline(
+				{ label: 'store.metadata', timeoutMs: outboundTimeoutMs.durableObject },
+				() => store.metadata(request.org.id, fileId),
+			)
 		if (!file?.revisionId || file.trashedAt) throw new Error('File not found.')
 		let state = await this.ctx.storage.get<RoomState>('room')
 		if (state && (state.ownerId !== request.org.id || state.fileId !== fileId))
@@ -102,10 +128,19 @@ export class FileRoom extends DurableObject<Env> {
 			const original =
 				file.encoding === 'base64'
 					? { ...file, content: '' }
-					: await store.read(request.org.id, fileId)
-			const checkpoint = await store.readCollaborationCheckpoint(
-				request.org.id,
-				fileId,
+					: await withDeadline(
+							{
+								label: 'store.read',
+								timeoutMs: outboundTimeoutMs.durableObject,
+							},
+							() => store.read(request.org.id, fileId),
+						)
+			const checkpoint = await withDeadline(
+				{
+					label: 'store.read_collaboration_checkpoint',
+					timeoutMs: outboundTimeoutMs.durableObject,
+				},
+				() => store.readCollaborationCheckpoint(request.org.id, fileId),
 			)
 			const doc = checkpoint
 				? new Y.Doc()
@@ -131,7 +166,13 @@ export class FileRoom extends DurableObject<Env> {
 				bytes: revision.bytes,
 			}
 			doc.destroy()
-			await store.activateCollaboration(request.org.id, fileId)
+			await withDeadline(
+				{
+					label: 'store.activate_collaboration',
+					timeoutMs: outboundTimeoutMs.durableObject,
+				},
+				() => store.activateCollaboration(request.org.id, fileId),
+			)
 			await this.ctx.storage.put('room', state)
 		}
 		state.sequence = Math.max(
@@ -193,7 +234,7 @@ export class FileRoom extends DurableObject<Env> {
 			if (action === 'edited' && !access.write)
 				throw new Error('Write access is required.')
 			await this.touch(actor, action)
-			const pass: AccessPass = new Map()
+			const pass = createAccessPass()
 			if (action === 'edited')
 				await this.broadcast(
 					{
@@ -423,16 +464,48 @@ export class FileRoom extends DurableObject<Env> {
 		assertUnexpired(session)
 		await this.assertSessionLive(request, session.issuedAt)
 	}
-	private async assertSessionLive(request: RequestContext, issuedAt: number) {
-		const person = await this.env.APP_DB.prepare(
-			'SELECT password_changed_at, suspended_at, deleting_at FROM users WHERE stable_user_id = ? AND deleted_at IS NULL',
+	private loadLiveUser(userId: string) {
+		return this.env.APP_DB.prepare(
+			'SELECT stable_user_id, password_changed_at, suspended_at, deleting_at FROM users WHERE stable_user_id = ? AND deleted_at IS NULL',
 		)
-			.bind(request.actor!.userId)
-			.first<{
-				password_changed_at: string | null
-				suspended_at: string | null
-				deleting_at: string | null
-			}>()
+			.bind(userId)
+			.first<LiveUserRow>()
+	}
+	/** Loads liveness rows for every not-yet-cached person in one query. */
+	private prefetchLiveUsers(userIds: Array<string>, pass: AccessPass) {
+		const missing = [...new Set(userIds)].filter(
+			(id) => !pass.liveUsers.has(id),
+		)
+		if (!missing.length) return
+		// openSession serializes admission and caps the room at 64 sockets.
+		const rows = this.loadLiveUsers(missing)
+		for (const id of missing) {
+			const row = rows.then((byId) => byId.get(id) ?? null)
+			// A session can expire before it awaits the lookup.
+			row.catch(() => {})
+			pass.liveUsers.set(id, row)
+		}
+	}
+	private async loadLiveUsers(userIds: Array<string>) {
+		const { results } = await this.env.APP_DB.prepare(
+			`SELECT stable_user_id, password_changed_at, suspended_at, deleting_at FROM users WHERE stable_user_id IN (${userIds.map(() => '?').join(', ')}) AND deleted_at IS NULL`,
+		)
+			.bind(...userIds)
+			.all<LiveUserRow>()
+		return new Map(results.map((row) => [row.stable_user_id, row]))
+	}
+	private async assertSessionLive(
+		request: RequestContext,
+		issuedAt: number,
+		pass?: AccessPass,
+	) {
+		const userId = request.actor!.userId
+		let lookup = pass?.liveUsers.get(userId)
+		if (!lookup) {
+			lookup = this.loadLiveUser(userId)
+			pass?.liveUsers.set(userId, lookup)
+		}
+		const person = await lookup
 		if (
 			!person ||
 			person.suspended_at ||
@@ -447,35 +520,60 @@ export class FileRoom extends DurableObject<Env> {
 	private async sessionAccess(
 		attachment: Attachment,
 		fileId: string,
-		pass: AccessPass = new Map(),
+		pass = createAccessPass(),
 	) {
 		assertUnexpired(attachment.session)
 		const key = sessionKey(attachment)
-		let access = pass.get(key)
+		let access = pass.sessions.get(key)
 		if (!access) {
-			access = this.resolveAccess(attachment, fileId)
-			pass.set(key, access)
+			access = this.resolveAccess(attachment, fileId, pass)
+			pass.sessions.set(key, access)
 		}
 		return access
 	}
-	private async resolveAccess(attachment: Attachment, fileId: string) {
+	private async resolveAccess(
+		attachment: Attachment,
+		fileId: string,
+		pass: AccessPass,
+	) {
 		await this.assertSessionLive(
 			attachment.request,
 			attachment.session.issuedAt,
+			pass,
 		)
-		return fileCollaborationAccess(this.env, attachment.request, fileId)
+		return fileCollaborationAccess(
+			this.env,
+			attachment.request,
+			fileId,
+			pass.lookups,
+		)
 	}
 	/** Closes sockets that lost access and returns the rest with their actors. */
 	private async readableSockets(fileId: string, pass: AccessPass) {
 		const sockets = this.ctx.getWebSockets()
+		const attachments = await Promise.allSettled(
+			sockets.map(async (ws) => {
+				const attachment = ws.deserializeAttachment() as Attachment | null
+				if (!attachment) throw new Error('Missing file session.')
+				assertUnexpired(attachment.session)
+				return attachment
+			}),
+		)
+		this.prefetchLiveUsers(
+			attachments.flatMap((result) => {
+				const userId =
+					result.status === 'fulfilled'
+						? result.value.request?.actor?.userId
+						: undefined
+				return userId ? [userId] : []
+			}),
+			pass,
+		)
 		const outcomes = await Promise.allSettled(
-			sockets.map(async (ws) =>
-				this.sessionAccess(
-					ws.deserializeAttachment() as Attachment,
-					fileId,
-					pass,
-				),
-			),
+			attachments.map(async (result) => {
+				if (result.status === 'rejected') throw result.reason
+				return this.sessionAccess(result.value, fileId, pass)
+			}),
 		)
 		const readable: Array<{ ws: WebSocket; actor: CollaborationActor }> = []
 		sockets.forEach((ws, index) => {
@@ -497,7 +595,7 @@ export class FileRoom extends DurableObject<Env> {
 
 	private async broadcast(
 		message: RoomServerMessage,
-		pass: AccessPass = new Map(),
+		pass = createAccessPass(),
 	) {
 		const state = await this.ctx.storage.get<RoomState>('room')
 		if (!state) return
@@ -505,7 +603,7 @@ export class FileRoom extends DurableObject<Env> {
 		for (const { ws } of await this.readableSockets(state.fileId, pass))
 			this.send(ws, payload)
 	}
-	private async broadcastNotifications(pass: AccessPass = new Map()) {
+	private async broadcastNotifications(pass = createAccessPass()) {
 		const state = await this.ctx.storage.get<RoomState>('room')
 		if (!state) return
 		await Promise.all(
@@ -519,7 +617,8 @@ export class FileRoom extends DurableObject<Env> {
 								notifications: await this.ledger.notifications(actor.id),
 							} satisfies RoomServerMessage),
 						)
-					} catch {
+					} catch (error) {
+						reportHandledError('broadcast-notifications-read', error)
 						ws.close(4003, 'Session unavailable')
 					}
 				},
@@ -527,7 +626,7 @@ export class FileRoom extends DurableObject<Env> {
 		)
 	}
 
-	private async broadcastPresence(pass: AccessPass = new Map()) {
+	private async broadcastPresence(pass = createAccessPass()) {
 		await this.broadcast(
 			{
 				type: 'presence',
@@ -566,12 +665,19 @@ export class FileRoom extends DurableObject<Env> {
 			hash: await sha256Hex(bytes),
 			bytes: bytes.byteLength,
 		}
-		await fileStoreRpc(this.env, state.ownerId).reserveCollaboration({
-			ownerId: state.ownerId,
-			fileId: state.fileId,
-			bytes: bytes.byteLength + update.byteLength,
-			maxBytes: Number(this.env.FILES_INCLUDED_BYTES ?? 0),
-		})
+		await withDeadline(
+			{
+				label: 'file_store.reserve_collaboration',
+				timeoutMs: outboundTimeoutMs.durableObject,
+			},
+			() =>
+				fileStoreRpc(this.env, state.ownerId).reserveCollaboration({
+					ownerId: state.ownerId,
+					fileId: state.fileId,
+					bytes: bytes.byteLength + update.byteLength,
+					maxBytes: Number(this.env.FILES_INCLUDED_BYTES ?? 0),
+				}),
+		)
 		await this.ctx.storage.transaction(async (tx) => {
 			await tx.put({
 				room: next,
@@ -686,10 +792,17 @@ export class FileRoom extends DurableObject<Env> {
 			if (receipt)
 				return {
 					ok: true as const,
-					file: await fileStoreRpc(this.env, state.ownerId).read(
-						state.ownerId,
-						fileId,
-						receipt.revisionId,
+					file: await withDeadline(
+						{
+							label: 'file_store.read',
+							timeoutMs: outboundTimeoutMs.durableObject,
+						},
+						() =>
+							fileStoreRpc(this.env, state.ownerId).read(
+								state.ownerId,
+								fileId,
+								receipt.revisionId,
+							),
 					),
 				}
 			if (baseRevisionId !== state.revisionId)
@@ -718,9 +831,16 @@ export class FileRoom extends DurableObject<Env> {
 					ok: true as const,
 					file: {
 						...this.metadata(
-							(await fileStoreRpc(this.env, state.ownerId).metadata(
-								state.ownerId,
-								fileId,
+							(await withDeadline(
+								{
+									label: 'file_store.metadata',
+									timeoutMs: outboundTimeoutMs.durableObject,
+								},
+								() =>
+									fileStoreRpc(this.env, state.ownerId).metadata(
+										state.ownerId,
+										fileId,
+									),
 							))!,
 							{ ...next, checkpointId: next.revisionId },
 						),
@@ -818,13 +938,23 @@ export class FileRoom extends DurableObject<Env> {
 	async readPublished(ownerId: OwnerId, fileId: string) {
 		return this.serial(async () => {
 			const state = await this.ctx.storage.get<RoomState>('room')
-			if (!state) return fileStoreRpc(this.env, ownerId).read(ownerId, fileId)
+			if (!state)
+				return withDeadline(
+					{
+						label: 'file_store.read',
+						timeoutMs: outboundTimeoutMs.durableObject,
+					},
+					() => fileStoreRpc(this.env, ownerId).read(ownerId, fileId),
+				)
 			if (state.ownerId !== ownerId || state.fileId !== fileId)
 				throw new Error('File room scope mismatch.')
 			await this.checkpoint()
-			const file = await fileStoreRpc(this.env, ownerId).metadata(
-				ownerId,
-				fileId,
+			const file = await withDeadline(
+				{
+					label: 'file_store.metadata',
+					timeoutMs: outboundTimeoutMs.durableObject,
+				},
+				() => fileStoreRpc(this.env, ownerId).metadata(ownerId, fileId),
 			)
 			if (!file || file.trashedAt) throw new Error('File not found.')
 			return { ...this.metadata(file, state), content: this.content(state) }
@@ -873,18 +1003,22 @@ export class FileRoom extends DurableObject<Env> {
 		const state = await this.ctx.storage.get<RoomState>('room')
 		if (!state || state.checkpointId === state.revisionId) return
 		const store = fileStoreRpc(this.env, state.ownerId)
-		const result = await store.write({
-			ownerId: state.ownerId,
-			fileId: state.fileId,
-			writeId: state.revisionId,
-			baseRevisionId: state.checkpointId,
-			content: this.content(state),
-			collaborationState: state.state,
-			actorId: state.actorId,
-			profileId: state.profileId,
-			author: state.author,
-			maxBytes: Number(this.env.FILES_INCLUDED_BYTES ?? 0),
-		})
+		const result = await withDeadline(
+			{ label: 'store.write', timeoutMs: outboundTimeoutMs.durableObject },
+			() =>
+				store.write({
+					ownerId: state.ownerId,
+					fileId: state.fileId,
+					writeId: state.revisionId,
+					baseRevisionId: state.checkpointId,
+					content: this.content(state),
+					collaborationState: state.state,
+					actorId: state.actorId,
+					profileId: state.profileId,
+					author: state.author,
+					maxBytes: Number(this.env.FILES_INCLUDED_BYTES ?? 0),
+				}),
+		)
 		if (!result.ok)
 			throw new Error(
 				'The file checkpoint changed outside its collaboration room.',
@@ -894,7 +1028,13 @@ export class FileRoom extends DurableObject<Env> {
 			await tx.delete('checkpoint-outbox')
 			await tx.delete('must-checkpoint')
 		})
-		await store.releaseCollaboration(state.ownerId, state.fileId)
+		await withDeadline(
+			{
+				label: 'store.release_collaboration',
+				timeoutMs: outboundTimeoutMs.durableObject,
+			},
+			() => store.releaseCollaboration(state.ownerId, state.fileId),
+		)
 	}
 	async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
 		const attachment = ws.deserializeAttachment() as Attachment
@@ -911,7 +1051,7 @@ export class FileRoom extends DurableObject<Env> {
 						? message.command.operationId
 						: undefined
 			if (!state) throw new Error('File not found.')
-			const pass: AccessPass = new Map()
+			const pass = createAccessPass()
 			const { access } = await this.sessionAccess(
 				attachment,
 				state.fileId,
@@ -1009,6 +1149,7 @@ export class FileRoom extends DurableObject<Env> {
 				ws.close(4000, 'Session expired')
 				return
 			}
+			reportHandledError('file-room-web-socket-message', error)
 			ws.send(
 				JSON.stringify({
 					type: 'error',
@@ -1041,7 +1182,7 @@ export class FileRoom extends DurableObject<Env> {
 					.first<{ stable_user_id: string }>()
 				return user?.stable_user_id ?? null
 			})
-			const pass: AccessPass = new Map()
+			const pass = createAccessPass()
 			await this.broadcastNotifications(pass)
 			const tickets = await this.ctx.storage.list<{ expiresAt: number }>({
 				prefix: 'ticket:',
@@ -1051,7 +1192,8 @@ export class FileRoom extends DurableObject<Env> {
 			if (tickets.size) await this.schedule()
 			try {
 				await this.checkpoint()
-			} catch {
+			} catch (error) {
+				reportConsumerWarning('file-room-alarm-checkpoint-failed', { error })
 				await this.schedule()
 			}
 			for (const ws of this.ctx.getWebSockets()) {
@@ -1126,10 +1268,18 @@ export function fileRoomRpc(env: Env, ownerId: OwnerId, fileId: string) {
 			},
 		) => {
 			const ticket = await rpc.issueTicket(request, id, sessionId, session)
-			return stub.fetch(
-				new Request(`https://file-room/socket?ticket=${ticket}`, {
-					headers: { Upgrade: 'websocket' },
-				}),
+			// No signal: the deadline covers only the wait for the 101.
+			return withDeadline(
+				{
+					label: 'file_room.socket_upgrade',
+					timeoutMs: outboundTimeoutMs.http,
+				},
+				() =>
+					stub.fetch(
+						new Request(`https://file-room/socket?ticket=${ticket}`, {
+							headers: { Upgrade: 'websocket' },
+						}),
+					),
 			)
 		},
 	}

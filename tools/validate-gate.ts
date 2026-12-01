@@ -22,13 +22,13 @@ export type ValidateLeg = {
  * An 8-core 31GB VM still starved the e2e webServer with two suite legs at
  * once (#4987).
  */
-export const saturatedSuiteParallelism = 8
+const saturatedSuiteParallelism = 8
 
 /**
  * RAM below this cannot hold several suite legs plus worker dry-runs.
  * Cloud Agent VMs with 16GB (#3147) and 31GB (#4987) both failed.
  */
-export const saturatedSuiteMemoryBytes = 48 * 1024 * 1024 * 1024
+const saturatedSuiteMemoryBytes = 48 * 1024 * 1024 * 1024
 
 export const serialValidateCommand = 'npm run worker-startup-time:check'
 
@@ -52,7 +52,14 @@ const parallelValidateLegs = [
 		command: 'CI=1 KODY_VALIDATE_LOAD=1 npm run test:workers',
 		weight: 'suite',
 	},
-	{ name: 'e2e', command: 'CI=1 npm run test:e2e:run', weight: 'suite' },
+	// The desktop smoke runs after e2e (as on CI E2E shard 1) so it reuses the
+	// browser e2e installs and catches fixture drift locally.
+	{
+		name: 'e2e',
+		command:
+			'CI=1 npm run test:e2e:run && npm run test:execution-ui --workspace @kodycodes/desktop',
+		weight: 'suite',
+	},
 	{ name: 'mcp', command: 'CI=1 npm run test:mcp', weight: 'suite' },
 	{ name: 'backup-build', command: 'npm run backup:build', weight: 'build' },
 	{ name: 'status-build', command: 'npm run status:build', weight: 'build' },

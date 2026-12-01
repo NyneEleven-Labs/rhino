@@ -1,23 +1,17 @@
 /** @jsxImportSource @emotion/react */
+import { Field } from '../components/field.tsx'
+import { Button } from '../components/button.tsx'
 import type { FormEvent } from 'react'
 import { passwordManagerIgnoreProps } from '#client/password-manager-ignore.ts'
 import type { AccountSecretDetail } from '#universal/loader-data.ts'
 import { Combobox, type ComboboxOption } from '../components/combobox.tsx'
 import { AllowedPackagesPicker } from '../components/allowed-packages-picker.tsx'
+import { Section } from '../components/layout.tsx'
 import { colors, mq, spacing, typography } from '#universal/styles/tokens.ts'
-import {
-	fieldCss,
-	fieldLabelCss,
-	getDangerPillCss,
-	getGhostButtonCss,
-	getPillButtonCss,
-	getSelectCss,
-} from '#universal/styles/style-primitives.ts'
 import { SecretEditorFields } from './secret-editor-fields.tsx'
 import {
 	MetadataGrid,
 	TimestampValue,
-	accountInputCss,
 } from './account-management-components.tsx'
 import { recordBodyCss } from './record-table.tsx'
 import {
@@ -25,8 +19,7 @@ import {
 	type SecretScope,
 	formatRelativeTtl,
 } from './account-secrets-shared.ts'
-
-const selectCss = getSelectCss()
+import { Input, Select } from '../components/input.tsx'
 
 export type SecretEditorProps = {
 	isCreating: boolean
@@ -54,8 +47,9 @@ export type SecretEditorProps = {
 	updateAllowedHost: (index: number, value: string) => void
 	addAllowedHost: () => void
 	removeAllowedHost: (index: number) => void
-	addAllowedPackage: (packageId: string) => void
-	removeAllowedPackage: (packageId: string) => void
+	setAllowedPackages: (packageIds: Array<string>) => void
+	/** Inline editors close without saving. */
+	onCancel?: () => void
 }
 
 export function SecretEditor(props: SecretEditorProps) {
@@ -85,8 +79,8 @@ export function SecretEditor(props: SecretEditorProps) {
 		updateAllowedHost,
 		addAllowedHost,
 		removeAllowedHost,
-		addAllowedPackage,
-		removeAllowedPackage,
+		setAllowedPackages,
+		onCancel,
 	} = props
 	return (
 		<form
@@ -126,10 +120,18 @@ export function SecretEditor(props: SecretEditorProps) {
 					},
 				}}
 			>
-				<label css={fieldCss}>
-					<span css={fieldLabelCss}>Name</span>
-					<input
-						data-field-ring
+				<Field
+					label="Name"
+					description={
+						selectedSecret &&
+						!isCreating &&
+						editorState.name.trim() !== selectedSecret.name &&
+						editorState.scope === selectedSecret.scope
+							? `Renaming keeps this secret's id, value, grants, package credential mappings, and history. References by name do not follow: update {{secret:${selectedSecret.name}}} placeholders and code that names "${selectedSecret.name}" to the new name.`
+							: undefined
+					}
+				>
+					<Input
 						type="text"
 						required
 						value={editorState.name}
@@ -140,14 +142,11 @@ export function SecretEditor(props: SecretEditorProps) {
 								name: event.currentTarget.value,
 							})
 						}}
-						css={accountInputCss}
 					/>
-				</label>
+				</Field>
 
-				<label css={fieldCss}>
-					<span css={fieldLabelCss}>Scope</span>
-					<select
-						data-field-ring
+				<Field label="Scope">
+					<Select
 						value={editorState.scope}
 						onChange={(event) => {
 							const scope = event.currentTarget.value as SecretScope
@@ -160,14 +159,13 @@ export function SecretEditor(props: SecretEditorProps) {
 										: '',
 							})
 						}}
-						css={selectCss}
 					>
 						<option value="user">User</option>
 						{canCreatePackageSecrets ? (
 							<option value="package">Package</option>
 						) : null}
-					</select>
-				</label>
+					</Select>
+				</Field>
 			</div>
 
 			{editorState.scope === 'package' ? (
@@ -227,17 +225,10 @@ export function SecretEditor(props: SecretEditorProps) {
 			/>
 
 			{editorState.scope === 'user' ? (
-				<div css={{ display: 'grid', gap: spacing.sm }}>
-					<div css={{ display: 'grid', gap: spacing.xs }}>
-						<span css={fieldLabelCss}>Allowed packages</span>
-						<p css={{ margin: 0, color: colors.textMuted }}>
-							Self-authored and adopted packages can already read and use this
-							secret. Add a package here to grant an unadopted community fork,
-							or to let any package update or delete this secret. Sending the
-							secret to a site still needs a host under Advanced details — that
-							is never automatic, including for packages you wrote.
-						</p>
-					</div>
+				<Section
+					title="Access"
+					description="Self-authored and adopted packages can already read and use this secret. Choose selected packages to grant an unadopted community fork, or to let a package update or delete this secret. Sending the secret to a site still needs a host under Advanced details."
+				>
 					<AllowedPackagesPicker
 						id="secret-allowed-package"
 						placeholder="Search saved packages"
@@ -246,10 +237,9 @@ export function SecretEditor(props: SecretEditorProps) {
 						unknownLabel="Unknown package"
 						emptyText="No extra package grants. Self-authored and adopted packages can still read and use this secret."
 						allSelectedText="All saved packages are already allowed."
-						onAdd={addAllowedPackage}
-						onRemove={removeAllowedPackage}
+						onChange={setAllowedPackages}
 					/>
-				</div>
+				</Section>
 			) : null}
 
 			{selectedSecret ? (
@@ -278,20 +268,30 @@ export function SecretEditor(props: SecretEditorProps) {
 					flexWrap: 'wrap',
 				}}
 			>
-				<button
+				<Button
 					type="submit"
 					disabled={
 						isMutating ||
 						(editorState.scope === 'package' && !editorState.packageId)
 					}
-					css={primaryButtonCss}
+					variant="primary"
 				>
 					{saveState === 'saving' ? 'Saving...' : 'Save'}
-				</button>
+				</Button>
+				{onCancel ? (
+					<Button
+						type="button"
+						disabled={isMutating}
+						variant="secondary"
+						onClick={onCancel}
+					>
+						Cancel
+					</Button>
+				) : null}
 				{editorState.currentId ? (
 					<>
 						{disconnected ? null : (
-							<button
+							<Button
 								type="button"
 								disabled={isMutating}
 								aria-label={
@@ -304,7 +304,7 @@ export function SecretEditor(props: SecretEditorProps) {
 										? `Click again to clear the value for "${editorState.name}" and keep the record`
 										: `Clear the value for "${editorState.name}" but keep the record and placement. Distinct from Delete.`
 								}
-								css={secondaryButtonCss}
+								variant="secondary"
 								onBlur={onDisconnectReset}
 								onClick={() => {
 									if (disconnectArmed) {
@@ -318,9 +318,9 @@ export function SecretEditor(props: SecretEditorProps) {
 									: disconnectArmed
 										? 'Confirm disconnect'
 										: 'Disconnect'}
-							</button>
+							</Button>
 						)}
-						<button
+						<Button
 							type="button"
 							disabled={isMutating}
 							aria-label={
@@ -333,7 +333,7 @@ export function SecretEditor(props: SecretEditorProps) {
 									? `Click again to permanently delete "${editorState.name}"`
 									: `Permanently delete "${editorState.name}" and every record of it, including placement. Distinct from Disconnect.`
 							}
-							css={dangerButtonCss}
+							variant="danger"
 							onBlur={onDeleteReset}
 							onClick={() => {
 								if (deleteArmed) {
@@ -347,14 +347,10 @@ export function SecretEditor(props: SecretEditorProps) {
 								: deleteArmed
 									? 'Confirm delete'
 									: 'Delete'}
-						</button>
+						</Button>
 					</>
 				) : null}
 			</div>
 		</form>
 	)
 }
-
-const primaryButtonCss = getPillButtonCss({ size: 'sm' })
-const secondaryButtonCss = getGhostButtonCss({ size: 'sm' })
-const dangerButtonCss = getDangerPillCss({ size: 'sm' })

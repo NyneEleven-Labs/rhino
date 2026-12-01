@@ -1,3 +1,5 @@
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
+import type { ContextRunDeferral } from '#worker/execution-contexts/automation-execution.ts'
 import {
 	servingCommitForSource,
 	toServingSourceView,
@@ -156,7 +158,10 @@ import {
 	recordUsage,
 	usageErrorNameFromUnknown,
 } from '#worker/usage/record-usage.ts'
-import { ownerIdFromCaller } from '#worker/request-context/owner-id.ts'
+import {
+	entitlementEmailForOwner,
+	ownerIdFromCaller,
+} from '#worker/request-context/owner-id.ts'
 import {
 	getEntitySourceById,
 	getEntitySourceByIdForUser,
@@ -186,6 +191,10 @@ import {
 	buildPackageJobId,
 	requirePackageIdFromJobId,
 } from './package-job-id.ts'
+import {
+	outboundTimeoutMs,
+	withDeadline,
+} from '@kody-internal/shared/with-deadline.ts'
 
 export { getJob, getJobInspection, inspectJobsForUser, listJobs }
 
@@ -444,8 +453,6 @@ async function executePublishedJobArtifact(input: {
 	}
 	// Avoid a top-level jobs -> package-invocations cycle during capability
 	// registry initialization.
-	const { createPackageEventTools } =
-		await import('#worker/package-invocations/service.ts')
 	const { resolvePackageAutomationRouting } =
 		await import('#worker/package-invocations/automation-routing.ts')
 	const resolveExecutionRouting = packageContext
@@ -458,19 +465,6 @@ async function executePublishedJobArtifact(input: {
 					target: { kind: 'job', name: input.job.name, jobId: input.job.id },
 				})
 		: null
-	const packageRuntimeTools = packageContext
-		? {
-				packageEventTools: createPackageEventTools({
-					env: input.env,
-					baseUrl: input.callerContext.baseUrl,
-					callerContext,
-					parentRunRecord: runRecord,
-					packageInvokeDepth: 0,
-					waitUntil: input.waitUntil,
-					packageContext,
-				}),
-			}
-		: {}
 	return await runBundledModuleWithRegistry(
 		input.env,
 		callerContext,
@@ -491,7 +485,6 @@ async function executePublishedJobArtifact(input: {
 			runRecord,
 			runRecordHandle: input.runRecordHandle,
 			...(resolveExecutionRouting ? { resolveExecutionRouting } : {}),
-			...packageRuntimeTools,
 			// Keep waitUntil even when the caller pre-claimed the run record
 			// (scheduled jobs). Terminal run-record writes stay awaited inside
 			// finishRunRecord; waitUntil only owns deferred work such as
@@ -539,6 +532,7 @@ class JobOrgAccessError extends Error {
  * org must be live, and a run-now actor or enabler must still hold access to
  * it. Legacy schedule runs carry no actor, so their binding has no role,
  * exactly as a fresh schedule tick derives it.
+ * Remove when: no org still has the legacy equal-id shape (`orgs.id` equals the person's stable user id, #3053).
  */
 async function resolveJobRunOrgBinding(input: {
 	db: D1Database
@@ -585,6 +579,55 @@ async function resolveJobRuntimeCallerContext(input: {
 	}
 }
 
+/**
+ * Sync a package's jobs to one commit's manifest: the commit about to serve
+ * (`commit`), or the serving commit. Jobs follow the code everyone runs, so a
+ * build still running or held for approval never adds, removes, or rewrites
+ * them.
+ */
+export async function syncPublishedPackageJobs(input: {
+	env: Env
+	userId: OwnerId
+	baseUrl: string
+	packageId: string
+	sourceId: string
+	commit?: string
+	/**
+	 * Only decide whether the sync may run (plan limits), writing nothing.
+	 * A commit is checked before it serves and synced once it does.
+	 */
+	checkOnly?: boolean
+	actorUserId?: PersonId
+	actorCredential?: EnablerCredential | null
+}) {
+	const {
+		loadPackageManifestBySourceId,
+		loadServingPackageManifestBySourceId,
+	} = await import('#worker/package-registry/source.ts')
+	const loaded = input.commit
+		? await loadPackageManifestBySourceId({ ...input, commit: input.commit })
+		: await loadServingPackageManifestBySourceId(input)
+	const changed = await syncPackageJobsForPackage({
+		env: input.env,
+		userId: input.userId,
+		baseUrl: input.baseUrl,
+		packageId: input.packageId,
+		sourceId: input.sourceId,
+		manifest: loaded.manifest,
+		publishedCommit: loaded.source.published_commit,
+		checkOnly: input.checkOnly,
+		actorUserId: input.actorUserId,
+		actorCredential: input.actorCredential ?? null,
+	})
+	if (input.checkOnly) return false
+	// A prior attempt can write the rows and fail before syncing the alarm.
+	// Confirm the alarm even when those rows already match on retry.
+	if (changed || Object.keys(loaded.manifest.kody.jobs ?? {}).length > 0) {
+		await syncJobManagerAlarm({ env: input.env, userId: input.userId })
+	}
+	return changed
+}
+
 export async function syncPackageJobsForPackage(input: {
 	env: Env
 	userId: OwnerId
@@ -592,6 +635,10 @@ export async function syncPackageJobsForPackage(input: {
 	packageId: string
 	sourceId: string
 	manifest: Awaited<ReturnType<typeof parseAuthoredPackageJson>>
+	/** The commit `manifest` was read at; package jobs record it. */
+	publishedCommit: string | null
+	/** Throw where the sync would be refused, and write nothing. */
+	checkOnly?: boolean
 	/** Publishing person when known; preferred enabler over earliest Owner. */
 	actorUserId?: PersonId
 	/** The publishing person's credential; their job runs stay within it. */
@@ -613,21 +660,15 @@ export async function syncPackageJobsForPackage(input: {
 			if (Object.keys(desiredJobs).length === 0 && packageRows.length === 0) {
 				return false
 			}
-			const [callerContext, source] = await Promise.all([
-				createPackageJobCallerContext({
-					env: input.env,
-					db: input.env.APP_DB,
-					baseUrl: input.baseUrl,
-					userId: input.userId,
-					packageId: input.packageId,
-				}),
-				getEntitySourceByIdForUser(input.env.APP_DB, {
-					id: input.sourceId,
-					userId: input.userId,
-				}),
-			])
+			const callerContext = await createPackageJobCallerContext({
+				env: input.env,
+				db: input.env.APP_DB,
+				baseUrl: input.baseUrl,
+				userId: input.userId,
+				packageId: input.packageId,
+			})
 			const callerContextJson = serializeCallerContext(callerContext)
-			const publishedCommit = source?.published_commit ?? null
+			const { publishedCommit } = input
 			const existingByName = new Map(
 				packageRows.map((row) => [row.name, row] as const),
 			)
@@ -642,7 +683,7 @@ export async function syncPackageJobsForPackage(input: {
 				await assertWithinEntitlement({
 					db: input.env.APP_DB,
 					userId: input.userId,
-					email: callerContext.user.email,
+					email: entitlementEmailForOwner(callerContext, input.userId),
 					resource: 'scheduled_jobs',
 					requested: jobsToCreate,
 					getCurrent: async () =>
@@ -656,7 +697,7 @@ export async function syncPackageJobsForPackage(input: {
 			}
 			const entitlement = await getCachedUserEntitlement(input.env.APP_DB, {
 				userId: input.userId,
-				email: callerContext.user.email,
+				email: entitlementEmailForOwner(callerContext, input.userId),
 			})
 			const plan = entitlement.plan
 			for (const [jobName, definition] of Object.entries(desiredJobs)) {
@@ -678,8 +719,12 @@ export async function syncPackageJobsForPackage(input: {
 						schedule,
 						timezone,
 					})
+					// A schedule that cannot be placed is refused here, before
+					// any row is written and before its commit serves.
+					computeNextRunAt({ schedule, timezone })
 				}
 			}
+			if (input.checkOnly) return false
 			const now = new Date().toISOString()
 			let schedulerStateChanged = false
 			const jobAudits: Array<Parameters<typeof recordJobAudit>[1]> = []
@@ -807,16 +852,15 @@ export async function syncPackageJobsForPackage(input: {
 						schedule,
 						timezone,
 					})
+					const jobId = buildPackageJobId(input.packageId, jobName)
 					const created: JobRecord = {
 						version: 1,
-						id: buildPackageJobId(input.packageId, jobName),
+						id: jobId,
 						userId: input.userId,
 						name: jobName,
 						sourceId: input.sourceId,
 						publishedCommit,
-						storageId: createJobStorageId(
-							buildPackageJobId(input.packageId, jobName),
-						),
+						storageId: createJobStorageId(jobId),
 						schedule,
 						timezone,
 						enabled,
@@ -832,6 +876,15 @@ export async function syncPackageJobsForPackage(input: {
 						successCount: 0,
 						errorCount: 0,
 					}
+					// Provision the enablement first. If the insert fails, retry
+					// reuses it. Once a disabled job row exists, republishing
+					// deliberately leaves its enablements alone.
+					await ensureOwnerEnablement({
+						id: created.id,
+						name: jobName,
+						enabled,
+						isCreate: true,
+					})
 					await jobsData(input.env).insertJob({
 						userId: input.userId,
 						job: created,
@@ -843,15 +896,6 @@ export async function syncPackageJobsForPackage(input: {
 						name: jobName,
 						action: jobAuditActions.created,
 						enabled,
-					})
-					// New jobs auto-enable for the creator/owner so the schedule runs
-					// without a separate ask-the-user enablementEnable step. Other
-					// package triggers still never auto-enable on publish.
-					await ensureOwnerEnablement({
-						id: created.id,
-						name: jobName,
-						enabled,
-						isCreate: true,
 					})
 					await stampFirstJob(
 						input.env.APP_DB,
@@ -873,7 +917,7 @@ export async function syncPackageJobsForPackage(input: {
 						name: row.name,
 						action: jobAuditActions.deleted,
 					})
-					await deleteJobVector(input.env, row.id)
+					await deleteJobVector(input.env, row.id, input.userId)
 					schedulerStateChanged = true
 				}
 			} finally {
@@ -952,8 +996,8 @@ export async function updateJob(input: {
 			if (scheduleChanged || timezoneChanged) {
 				assertJobScheduleIntervalFloor({
 					...(await getCachedUserEntitlement(input.env.APP_DB, {
-						userId: callerContext.user.userId,
-						email: callerContext.user.email,
+						userId: ownerId,
+						email: entitlementEmailForOwner(callerContext, ownerId),
 					})),
 					schedule: nextSchedule,
 					timezone: nextTimezone,
@@ -1154,7 +1198,10 @@ export async function executeJobOnce(input: {
 						db: input.env.APP_DB,
 						env: input.env,
 						userId: input.job.userId,
-						email: backgroundUser.email,
+						email: entitlementEmailForOwner(
+							{ user: backgroundUser },
+							input.job.userId,
+						),
 						resource: 'job_runs_per_day',
 						orgBudget: orgBudgetForJobExecution({
 							orgId: input.job.userId,
@@ -1207,6 +1254,7 @@ export async function executeJobOnce(input: {
 								ok: true,
 								result: result.result,
 								logs: result.logs ?? [],
+								...(result.executionContext ? { deferred: true } : {}),
 							}
 					completedOccurrence = true
 				}
@@ -1302,7 +1350,7 @@ async function runRepoBackedJob(input: {
 	waitUntil?: (promise: Promise<unknown>) => void
 	runRecordHandle?: RunRecordHandle | null
 	idempotencyKey?: string | null
-}): Promise<ExecuteResult> {
+}): Promise<ExecuteResult & { executionContext?: ContextRunDeferral }> {
 	const resolved = await resolvePublishedJobSource({
 		env: input.env,
 		userId: input.job.userId,
@@ -1356,10 +1404,10 @@ async function runRepoBackedJob(input: {
 		// package's fetch acts as that package (GHSA-5fv3-qv7j-rqf5). Without
 		// this, a scheduled job keeps running the stored bundle and an inlined
 		// dependency's fetch acts as the job's package.
-		!publishedArtifactNeedsPackageBindingRebuild({
+		!(await publishedArtifactNeedsPackageBindingRebuild({
 			artifact: loadedArtifact.artifact,
 			sourceFiles: resolved.files,
-		})
+		}))
 	) {
 		return await executeArtifact(loadedArtifact.artifact)
 	}
@@ -1481,6 +1529,11 @@ export async function runJobNow(input: {
 			})
 			// Outcome only: the run can take minutes, and saving the row read
 			// before it would undo a turn-off, edit, or publish made meanwhile.
+			// Deferred execution-context runs advance nextRunAt immediately while
+			// preserving lastRunStatus/lastRunAt for terminal context settlement.
+			const deferred = Boolean(
+				outcome.execution.ok && outcome.execution.deferred,
+			)
 			await jobsData(input.env).recordJobRunNowOutcome({
 				userId: input.userId,
 				jobId: input.jobId,
@@ -1490,6 +1543,7 @@ export async function runJobNow(input: {
 				nextRunAt: updated.nextRunAt,
 				scheduleJson: JSON.stringify(row.record.schedule),
 				timezone: row.record.timezone,
+				...(deferred ? { preserveLastRun: true } : {}),
 			})
 			const current = await jobsData(input.env).getJobById({
 				userId: input.userId,
@@ -1850,12 +1904,24 @@ async function executeClaimedScheduledJobRun(input: {
 				}),
 		})
 		if (claim?.claimed) {
-			const retained = await getRunRecord({
-				env: input.env,
-				userId: claim.handle.userId,
-				runId: claim.handle.id,
-			}).catch(() => null)
-			if (!retained || retained.run.status === 'running') {
+			const retained = await withDeadline(
+				{
+					label: 'run_log.get_run',
+					timeoutMs: outboundTimeoutMs.durableObject,
+				},
+				() =>
+					getRunRecord({
+						env: input.env,
+						userId: claim.handle.userId,
+						runId: claim.handle.id,
+					}),
+			).catch((error: unknown) => {
+				reportHandledError('read-retained-job-run-record', error)
+				return null
+			})
+			const deferred =
+				outcome.execution.ok && outcome.execution.deferred === true
+			if (!deferred && (!retained || retained.run.status === 'running')) {
 				await finishRunRecord({
 					env: input.env,
 					handle: claim.handle,
@@ -2038,11 +2104,16 @@ async function runDueJobsForUserUnderLease(
 							`Scheduled job "${row.id}" produced no final job state.`,
 						)
 					}
+					const deferred = Boolean(
+						scheduledOutcome.execution.ok &&
+						scheduledOutcome.execution.deferred,
+					)
 					const finalized = await jobsData(input.env).finalizeClaimedJob({
 						userId: input.userId,
 						job: updated,
 						claimToken,
 						scheduledFor: row.claimed_scheduled_for,
+						...(deferred ? { preserveLastRun: true } : {}),
 					})
 					if (!finalized) {
 						// Ordinary edits clear claim_token; lease reclaim can

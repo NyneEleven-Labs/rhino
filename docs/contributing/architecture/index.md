@@ -91,6 +91,9 @@ wrote during that fetch) so the next cron can skip the synthetic.
   Cloudflare-measured Worker Loader CPU and Durable Object duration), the
   `recordUsage()` helper contract, the D1 rollup table, and the usage-state
   campaign machine.
+- [Recap rollups](./recap-rollups.md): long-term monthly activity summaries per
+  person and per org (`recap_monthly_rollups`, `RECAP_ARCHIVE`, `RECAP_EVENTS`)
+  kept separate from billing rollups.
 - [Worker startup budget](./startup-budget.md): what counts toward Cloudflare's
   startup CPU limit, how to profile it with `wrangler check startup`, the
   lazy-loading rules for capability domains and heavy libraries, and the
@@ -186,7 +189,9 @@ metadata. See [OAuth integrations](./integrations.md).
 - MCP auth checks: `packages/worker/src/mcp-auth.ts`
 - MCP capability catalog: domain modules under
   `packages/worker/src/mcp/capabilities/*/domain.ts`, merged list in
-  `packages/worker/src/mcp/capabilities/builtin-domains.ts`, built by
+  `packages/worker/src/mcp/capabilities/builtin-domains.ts` (registry data from
+  the committed `capability-manifest.generated.mjs`, handlers loaded per domain
+  on first call), built by
   `packages/worker/src/mcp/capabilities/build-capability-registry.ts`, memoized
   for builtins via `getStaticRegistry()` and resolved per request via
   `getCapabilityRegistryForContext()` in

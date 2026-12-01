@@ -246,6 +246,26 @@ test('guide entity detail returns full bodies, a TOC for oversized guides, and f
 	}
 })
 
+test('admin events search offers a topic map with working section links', () => {
+	const detail = guideDetail('admin_events')
+	expect(detail.structured).toMatchObject({ bodyMode: 'toc' })
+	expect(detail.markdown).toContain('guide:admin_events#find-a-topic')
+
+	const map = guideDetail('admin_events', 'find-a-topic')
+	expect(map.structured).toMatchObject({ bodyMode: 'section' })
+	const topicLinks = [
+		...map.markdown.matchAll(/\/docs\/admin-events#([\w.-]+)\)/g),
+	]
+	expect(topicLinks.map(([, slug]) => slug)).toContain(
+		'd1.replica_reads.alert-admins',
+	)
+	for (const [, slug] of topicLinks) {
+		expect(guideDetail('admin_events', slug).structured).toMatchObject({
+			bodyMode: 'section',
+		})
+	}
+})
+
 test('guide entity detail focuses line anchors and rejects lines past the end', () => {
 	const body = Array.from(
 		{ length: 200 },
@@ -307,6 +327,30 @@ test('API token queries rank guide:api_tokens above similarly named capabilities
 		expect({ query, top: matches[0] }).toEqual({
 			query,
 			top: expect.objectContaining({ type: 'guide', id: 'api_tokens' }),
+		})
+	}
+})
+
+test('queries where the user must supply a secret rank guide:connect_secret first', async () => {
+	const fullRegistry = await getStaticRegistry()
+	for (const query of [
+		'user needs to enter an API key',
+		'ask the user to enter an api key',
+		'ask user for token',
+		'save a secret',
+		'connect secret',
+		'secret setup url',
+	]) {
+		const { matches } = await searchUnified({
+			env: {} as Env,
+			query,
+			limit: 5,
+			registry: fullRegistry,
+			optionalRows: emptyOptionalRows,
+		})
+		expect({ query, top: matches[0] }).toEqual({
+			query,
+			top: expect.objectContaining({ type: 'guide', id: 'connect_secret' }),
 		})
 	}
 })

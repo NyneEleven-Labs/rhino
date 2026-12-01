@@ -5,6 +5,7 @@
  * is never mistaken for a team org OwnerId (personal orgs reuse stable_user_id).
  */
 
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import * as Sentry from '@sentry/cloudflare'
 import { utcSqliteTimestamp } from '@kody-internal/shared/date-keys.ts'
@@ -581,6 +582,7 @@ export async function assertAccountWritableDb(
 	// equal-id shape) a person id. Resolve the person by stable_user_id or
 	// personal_org_id, and the org by id (or the person's personal_org_id).
 	// Pre-Teams test DBs may lack `orgs`; treat that as no org row.
+	// Remove when: no org still has the legacy equal-id shape (`orgs.id` equals the person's stable user id, #3053).
 	const userStatement = db
 		.prepare(
 			`SELECT deleting_at, stable_user_id, personal_org_id
@@ -824,7 +826,8 @@ async function acquireDoAccountWriteLeaseAndWrite<T>(input: {
 				clearInterval(heartbeat)
 				input.frame.active = false
 			},
-			() => {},
+			(error: unknown) =>
+				reportHandledError('renew-account-write-lease-heartbeat', error),
 		)
 	}, accountWriteLeaseHeartbeatMs)
 	let result: T

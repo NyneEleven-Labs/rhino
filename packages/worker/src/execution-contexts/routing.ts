@@ -1,3 +1,4 @@
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
 import {
 	type EcpCancelReason,
 	type EcpCapabilities,
@@ -5,7 +6,10 @@ import {
 	type EcpPublishBuildSource,
 	type EcpRunRequestBody,
 	sha256Base64Url,
+	ecpDefaultGrant,
 	ecpHostOperatorOnlyFeature,
+	ecpTypeScriptSourceFeature,
+	ecpPublishBuildFeature,
 } from '@kody-internal/shared/execution-context-protocol/index.ts'
 import {
 	credentialCallMapToJson,
@@ -18,6 +22,7 @@ import {
 	type EffectivePermissions,
 } from '#worker/authorization/authorize.ts'
 import { loadOrgBindingForOrg } from '#worker/orgs/repo.ts'
+import { loadJavaScriptParser } from '#worker/codemode-normalize-load.ts'
 import { deriveRequestContext } from '#worker/request-context/request-context.ts'
 import type {
 	OwnerId,
@@ -29,6 +34,7 @@ import type {
 	ExecutionContextLease,
 	ExecutionContextRunResult,
 } from './session-do.ts'
+import type { AutomationInternalHandler } from './automation-settings.ts'
 import type { ExecutionContextRunTiming } from './run-timing.ts'
 import { runChainShapeError, type ExecuteRequirement } from './chain-rules.ts'
 import {
@@ -36,13 +42,16 @@ import {
 	type ExecutionContextRow,
 	type UnusableReason,
 	getChain,
-	getExecutionContext,
-	loadContextAccess,
+	loadChainContexts,
 	parseCapabilities,
 	parseGrant,
 	resolveExecutionContextRef,
 	sessionStub,
 } from './store.ts'
+import {
+	outboundTimeoutMs,
+	withDeadline,
+} from '@kody-internal/shared/with-deadline.ts'
 
 export { executeRequirements, type ExecuteRequirement } from './chain-rules.ts'
 
@@ -73,6 +82,8 @@ export type RoutingAttempt = {
 		| 'queued'
 		| 'expired'
 		| 'paused'
+		/** Committed, then the context dropped before it started the run. */
+		| 'lost'
 	reason?: string
 }
 
@@ -207,6 +218,7 @@ const passPhrases: Record<RoutingAttempt['outcome'], string> = {
 	queued: 'was queued',
 	expired: 'did not take it before the queue expired',
 	paused: 'was paused',
+	lost: 'dropped before it started the run',
 }
 
 function describePass(attempt: RoutingAttempt) {
@@ -255,6 +267,19 @@ export type RoutingOutcome =
 	  }
 	| { kind: 'pending'; runId: string; metadata: ExecutionContextRunMetadata }
 
+/**
+ * Pure: a committed run whose context dropped may go to a later target only
+ * when the context never started it (its daemon had to confirm it was ready
+ * and did not) and the caller's routing left one, such as Kody cloud at the
+ * end of the chain.
+ */
+export function lostRunCanMoveOn(input: {
+	mayHaveStarted: boolean
+	laterTargets: ReadonlyArray<unknown>
+}) {
+	return !input.mayHaveStarted && input.laterTargets.length > 0
+}
+
 /** Pure: the ordered targets a run may try, before availability probes. */
 export function planTargets(input: {
 	named: ExecutionContextRow | 'cloud' | null
@@ -262,6 +287,11 @@ export function planTargets(input: {
 	chain: Array<{ kind: 'context'; id: string } | { kind: 'cloud' }>
 	strict: boolean
 	requires: ReadonlyArray<ExecuteRequirement>
+	/**
+	 * Unset automations always fall back to Kody cloud immediately when no
+	 * context in the chain can take the run, even when the stored chain is strict.
+	 */
+	allowCloudFallbackOnStrictChain?: boolean
 }): Array<{ kind: 'context'; id: string } | { kind: 'cloud' }> {
 	const cloudAllowed = input.requires.length === 0
 	const targets: Array<{ kind: 'context'; id: string } | { kind: 'cloud' }> = []
@@ -280,7 +310,12 @@ export function planTargets(input: {
 		targets.push(entry)
 	}
 	const chainHasCloud = input.chain.some((entry) => entry.kind === 'cloud')
-	if (cloudAllowed && (chainHasCloud || (!input.strict && !input.named))) {
+	if (
+		cloudAllowed &&
+		(chainHasCloud ||
+			(!input.named &&
+				(!input.strict || input.allowCloudFallbackOnStrictChain === true)))
+	) {
 		targets.push({ kind: 'cloud' })
 	}
 	return targets
@@ -323,6 +358,36 @@ export function sharedRunHostRefusal(input: {
 		: 'fs_daemon_outdated'
 }
 
+/**
+ * A daemon from before {@link ecpTypeScriptSourceFeature} runs execute code
+ * as plain JavaScript, so code that only parses as TypeScript skips it with
+ * a "please update" reason instead of failing there with a syntax error.
+ */
+export async function typeScriptSourceRefusal(
+	code: string,
+	capabilities: EcpCapabilities,
+): Promise<string | null> {
+	if ((capabilities.features ?? []).includes(ecpTypeScriptSourceFeature)) {
+		return null
+	}
+	const parseJavaScript = await loadJavaScriptParser()
+	try {
+		parseJavaScript(code, { ecmaVersion: 'latest', sourceType: 'module' })
+		return null
+	} catch {
+		return 'typescript_daemon_outdated'
+	}
+}
+
+/**
+ * A publish build clones with `git`. A daemon advertises
+ * {@link ecpPublishBuildFeature} only when it found it (older daemons never
+ * do), so a machine without git is skipped instead of failing the publish.
+ */
+export function publishBuildSupported(capabilities: EcpCapabilities) {
+	return (capabilities.features ?? []).includes(ecpPublishBuildFeature)
+}
+
 /** Why a context cannot take this run, or null when it can. */
 export function grantRefusal(input: {
 	grant: EcpGrant
@@ -348,6 +413,8 @@ function noContext(attempts: Array<RoutingAttempt>, message: string): never {
 }
 
 const acceptWindowMs = 10_000
+/** How long one chain load stays fresh enough to authorize later targets. */
+const chainLoadMaxAgeMs = 1_000
 
 /**
  * Picks where an execute runs. Returns `cloud` to let the hosted sandbox
@@ -377,6 +444,7 @@ export async function routeExecute(input: {
 	code: string | null
 	params: unknown
 	conversationId?: string
+	responseLimit?: number
 	credentials: CredentialCallMap | null
 	apiUrl: string
 	waitMs: number
@@ -398,6 +466,21 @@ export async function routeExecute(input: {
 		source: EcpPublishBuildSource
 		limits: { timeoutMs: number; memoryMb: number }
 	} | null
+	/**
+	 * Unset automations fall back to Kody cloud immediately even when the
+	 * actor's stored chain is strict.
+	 */
+	allowCloudFallbackOnStrictChain?: boolean
+	/**
+	 * Default timeout (ms) for an automation run on the operator's own context
+	 * when the grant's `timeoutMs` was not explicitly set.
+	 */
+	automationDefaultTimeoutMs?: number | null
+	/**
+	 * Declared non-exported automation handler authorized for this run only.
+	 */
+	automationHandler?: AutomationInternalHandler | null
+	automationPackageName?: string | null
 }): Promise<RoutingOutcome> {
 	const requires = [...new Set(input.args.requires ?? [])]
 	const db = input.env.APP_DB
@@ -446,6 +529,8 @@ export async function routeExecute(input: {
 		chain: chain.entries,
 		strict: chain.strict,
 		requires,
+		allowCloudFallbackOnStrictChain:
+			input.allowCloudFallbackOnStrictChain === true && !input.args.chain,
 	})
 	const attempts: Array<RoutingAttempt> = [
 		...(namedMissing ? [namedMissing] : []),
@@ -468,6 +553,24 @@ export async function routeExecute(input: {
 			metadata: attempts.length > 0 ? metadata(null, true) : null,
 		}
 	}
+	const waitUntil = Date.now() + input.waitMs
+	// Contexts left from `index` on, loaded together. An attempt that waits on
+	// a context (an offered run that timed out, was rejected, or was lost) can
+	// last long enough for a later one to be paused or unshared, so what is
+	// left reloads once the load is older than `chainLoadMaxAgeMs`. Contexts
+	// that answer offline or busy at once share one load.
+	const loadFrom = async (index: number) => {
+		const loadedAt = Date.now()
+		const contexts = await loadChainContexts(
+			db,
+			targets
+				.slice(index)
+				.flatMap((target) => (target.kind === 'context' ? [target.id] : [])),
+			{ userId: input.request.userId, orgId: input.request.orgId },
+		)
+		return { ...contexts, loadedAt }
+	}
+	let loaded: Awaited<ReturnType<typeof loadFrom>> | null = null
 	let lastTried: ExecutionContextRow | null = null
 	let firstOffline: {
 		row: ExecutionContextRow
@@ -475,14 +578,19 @@ export async function routeExecute(input: {
 		lease: ExecutionContextLease
 		requires: Array<ExecuteRequirement>
 	} | null = null
-	for (const target of targets) {
+	let unsettledLoss: (() => Promise<RoutingOutcome>) | null = null
+	for (const [index, target] of targets.entries()) {
 		if (target.kind === 'cloud') {
 			return { kind: 'cloud', metadata: metadata(lastTried, true) }
 		}
+		if (!loaded || Date.now() - loaded.loadedAt > chainLoadMaxAgeMs) {
+			loaded = await loadFrom(index)
+		}
+		const { rowsById, accessById } = loaded
 		const row =
 			named && named !== 'cloud' && named.id === target.id
 				? named
-				: await getExecutionContext(db, target.id)
+				: rowsById.get(target.id)
 		if (!row) {
 			attempts.push({ target: target.id, outcome: 'skipped', reason: 'gone' })
 			continue
@@ -513,12 +621,9 @@ export async function routeExecute(input: {
 			skip('profile_grant')
 			continue
 		}
-		const access = await loadContextAccess(db, row, {
-			userId: input.request.userId,
-			orgId: input.request.orgId,
-		})
-		if (!access.usable) {
-			skip(access.unusableReason ?? 'not_granted')
+		const access = accessById.get(row.id)
+		if (!access?.usable) {
+			skip(access?.unusableReason ?? 'not_granted')
 			continue
 		}
 		// Paused contexts are skipped like offline ones but never queued on.
@@ -543,8 +648,20 @@ export async function routeExecute(input: {
 			skip(refusal)
 			continue
 		}
+		const sourceRefusal =
+			input.code !== null && !input.publishBuild
+				? await typeScriptSourceRefusal(input.code, parseCapabilities(row))
+				: null
+		if (sourceRefusal) {
+			skip(sourceRefusal)
+			continue
+		}
 		if (input.publishBuild && sharedRun) {
 			skip('not_operator')
+			continue
+		}
+		if (input.publishBuild && !publishBuildSupported(parseCapabilities(row))) {
+			skip('publish_build_unsupported')
 			continue
 		}
 		if (!input.code && !input.publishBuild) {
@@ -552,8 +669,15 @@ export async function routeExecute(input: {
 			continue
 		}
 		const now = Date.now()
-		const deadline =
-			now + (input.publishBuild?.limits.timeoutMs ?? grant.limits.timeoutMs)
+		const hasExplicitTimeout =
+			grant.limits.timeoutMsExplicit === true ||
+			grant.limits.timeoutMs !== ecpDefaultGrant.limits.timeoutMs
+		const effectiveTimeoutMs =
+			input.publishBuild?.limits.timeoutMs ??
+			(!sharedRun && input.automationDefaultTimeoutMs && !hasExplicitTimeout
+				? input.automationDefaultTimeoutMs
+				: grant.limits.timeoutMs)
+		const deadline = now + effectiveTimeoutMs
 		const lease: ExecutionContextLease = {
 			runId: input.runId,
 			ecid: row.id,
@@ -570,6 +694,12 @@ export async function routeExecute(input: {
 			deadline,
 			sharedRun,
 			credentials: credentialCallMapToJson(input.credentials),
+			...(input.automationHandler
+				? { automationHandler: input.automationHandler }
+				: {}),
+			...(input.automationPackageName
+				? { automationPackageName: input.automationPackageName }
+				: {}),
 		}
 		const request: EcpRunRequestBody = {
 			runId: input.runId,
@@ -592,12 +722,14 @@ export async function routeExecute(input: {
 					},
 			params: input.publishBuild ? {} : (input.params ?? {}),
 			...(input.conversationId ? { conversationId: input.conversationId } : {}),
+			...(input.responseLimit !== undefined
+				? { responseLimit: input.responseLimit }
+				: {}),
 			credentialPicks: input.publishBuild
 				? {}
 				: credentialPicks(input.credentials),
 			limits: {
-				timeoutMs:
-					input.publishBuild?.limits.timeoutMs ?? grant.limits.timeoutMs,
+				timeoutMs: effectiveTimeoutMs,
 				maxResultBytes: grant.payload.maxResultBytes,
 				memoryMb: input.publishBuild?.limits.memoryMb ?? grant.limits.memoryMb,
 			},
@@ -618,12 +750,19 @@ export async function routeExecute(input: {
 				},
 			}
 		}
-		const dispatched = await stub.dispatch({
-			request,
-			lease,
-			runRecord: input.runRecord,
-			position: attempts.length + 1,
-		})
+		const dispatched = await withDeadline(
+			{
+				label: 'stub.dispatch',
+				timeoutMs: outboundTimeoutMs.durableObjectLongWork,
+			},
+			() =>
+				stub.dispatch({
+					request,
+					lease,
+					runRecord: input.runRecord,
+					position: attempts.length + 1,
+				}),
+		)
 		if (dispatched.outcome !== 'committed') {
 			if (
 				((dispatched.outcome === 'offline' && dispatched.code !== 'revoked') ||
@@ -646,17 +785,47 @@ export async function routeExecute(input: {
 			})
 			continue
 		}
-		attempts.push({ target: row.id, name: row.name, outcome: 'ran' })
+		const ranAttempt: RoutingAttempt = {
+			target: row.id,
+			name: row.name,
+			outcome: 'ran',
+		}
+		attempts.push(ranAttempt)
 		const ran = metadata(row, false)
 		const cancel = (reason: EcpCancelReason) =>
-			stub.cancel({ runId: input.runId, reason }).catch(() => {})
+			withDeadline(
+				{ label: 'stub.cancel', timeoutMs: outboundTimeoutMs.durableObject },
+				() => stub.cancel({ runId: input.runId, reason }),
+			).catch((error: unknown) =>
+				// The run can keep going in the context; the caller's outcome stands.
+				reportHandledError('cancel-execution-context-run', error),
+			)
+		const lostResult = (): RoutingOutcome => ({
+			kind: 'ran',
+			result: failure(
+				`${row.name} stopped answering while running this run, so its outcome is unknown. Kody did not retry it.`,
+				'execution_context_lost',
+			),
+			metadata: ran,
+		})
 		const onAbort = () => void cancel('caller_cancelled')
 		input.signal?.addEventListener('abort', onAbort, { once: true })
+		// An abort signal does not replay: a caller that left during dispatch
+		// fired it before this listener existed, so cancel here.
+		if (input.signal?.aborted) onAbort()
 		try {
-			const settled = await stub.awaitResult({
-				runId: input.runId,
-				waitMs: Math.min(input.waitMs, deadline - Date.now()),
-			})
+			const settled = await withDeadline(
+				{
+					label: 'stub.await_result',
+					timeoutMs: outboundTimeoutMs.durableObjectLongWork,
+				},
+				() =>
+					stub.awaitResult({
+						runId: input.runId,
+						// One wait allowance for the whole call, however many targets ran.
+						waitMs: Math.max(0, Math.min(waitUntil, deadline) - Date.now()),
+					}),
+			)
 			if ('result' in settled) {
 				const { timing, ...result } =
 					settled.result as ExecutionContextRunResult
@@ -677,15 +846,39 @@ export async function routeExecute(input: {
 						metadata: ran,
 					}
 				case 'lost':
-				case 'unknown':
-					return {
-						kind: 'ran',
-						result: failure(
-							`${row.name} stopped answering while running this run, so its outcome is unknown. Kody did not retry it.`,
-							'execution_context_lost',
-						),
-						metadata: ran,
+					// The context dropped before it started the run, so a later
+					// target (Kody cloud) can still take it.
+					if (
+						lostRunCanMoveOn({
+							mayHaveStarted: settled.mayHaveStarted,
+							laterTargets: targets.slice(targets.indexOf(target) + 1),
+						})
+					) {
+						ranAttempt.outcome = 'lost'
+						unsettledLoss = async () => {
+							await withDeadline(
+								{
+									label: 'stub.record_lost_run',
+									timeoutMs: outboundTimeoutMs.durableObject,
+								},
+								() => stub.recordLostRun({ runId: input.runId }),
+							)
+							return lostResult()
+						}
+						continue
 					}
+					if (!settled.mayHaveStarted) {
+						await withDeadline(
+							{
+								label: 'stub.record_lost_run',
+								timeoutMs: outboundTimeoutMs.durableObject,
+							},
+							() => stub.recordLostRun({ runId: input.runId }),
+						)
+					}
+					return lostResult()
+				case 'unknown':
+					return lostResult()
 				case 'pending':
 					return { kind: 'pending', runId: input.runId, metadata: ran }
 			}
@@ -693,6 +886,9 @@ export async function routeExecute(input: {
 			input.signal?.removeEventListener('abort', onAbort)
 		}
 	}
+	// No later target took a run that an earlier context lost unstarted, so
+	// the loss is the outcome: it is never queued or reported as no context.
+	if (unsettledLoss) return await unsettledLoss()
 	if (input.queue && firstOffline) {
 		const { row, request, lease } = firstOffline
 		const stub = sessionStub(input.env, row.id)
@@ -712,14 +908,18 @@ export async function routeExecute(input: {
 				executionContext: queuedMetadata,
 			}
 		}
-		await stub.enqueue({
-			request,
-			lease,
-			runRecord: input.runRecord,
-			requires: firstOffline.requires,
-			position: attempts.length + 1,
-			expiresAt: input.queue.expiresAt,
-		})
+		await withDeadline(
+			{ label: 'stub.enqueue', timeoutMs: outboundTimeoutMs.durableObject },
+			() =>
+				stub.enqueue({
+					request,
+					lease,
+					runRecord: input.runRecord,
+					requires: firstOffline.requires,
+					position: attempts.length + 1,
+					expiresAt: input.queue!.expiresAt,
+				}),
+		)
 		return {
 			kind: 'queued',
 			runId: input.runId,
@@ -786,8 +986,12 @@ const contextReasonText: Record<string, string> = {
 		"fs_operator_only: host folders are only for the operator's own runs",
 	fs_daemon_outdated:
 		"fs_daemon_outdated: it has host folders and its daemon is too old to keep them to the operator's runs; the operator can update it with `kody daemon update`",
+	typescript_daemon_outdated:
+		'typescript_daemon_outdated: this code is TypeScript and its daemon is too old to run TypeScript; please update it with `kody daemon update`',
 	operator_left:
 		'operator_left: the person who runs this machine is no longer a member of this org',
+	publish_build_unsupported:
+		'publish_build_unsupported: publish builds need git, and its daemon did not report it (git missing, or a daemon too old to say); install git there and run `kody daemon update`, or publish with `--context cloud`',
 }
 
 export function describeAttempts(attempts: ReadonlyArray<RoutingAttempt>) {
@@ -808,7 +1012,7 @@ export function describeAttempts(attempts: ReadonlyArray<RoutingAttempt>) {
 function credentialPicks(map: CredentialCallMap | null) {
 	const picks: Record<string, Array<string>> = {}
 	for (const [key, values] of map ?? []) {
-		picks[key] = values.map((pick) => pick.name)
+		picks[key] = values.map((pick) => ('id' in pick ? pick.id : pick.name))
 	}
 	return picks
 }

@@ -33,11 +33,13 @@ import { Route as GuidesDotmdRouteImport } from './routes/guides[.]md'
 import { Route as HealthRouteImport } from './routes/health'
 import { Route as LlmsDottxtRouteImport } from './routes/llms[.]txt'
 import { Route as LoginRouteImport } from './routes/login'
+import { Route as NewsletterRouteImport } from './routes/newsletter'
 import { Route as OnboardingRouteImport } from './routes/onboarding'
 import { Route as PendingVerificationRouteImport } from './routes/pending-verification'
 import { Route as PricingRouteImport } from './routes/pricing'
 import { Route as PrivacyRouteImport } from './routes/privacy'
 import { Route as ResetPasswordRouteImport } from './routes/reset-password'
+import { Route as RestoreAccountRouteImport } from './routes/restore-account'
 import { Route as RobotsDottxtRouteImport } from './routes/robots[.]txt'
 import { Route as SentryTunnelRouteImport } from './routes/sentry-tunnel'
 import { Route as SessionRouteImport } from './routes/session'
@@ -76,18 +78,24 @@ import { Route as ConnectSecretsRouteImport } from './routes/connect.secrets'
 import { Route as ConnectWebhookApplyRouteImport } from './routes/connect.webhook-apply'
 import { Route as DesktopLoginRouteImport } from './routes/desktop.login'
 import { Route as DesktopSessionRouteImport } from './routes/desktop.session'
+import { Route as DevUiRouteImport } from './routes/dev.ui'
 import { Route as DocsIndexRouteImport } from './routes/docs.index'
 import { Route as DocsSlugRouteImport } from './routes/docs.$slug'
 import { Route as DocsConnectRouteImport } from './routes/docs.connect'
 import { Route as DocsConnectDotmdRouteImport } from './routes/docs_.connect[.]md'
 import { Route as DocsLlmsDottxtRouteImport } from './routes/docs_.llms[.]txt'
 import { Route as DocsChar123slugChar125DotmdRouteImport } from './routes/docs_.{$slug}[.]md'
+import { Route as FeaturesAgentProfilesRouteImport } from './routes/features_.agent-profiles'
 import { Route as FeaturesAppsRouteImport } from './routes/features_.apps'
+import { Route as FeaturesContextRouteImport } from './routes/features_.context'
 import { Route as FeaturesCredentialsRouteImport } from './routes/features_.credentials'
+import { Route as FeaturesEmailRouteImport } from './routes/features_.email'
+import { Route as FeaturesFilesRouteImport } from './routes/features_.files'
 import { Route as FeaturesIntegrationsRouteImport } from './routes/features_.integrations'
 import { Route as FeaturesMemoryRouteImport } from './routes/features_.memory'
 import { Route as FeaturesPackagesRouteImport } from './routes/features_.packages'
 import { Route as FeaturesSecretsRouteImport } from './routes/features_.secrets'
+import { Route as FeaturesSkillsRouteImport } from './routes/features_.skills'
 import { Route as FeaturesTriggersRouteImport } from './routes/features_.triggers'
 import { Route as ForBusinessRouteImport } from './routes/for.business'
 import { Route as GuidesSplatRouteImport } from './routes/guides_.$'
@@ -98,6 +106,7 @@ import { Route as IntegrationsGmailRouteImport } from './routes/integrations_.gm
 import { Route as IntegrationsSlackRouteImport } from './routes/integrations_.slack'
 import { Route as JoinTokenRouteImport } from './routes/join.$token'
 import { Route as LoginDeviceRouteImport } from './routes/login_.device'
+import { Route as NewsletterConfirmRouteImport } from './routes/newsletter_.confirm'
 import { Route as OauthAuthorizeRouteImport } from './routes/oauth.authorize'
 import { Route as OauthCallbackRouteImport } from './routes/oauth.callback'
 import { Route as OgChar123pageChar125DotpngRouteImport } from './routes/og_.{$page}[.]png'
@@ -159,6 +168,7 @@ import { Route as AppAdminPlatformIntegrationsRouteImport } from './routes/_app.
 import { Route as AppAdminProviderMarksRouteImport } from './routes/_app.admin.provider-marks'
 import { Route as AppAdminReservedUsernamesRouteImport } from './routes/_app.admin.reserved-usernames'
 import { Route as AppAdminRolesRouteImport } from './routes/_app.admin.roles'
+import { Route as AppAdminStarterTemplatesRouteImport } from './routes/_app.admin.starter-templates'
 import { Route as AppAdminSystemEmailRouteImport } from './routes/_app.admin.system-email'
 import { Route as AppAdminUsersRouteImport } from './routes/_app.admin.users'
 import { Route as KodyAuthSplatRouteImport } from './routes/[_]kody.auth.$'
@@ -167,6 +177,8 @@ import { Route as BlogCategoryCategoryRouteImport } from './routes/blog.category
 import { Route as BlogSeriesSeriesRouteImport } from './routes/blog.series.$series'
 import { Route as BlogSlugOgDotpngRouteImport } from './routes/blog_.$slug_.og[.]png'
 import { Route as CommunityListingIdOgDotpngRouteImport } from './routes/community_.$listingId_.og[.]png'
+import { Route as DevMockupsIndexRouteImport } from './routes/dev.mockups.index'
+import { Route as DevMockupsSplatRouteImport } from './routes/dev.mockups.$'
 import { Route as DocsSlugOgDotpngRouteImport } from './routes/docs_.$slug_.og[.]png'
 import { Route as FileAssetsOrgSlugFileIdRouteImport } from './routes/file-assets_.$orgSlug.$fileId'
 import { Route as FileSessionOrgSlugFileIdRouteImport } from './routes/file-session_.$orgSlug.$fileId'
@@ -175,6 +187,7 @@ import { Route as IntegrationsLogosIntegrationSlugRouteImport } from './routes/i
 import { Route as IntegrationsProviderMarksSlugRouteImport } from './routes/integrations_.provider-marks_.$slug'
 import { Route as OauthPackageAppAuthorizeRouteImport } from './routes/oauth.package-app.authorize'
 import { Route as OauthPackageAppDeviceRouteImport } from './routes/oauth.package-app.device'
+import { Route as OauthPackageAppRunAsMeRouteImport } from './routes/oauth.package-app.run-as-me'
 import { Route as OfficePreviewOrgSlugKindRouteImport } from './routes/office-preview_.$orgSlug.$kind'
 import { Route as OnboardingStep1AgentRouteImport } from './routes/onboarding.step-1_.$agent'
 import { Route as OnboardingStep2ServiceRouteImport } from './routes/onboarding.step-2_.$service'
@@ -245,9 +258,12 @@ import { Route as AppAccountSecretsApproveRouteImport } from './routes/_app.acco
 import { Route as AppAccountSecretsNewRouteImport } from './routes/_app.account_.secrets_.new'
 import { Route as AppAccountWorkflowsWorkflowIdRouteImport } from './routes/_app.account_.workflows_.$workflowId'
 import { Route as AppAdminAccountDeletionsApprovalIdRouteImport } from './routes/_app.admin.account-deletions_.$approvalId'
+import { Route as AppAdminInsightsSessionsRouteImport } from './routes/_app.admin.insights_.sessions'
 import { Route as AppAdminOrgsOrgSlugRouteImport } from './routes/_app.admin.orgs_.$orgSlug'
 import { Route as AppAdminPlatformIntegrationsSlugRouteImport } from './routes/_app.admin.platform-integrations_.$slug'
 import { Route as AppAdminPlatformIntegrationsNewRouteImport } from './routes/_app.admin.platform-integrations_.new'
+import { Route as AppAdminStarterTemplatesPackageIdRouteImport } from './routes/_app.admin.starter-templates_.$packageId'
+import { Route as AppAdminStarterTemplatesNewRouteImport } from './routes/_app.admin.starter-templates_.new'
 import { Route as AppAdminUsersStableUserIdRouteImport } from './routes/_app.admin.users_.$stableUserId'
 import { Route as AccountMcpServersLogosServerIdRouteImport } from './routes/account_.mcp-servers_.logos_.$serverId'
 import { Route as AccountMcpServersOauthCallbackRouteImport } from './routes/account_.mcp-servers_.oauth_.callback'
@@ -266,10 +282,12 @@ import { Route as AppAtChar123orgSlugChar125ActivityRunIdRouteImport } from './r
 import { Route as AppAtChar123orgSlugChar125AgentsNewRouteImport } from './routes/_app.@{$orgSlug}_.-.agents_.new'
 import { Route as AppAtChar123orgSlugChar125AgentsUsageRouteImport } from './routes/_app.@{$orgSlug}_.-.agents_.usage'
 import { Route as AppAtChar123orgSlugChar125ApprovalsBundleIdRouteImport } from './routes/_app.@{$orgSlug}_.-.approvals.$bundleId'
+import { Route as AppAtChar123orgSlugChar125BillingCheckoutRouteImport } from './routes/_app.@{$orgSlug}_.-.billing_.checkout'
 import { Route as AppAtChar123orgSlugChar125BillingMovePlanRouteImport } from './routes/_app.@{$orgSlug}_.-.billing_.move-plan'
 import { Route as AppAtChar123orgSlugChar125BillingSuccessRouteImport } from './routes/_app.@{$orgSlug}_.-.billing_.success'
 import { Route as AppAtChar123orgSlugChar125CredentialsCredentialIdRouteImport } from './routes/_app.@{$orgSlug}_.-.credentials_.$credentialId'
 import { Route as AppAtChar123orgSlugChar125CredentialsNewRouteImport } from './routes/_app.@{$orgSlug}_.-.credentials_.new'
+import { Route as AppAtChar123orgSlugChar125DevMockupsSplatRouteImport } from './routes/_app.@{$orgSlug}_.-.dev-mockups.$'
 import { Route as AppAtChar123orgSlugChar125EmailMessageIdRouteImport } from './routes/_app.@{$orgSlug}_.-.email_.$messageId'
 import { Route as AppAtChar123orgSlugChar125ExecutionContextsContextIdRouteImport } from './routes/_app.@{$orgSlug}_.-.execution-contexts_.$contextId'
 import { Route as AppAtChar123orgSlugChar125GrantsEveryoneRouteImport } from './routes/_app.@{$orgSlug}_.-.grants_.everyone'
@@ -283,6 +301,7 @@ import { Route as AppAtChar123orgSlugChar125RepositoriesNewRouteImport } from '.
 import { Route as AppAtChar123orgSlugChar125SecretProvidersApproveRouteImport } from './routes/_app.@{$orgSlug}_.-.secret-providers_.approve'
 import { Route as AppAtChar123orgSlugChar125SecretsApproveRouteImport } from './routes/_app.@{$orgSlug}_.-.secrets_.approve'
 import { Route as AppAtChar123orgSlugChar125SecretsNewRouteImport } from './routes/_app.@{$orgSlug}_.-.secrets_.new'
+import { Route as AppAtChar123orgSlugChar125SettingsSessionInsightsRouteImport } from './routes/_app.@{$orgSlug}_.-.settings_.session-insights'
 import { Route as AppAtChar123orgSlugChar125WorkflowsWorkflowIdRouteImport } from './routes/_app.@{$orgSlug}_.-.workflows_.$workflowId'
 import { Route as AppAtChar123usernameChar125KodyIdFilesSplatRouteImport } from './routes/_app.@{$username}_.$kodyId_.files.$'
 import { Route as AppAccountAgentsNewAgentRouteImport } from './routes/_app.account_.agents_.new_.$agent'
@@ -426,6 +445,11 @@ const LoginRoute = LoginRouteImport.update({
   path: '/login',
   getParentRoute: () => rootRouteImport,
 } as any)
+const NewsletterRoute = NewsletterRouteImport.update({
+  id: '/newsletter',
+  path: '/newsletter',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const OnboardingRoute = OnboardingRouteImport.update({
   id: '/onboarding',
   path: '/onboarding',
@@ -449,6 +473,11 @@ const PrivacyRoute = PrivacyRouteImport.update({
 const ResetPasswordRoute = ResetPasswordRouteImport.update({
   id: '/reset-password',
   path: '/reset-password',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const RestoreAccountRoute = RestoreAccountRouteImport.update({
+  id: '/restore-account',
+  path: '/restore-account',
   getParentRoute: () => rootRouteImport,
 } as any)
 const RobotsDottxtRoute = RobotsDottxtRouteImport.update({
@@ -648,6 +677,11 @@ const DesktopSessionRoute = DesktopSessionRouteImport.update({
   path: '/desktop/session',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DevUiRoute = DevUiRouteImport.update({
+  id: '/dev/ui',
+  path: '/dev/ui',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DocsIndexRoute = DocsIndexRouteImport.update({
   id: '/docs/',
   path: '/docs/',
@@ -679,14 +713,34 @@ const DocsChar123slugChar125DotmdRoute =
     path: '/docs/{$slug}.md',
     getParentRoute: () => rootRouteImport,
   } as any)
+const FeaturesAgentProfilesRoute = FeaturesAgentProfilesRouteImport.update({
+  id: '/features_/agent-profiles',
+  path: '/features/agent-profiles',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const FeaturesAppsRoute = FeaturesAppsRouteImport.update({
   id: '/features_/apps',
   path: '/features/apps',
   getParentRoute: () => rootRouteImport,
 } as any)
+const FeaturesContextRoute = FeaturesContextRouteImport.update({
+  id: '/features_/context',
+  path: '/features/context',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const FeaturesCredentialsRoute = FeaturesCredentialsRouteImport.update({
   id: '/features_/credentials',
   path: '/features/credentials',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FeaturesEmailRoute = FeaturesEmailRouteImport.update({
+  id: '/features_/email',
+  path: '/features/email',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FeaturesFilesRoute = FeaturesFilesRouteImport.update({
+  id: '/features_/files',
+  path: '/features/files',
   getParentRoute: () => rootRouteImport,
 } as any)
 const FeaturesIntegrationsRoute = FeaturesIntegrationsRouteImport.update({
@@ -707,6 +761,11 @@ const FeaturesPackagesRoute = FeaturesPackagesRouteImport.update({
 const FeaturesSecretsRoute = FeaturesSecretsRouteImport.update({
   id: '/features_/secrets',
   path: '/features/secrets',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const FeaturesSkillsRoute = FeaturesSkillsRouteImport.update({
+  id: '/features_/skills',
+  path: '/features/skills',
   getParentRoute: () => rootRouteImport,
 } as any)
 const FeaturesTriggersRoute = FeaturesTriggersRouteImport.update({
@@ -757,6 +816,11 @@ const JoinTokenRoute = JoinTokenRouteImport.update({
 const LoginDeviceRoute = LoginDeviceRouteImport.update({
   id: '/login_/device',
   path: '/login/device',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const NewsletterConfirmRoute = NewsletterConfirmRouteImport.update({
+  id: '/newsletter_/confirm',
+  path: '/newsletter/confirm',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OauthAuthorizeRoute = OauthAuthorizeRouteImport.update({
@@ -1080,6 +1144,12 @@ const AppAdminRolesRoute = AppAdminRolesRouteImport.update({
   path: '/admin/roles',
   getParentRoute: () => AppRoute,
 } as any)
+const AppAdminStarterTemplatesRoute =
+  AppAdminStarterTemplatesRouteImport.update({
+    id: '/admin/starter-templates',
+    path: '/admin/starter-templates',
+    getParentRoute: () => AppRoute,
+  } as any)
 const AppAdminSystemEmailRoute = AppAdminSystemEmailRouteImport.update({
   id: '/admin/system-email',
   path: '/admin/system-email',
@@ -1121,6 +1191,16 @@ const CommunityListingIdOgDotpngRoute =
     path: '/community/$listingId/og.png',
     getParentRoute: () => rootRouteImport,
   } as any)
+const DevMockupsIndexRoute = DevMockupsIndexRouteImport.update({
+  id: '/dev/mockups/',
+  path: '/dev/mockups/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DevMockupsSplatRoute = DevMockupsSplatRouteImport.update({
+  id: '/dev/mockups/$',
+  path: '/dev/mockups/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DocsSlugOgDotpngRoute = DocsSlugOgDotpngRouteImport.update({
   id: '/docs_/$slug_/og.png',
   path: '/docs/$slug/og.png',
@@ -1163,6 +1243,11 @@ const OauthPackageAppAuthorizeRoute =
 const OauthPackageAppDeviceRoute = OauthPackageAppDeviceRouteImport.update({
   id: '/oauth/package-app/device',
   path: '/oauth/package-app/device',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const OauthPackageAppRunAsMeRoute = OauthPackageAppRunAsMeRouteImport.update({
+  id: '/oauth/package-app/run-as-me',
+  path: '/oauth/package-app/run-as-me',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OfficePreviewOrgSlugKindRoute =
@@ -1575,6 +1660,12 @@ const AppAdminAccountDeletionsApprovalIdRoute =
     path: '/admin/account-deletions/$approvalId',
     getParentRoute: () => AppRoute,
   } as any)
+const AppAdminInsightsSessionsRoute =
+  AppAdminInsightsSessionsRouteImport.update({
+    id: '/admin/insights_/sessions',
+    path: '/admin/insights/sessions',
+    getParentRoute: () => AppRoute,
+  } as any)
 const AppAdminOrgsOrgSlugRoute = AppAdminOrgsOrgSlugRouteImport.update({
   id: '/admin/orgs_/$orgSlug',
   path: '/admin/orgs/$orgSlug',
@@ -1590,6 +1681,18 @@ const AppAdminPlatformIntegrationsNewRoute =
   AppAdminPlatformIntegrationsNewRouteImport.update({
     id: '/admin/platform-integrations_/new',
     path: '/admin/platform-integrations/new',
+    getParentRoute: () => AppRoute,
+  } as any)
+const AppAdminStarterTemplatesPackageIdRoute =
+  AppAdminStarterTemplatesPackageIdRouteImport.update({
+    id: '/admin/starter-templates_/$packageId',
+    path: '/admin/starter-templates/$packageId',
+    getParentRoute: () => AppRoute,
+  } as any)
+const AppAdminStarterTemplatesNewRoute =
+  AppAdminStarterTemplatesNewRouteImport.update({
+    id: '/admin/starter-templates_/new',
+    path: '/admin/starter-templates/new',
     getParentRoute: () => AppRoute,
   } as any)
 const AppAdminUsersStableUserIdRoute =
@@ -1700,6 +1803,12 @@ const AppAtChar123orgSlugChar125ApprovalsBundleIdRoute =
     path: '/@{$orgSlug}/-/approvals/$bundleId',
     getParentRoute: () => AppRoute,
   } as any)
+const AppAtChar123orgSlugChar125BillingCheckoutRoute =
+  AppAtChar123orgSlugChar125BillingCheckoutRouteImport.update({
+    id: '/@{$orgSlug}_/-/billing_/checkout',
+    path: '/@{$orgSlug}/-/billing/checkout',
+    getParentRoute: () => AppRoute,
+  } as any)
 const AppAtChar123orgSlugChar125BillingMovePlanRoute =
   AppAtChar123orgSlugChar125BillingMovePlanRouteImport.update({
     id: '/@{$orgSlug}_/-/billing_/move-plan',
@@ -1722,6 +1831,12 @@ const AppAtChar123orgSlugChar125CredentialsNewRoute =
   AppAtChar123orgSlugChar125CredentialsNewRouteImport.update({
     id: '/@{$orgSlug}_/-/credentials_/new',
     path: '/@{$orgSlug}/-/credentials/new',
+    getParentRoute: () => AppRoute,
+  } as any)
+const AppAtChar123orgSlugChar125DevMockupsSplatRoute =
+  AppAtChar123orgSlugChar125DevMockupsSplatRouteImport.update({
+    id: '/@{$orgSlug}_/-/dev-mockups/$',
+    path: '/@{$orgSlug}/-/dev-mockups/$',
     getParentRoute: () => AppRoute,
   } as any)
 const AppAtChar123orgSlugChar125EmailMessageIdRoute =
@@ -1800,6 +1915,12 @@ const AppAtChar123orgSlugChar125SecretsNewRoute =
   AppAtChar123orgSlugChar125SecretsNewRouteImport.update({
     id: '/@{$orgSlug}_/-/secrets_/new',
     path: '/@{$orgSlug}/-/secrets/new',
+    getParentRoute: () => AppRoute,
+  } as any)
+const AppAtChar123orgSlugChar125SettingsSessionInsightsRoute =
+  AppAtChar123orgSlugChar125SettingsSessionInsightsRouteImport.update({
+    id: '/@{$orgSlug}_/-/settings_/session-insights',
+    path: '/@{$orgSlug}/-/settings/session-insights',
     getParentRoute: () => AppRoute,
   } as any)
 const AppAtChar123orgSlugChar125WorkflowsWorkflowIdRoute =
@@ -1971,11 +2092,13 @@ export interface FileRoutesByFullPath {
   '/health': typeof HealthRoute
   '/llms.txt': typeof LlmsDottxtRoute
   '/login': typeof LoginRoute
+  '/newsletter': typeof NewsletterRoute
   '/onboarding': typeof OnboardingRouteWithChildren
   '/pending-verification': typeof PendingVerificationRoute
   '/pricing': typeof PricingRoute
   '/privacy': typeof PrivacyRoute
   '/reset-password': typeof ResetPasswordRoute
+  '/restore-account': typeof RestoreAccountRoute
   '/robots.txt': typeof RobotsDottxtRoute
   '/sentry-tunnel': typeof SentryTunnelRoute
   '/session': typeof SessionRoute
@@ -2013,17 +2136,23 @@ export interface FileRoutesByFullPath {
   '/connect/webhook-apply': typeof ConnectWebhookApplyRoute
   '/desktop/login': typeof DesktopLoginRoute
   '/desktop/session': typeof DesktopSessionRoute
+  '/dev/ui': typeof DevUiRoute
   '/docs/$slug': typeof DocsSlugRoute
   '/docs/connect': typeof DocsConnectRoute
   '/docs/connect.md': typeof DocsConnectDotmdRoute
   '/docs/llms.txt': typeof DocsLlmsDottxtRoute
   '/docs/{$slug}.md': typeof DocsChar123slugChar125DotmdRoute
+  '/features/agent-profiles': typeof FeaturesAgentProfilesRoute
   '/features/apps': typeof FeaturesAppsRoute
+  '/features/context': typeof FeaturesContextRoute
   '/features/credentials': typeof FeaturesCredentialsRoute
+  '/features/email': typeof FeaturesEmailRoute
+  '/features/files': typeof FeaturesFilesRoute
   '/features/integrations': typeof FeaturesIntegrationsRoute
   '/features/memory': typeof FeaturesMemoryRoute
   '/features/packages': typeof FeaturesPackagesRoute
   '/features/secrets': typeof FeaturesSecretsRoute
+  '/features/skills': typeof FeaturesSkillsRoute
   '/features/triggers': typeof FeaturesTriggersRoute
   '/for/business': typeof ForBusinessRoute
   '/guides/$': typeof GuidesSplatRoute
@@ -2034,6 +2163,7 @@ export interface FileRoutesByFullPath {
   '/integrations/slack': typeof IntegrationsSlackRoute
   '/join/$token': typeof JoinTokenRoute
   '/login/device': typeof LoginDeviceRoute
+  '/newsletter/confirm': typeof NewsletterConfirmRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/callback': typeof OauthCallbackRoute
   '/og/{$page}.png': typeof OgChar123pageChar125DotpngRoute
@@ -2096,6 +2226,7 @@ export interface FileRoutesByFullPath {
   '/admin/provider-marks': typeof AppAdminProviderMarksRoute
   '/admin/reserved-usernames': typeof AppAdminReservedUsernamesRoute
   '/admin/roles': typeof AppAdminRolesRoute
+  '/admin/starter-templates': typeof AppAdminStarterTemplatesRoute
   '/admin/system-email': typeof AppAdminSystemEmailRoute
   '/admin/users': typeof AppAdminUsersRoute
   '/_kody/auth/$': typeof KodyAuthSplatRoute
@@ -2104,6 +2235,7 @@ export interface FileRoutesByFullPath {
   '/blog/series/$series': typeof BlogSeriesSeriesRoute
   '/blog/$slug/og.png': typeof BlogSlugOgDotpngRoute
   '/community/$listingId/og.png': typeof CommunityListingIdOgDotpngRoute
+  '/dev/mockups/$': typeof DevMockupsSplatRoute
   '/docs/$slug/og.png': typeof DocsSlugOgDotpngRoute
   '/file-assets/$orgSlug/$fileId': typeof FileAssetsOrgSlugFileIdRoute
   '/file-session/$orgSlug/$fileId': typeof FileSessionOrgSlugFileIdRoute
@@ -2112,12 +2244,14 @@ export interface FileRoutesByFullPath {
   '/integrations/provider-marks/$slug': typeof IntegrationsProviderMarksSlugRoute
   '/oauth/package-app/authorize': typeof OauthPackageAppAuthorizeRoute
   '/oauth/package-app/device': typeof OauthPackageAppDeviceRoute
+  '/oauth/package-app/run-as-me': typeof OauthPackageAppRunAsMeRoute
   '/office-preview/$orgSlug/$kind': typeof OfficePreviewOrgSlugKindRoute
   '/onboarding/step-1/$agent': typeof OnboardingStep1AgentRoute
   '/onboarding/step-2/$service': typeof OnboardingStep2ServiceRoute
   '/onboarding/step-3/$agent': typeof OnboardingStep3AgentRoute
   '/profiles/$username/og.png': typeof ProfilesUsernameOgDotpngRoute
   '/admin/': typeof AppAdminIndexRoute
+  '/dev/mockups/': typeof DevMockupsIndexRoute
   '/.well-known/agent-skills/$skillId/SKILL.md': typeof DotwellKnownAgentSkillsSkillIdSKILLDotmdRoute
   '/@{$orgSlug}/-/connections/$': typeof AtChar123orgSlugChar125ConnectionsSplatRoute
   '/@{$username}/$kodyId/assets/$': typeof AtChar123usernameChar125KodyIdAssetsSplatRoute
@@ -2182,9 +2316,12 @@ export interface FileRoutesByFullPath {
   '/account/secrets/new': typeof AppAccountSecretsNewRoute
   '/account/workflows/$workflowId': typeof AppAccountWorkflowsWorkflowIdRoute
   '/admin/account-deletions/$approvalId': typeof AppAdminAccountDeletionsApprovalIdRoute
+  '/admin/insights/sessions': typeof AppAdminInsightsSessionsRoute
   '/admin/orgs/$orgSlug': typeof AppAdminOrgsOrgSlugRoute
   '/admin/platform-integrations/$slug': typeof AppAdminPlatformIntegrationsSlugRoute
   '/admin/platform-integrations/new': typeof AppAdminPlatformIntegrationsNewRoute
+  '/admin/starter-templates/$packageId': typeof AppAdminStarterTemplatesPackageIdRoute
+  '/admin/starter-templates/new': typeof AppAdminStarterTemplatesNewRoute
   '/admin/users/$stableUserId': typeof AppAdminUsersStableUserIdRoute
   '/account/mcp-servers/logos/$serverId': typeof AccountMcpServersLogosServerIdRoute
   '/account/mcp-servers/oauth/callback': typeof AccountMcpServersOauthCallbackRoute
@@ -2204,10 +2341,12 @@ export interface FileRoutesByFullPath {
   '/@{$orgSlug}/-/agents/new': typeof AppAtChar123orgSlugChar125AgentsNewRoute
   '/@{$orgSlug}/-/agents/usage': typeof AppAtChar123orgSlugChar125AgentsUsageRoute
   '/@{$orgSlug}/-/approvals/$bundleId': typeof AppAtChar123orgSlugChar125ApprovalsBundleIdRoute
+  '/@{$orgSlug}/-/billing/checkout': typeof AppAtChar123orgSlugChar125BillingCheckoutRoute
   '/@{$orgSlug}/-/billing/move-plan': typeof AppAtChar123orgSlugChar125BillingMovePlanRoute
   '/@{$orgSlug}/-/billing/success': typeof AppAtChar123orgSlugChar125BillingSuccessRoute
   '/@{$orgSlug}/-/credentials/$credentialId': typeof AppAtChar123orgSlugChar125CredentialsCredentialIdRoute
   '/@{$orgSlug}/-/credentials/new': typeof AppAtChar123orgSlugChar125CredentialsNewRoute
+  '/@{$orgSlug}/-/dev-mockups/$': typeof AppAtChar123orgSlugChar125DevMockupsSplatRoute
   '/@{$orgSlug}/-/email/$messageId': typeof AppAtChar123orgSlugChar125EmailMessageIdRoute
   '/@{$orgSlug}/-/execution-contexts/$contextId': typeof AppAtChar123orgSlugChar125ExecutionContextsContextIdRoute
   '/@{$orgSlug}/-/grants/everyone': typeof AppAtChar123orgSlugChar125GrantsEveryoneRoute
@@ -2221,6 +2360,7 @@ export interface FileRoutesByFullPath {
   '/@{$orgSlug}/-/secret-providers/approve': typeof AppAtChar123orgSlugChar125SecretProvidersApproveRoute
   '/@{$orgSlug}/-/secrets/approve': typeof AppAtChar123orgSlugChar125SecretsApproveRoute
   '/@{$orgSlug}/-/secrets/new': typeof AppAtChar123orgSlugChar125SecretsNewRoute
+  '/@{$orgSlug}/-/settings/session-insights': typeof AppAtChar123orgSlugChar125SettingsSessionInsightsRoute
   '/@{$orgSlug}/-/workflows/$workflowId': typeof AppAtChar123orgSlugChar125WorkflowsWorkflowIdRoute
   '/@{$username}/$kodyId/files/$': typeof AppAtChar123usernameChar125KodyIdFilesSplatRoute
   '/account/agents/new/$agent': typeof AppAccountAgentsNewAgentRoute
@@ -2269,10 +2409,12 @@ export interface FileRoutesByTo {
   '/health': typeof HealthRoute
   '/llms.txt': typeof LlmsDottxtRoute
   '/login': typeof LoginRoute
+  '/newsletter': typeof NewsletterRoute
   '/pending-verification': typeof PendingVerificationRoute
   '/pricing': typeof PricingRoute
   '/privacy': typeof PrivacyRoute
   '/reset-password': typeof ResetPasswordRoute
+  '/restore-account': typeof RestoreAccountRoute
   '/robots.txt': typeof RobotsDottxtRoute
   '/sentry-tunnel': typeof SentryTunnelRoute
   '/session': typeof SessionRoute
@@ -2310,17 +2452,23 @@ export interface FileRoutesByTo {
   '/connect/webhook-apply': typeof ConnectWebhookApplyRoute
   '/desktop/login': typeof DesktopLoginRoute
   '/desktop/session': typeof DesktopSessionRoute
+  '/dev/ui': typeof DevUiRoute
   '/docs/$slug': typeof DocsSlugRoute
   '/docs/connect': typeof DocsConnectRoute
   '/docs/connect.md': typeof DocsConnectDotmdRoute
   '/docs/llms.txt': typeof DocsLlmsDottxtRoute
   '/docs/{$slug}.md': typeof DocsChar123slugChar125DotmdRoute
+  '/features/agent-profiles': typeof FeaturesAgentProfilesRoute
   '/features/apps': typeof FeaturesAppsRoute
+  '/features/context': typeof FeaturesContextRoute
   '/features/credentials': typeof FeaturesCredentialsRoute
+  '/features/email': typeof FeaturesEmailRoute
+  '/features/files': typeof FeaturesFilesRoute
   '/features/integrations': typeof FeaturesIntegrationsRoute
   '/features/memory': typeof FeaturesMemoryRoute
   '/features/packages': typeof FeaturesPackagesRoute
   '/features/secrets': typeof FeaturesSecretsRoute
+  '/features/skills': typeof FeaturesSkillsRoute
   '/features/triggers': typeof FeaturesTriggersRoute
   '/for/business': typeof ForBusinessRoute
   '/guides/$': typeof GuidesSplatRoute
@@ -2331,6 +2479,7 @@ export interface FileRoutesByTo {
   '/integrations/slack': typeof IntegrationsSlackRoute
   '/join/$token': typeof JoinTokenRoute
   '/login/device': typeof LoginDeviceRoute
+  '/newsletter/confirm': typeof NewsletterConfirmRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/callback': typeof OauthCallbackRoute
   '/og/{$page}.png': typeof OgChar123pageChar125DotpngRoute
@@ -2393,6 +2542,7 @@ export interface FileRoutesByTo {
   '/admin/provider-marks': typeof AppAdminProviderMarksRoute
   '/admin/reserved-usernames': typeof AppAdminReservedUsernamesRoute
   '/admin/roles': typeof AppAdminRolesRoute
+  '/admin/starter-templates': typeof AppAdminStarterTemplatesRoute
   '/admin/system-email': typeof AppAdminSystemEmailRoute
   '/admin/users': typeof AppAdminUsersRoute
   '/_kody/auth/$': typeof KodyAuthSplatRoute
@@ -2401,6 +2551,7 @@ export interface FileRoutesByTo {
   '/blog/series/$series': typeof BlogSeriesSeriesRoute
   '/blog/$slug/og.png': typeof BlogSlugOgDotpngRoute
   '/community/$listingId/og.png': typeof CommunityListingIdOgDotpngRoute
+  '/dev/mockups/$': typeof DevMockupsSplatRoute
   '/docs/$slug/og.png': typeof DocsSlugOgDotpngRoute
   '/file-assets/$orgSlug/$fileId': typeof FileAssetsOrgSlugFileIdRoute
   '/file-session/$orgSlug/$fileId': typeof FileSessionOrgSlugFileIdRoute
@@ -2409,12 +2560,14 @@ export interface FileRoutesByTo {
   '/integrations/provider-marks/$slug': typeof IntegrationsProviderMarksSlugRoute
   '/oauth/package-app/authorize': typeof OauthPackageAppAuthorizeRoute
   '/oauth/package-app/device': typeof OauthPackageAppDeviceRoute
+  '/oauth/package-app/run-as-me': typeof OauthPackageAppRunAsMeRoute
   '/office-preview/$orgSlug/$kind': typeof OfficePreviewOrgSlugKindRoute
   '/onboarding/step-1/$agent': typeof OnboardingStep1AgentRoute
   '/onboarding/step-2/$service': typeof OnboardingStep2ServiceRoute
   '/onboarding/step-3/$agent': typeof OnboardingStep3AgentRoute
   '/profiles/$username/og.png': typeof ProfilesUsernameOgDotpngRoute
   '/admin': typeof AppAdminIndexRoute
+  '/dev/mockups': typeof DevMockupsIndexRoute
   '/.well-known/agent-skills/$skillId/SKILL.md': typeof DotwellKnownAgentSkillsSkillIdSKILLDotmdRoute
   '/@{$orgSlug}/-/connections/$': typeof AtChar123orgSlugChar125ConnectionsSplatRoute
   '/@{$username}/$kodyId/assets/$': typeof AtChar123usernameChar125KodyIdAssetsSplatRoute
@@ -2479,9 +2632,12 @@ export interface FileRoutesByTo {
   '/account/secrets/new': typeof AppAccountSecretsNewRoute
   '/account/workflows/$workflowId': typeof AppAccountWorkflowsWorkflowIdRoute
   '/admin/account-deletions/$approvalId': typeof AppAdminAccountDeletionsApprovalIdRoute
+  '/admin/insights/sessions': typeof AppAdminInsightsSessionsRoute
   '/admin/orgs/$orgSlug': typeof AppAdminOrgsOrgSlugRoute
   '/admin/platform-integrations/$slug': typeof AppAdminPlatformIntegrationsSlugRoute
   '/admin/platform-integrations/new': typeof AppAdminPlatformIntegrationsNewRoute
+  '/admin/starter-templates/$packageId': typeof AppAdminStarterTemplatesPackageIdRoute
+  '/admin/starter-templates/new': typeof AppAdminStarterTemplatesNewRoute
   '/admin/users/$stableUserId': typeof AppAdminUsersStableUserIdRoute
   '/account/mcp-servers/logos/$serverId': typeof AccountMcpServersLogosServerIdRoute
   '/account/mcp-servers/oauth/callback': typeof AccountMcpServersOauthCallbackRoute
@@ -2501,10 +2657,12 @@ export interface FileRoutesByTo {
   '/@{$orgSlug}/-/agents/new': typeof AppAtChar123orgSlugChar125AgentsNewRoute
   '/@{$orgSlug}/-/agents/usage': typeof AppAtChar123orgSlugChar125AgentsUsageRoute
   '/@{$orgSlug}/-/approvals/$bundleId': typeof AppAtChar123orgSlugChar125ApprovalsBundleIdRoute
+  '/@{$orgSlug}/-/billing/checkout': typeof AppAtChar123orgSlugChar125BillingCheckoutRoute
   '/@{$orgSlug}/-/billing/move-plan': typeof AppAtChar123orgSlugChar125BillingMovePlanRoute
   '/@{$orgSlug}/-/billing/success': typeof AppAtChar123orgSlugChar125BillingSuccessRoute
   '/@{$orgSlug}/-/credentials/$credentialId': typeof AppAtChar123orgSlugChar125CredentialsCredentialIdRoute
   '/@{$orgSlug}/-/credentials/new': typeof AppAtChar123orgSlugChar125CredentialsNewRoute
+  '/@{$orgSlug}/-/dev-mockups/$': typeof AppAtChar123orgSlugChar125DevMockupsSplatRoute
   '/@{$orgSlug}/-/email/$messageId': typeof AppAtChar123orgSlugChar125EmailMessageIdRoute
   '/@{$orgSlug}/-/execution-contexts/$contextId': typeof AppAtChar123orgSlugChar125ExecutionContextsContextIdRoute
   '/@{$orgSlug}/-/grants/everyone': typeof AppAtChar123orgSlugChar125GrantsEveryoneRoute
@@ -2518,6 +2676,7 @@ export interface FileRoutesByTo {
   '/@{$orgSlug}/-/secret-providers/approve': typeof AppAtChar123orgSlugChar125SecretProvidersApproveRoute
   '/@{$orgSlug}/-/secrets/approve': typeof AppAtChar123orgSlugChar125SecretsApproveRoute
   '/@{$orgSlug}/-/secrets/new': typeof AppAtChar123orgSlugChar125SecretsNewRoute
+  '/@{$orgSlug}/-/settings/session-insights': typeof AppAtChar123orgSlugChar125SettingsSessionInsightsRoute
   '/@{$orgSlug}/-/workflows/$workflowId': typeof AppAtChar123orgSlugChar125WorkflowsWorkflowIdRoute
   '/@{$username}/$kodyId/files/$': typeof AppAtChar123usernameChar125KodyIdFilesSplatRoute
   '/account/agents/new/$agent': typeof AppAccountAgentsNewAgentRoute
@@ -2568,11 +2727,13 @@ export interface FileRoutesById {
   '/health': typeof HealthRoute
   '/llms.txt': typeof LlmsDottxtRoute
   '/login': typeof LoginRoute
+  '/newsletter': typeof NewsletterRoute
   '/onboarding': typeof OnboardingRouteWithChildren
   '/pending-verification': typeof PendingVerificationRoute
   '/pricing': typeof PricingRoute
   '/privacy': typeof PrivacyRoute
   '/reset-password': typeof ResetPasswordRoute
+  '/restore-account': typeof RestoreAccountRoute
   '/robots.txt': typeof RobotsDottxtRoute
   '/sentry-tunnel': typeof SentryTunnelRoute
   '/session': typeof SessionRoute
@@ -2610,17 +2771,23 @@ export interface FileRoutesById {
   '/connect/webhook-apply': typeof ConnectWebhookApplyRoute
   '/desktop/login': typeof DesktopLoginRoute
   '/desktop/session': typeof DesktopSessionRoute
+  '/dev/ui': typeof DevUiRoute
   '/docs/$slug': typeof DocsSlugRoute
   '/docs/connect': typeof DocsConnectRoute
   '/docs_/connect.md': typeof DocsConnectDotmdRoute
   '/docs_/llms.txt': typeof DocsLlmsDottxtRoute
   '/docs_/{$slug}.md': typeof DocsChar123slugChar125DotmdRoute
+  '/features_/agent-profiles': typeof FeaturesAgentProfilesRoute
   '/features_/apps': typeof FeaturesAppsRoute
+  '/features_/context': typeof FeaturesContextRoute
   '/features_/credentials': typeof FeaturesCredentialsRoute
+  '/features_/email': typeof FeaturesEmailRoute
+  '/features_/files': typeof FeaturesFilesRoute
   '/features_/integrations': typeof FeaturesIntegrationsRoute
   '/features_/memory': typeof FeaturesMemoryRoute
   '/features_/packages': typeof FeaturesPackagesRoute
   '/features_/secrets': typeof FeaturesSecretsRoute
+  '/features_/skills': typeof FeaturesSkillsRoute
   '/features_/triggers': typeof FeaturesTriggersRoute
   '/for/business': typeof ForBusinessRoute
   '/guides_/$': typeof GuidesSplatRoute
@@ -2631,6 +2798,7 @@ export interface FileRoutesById {
   '/integrations_/slack': typeof IntegrationsSlackRoute
   '/join/$token': typeof JoinTokenRoute
   '/login_/device': typeof LoginDeviceRoute
+  '/newsletter_/confirm': typeof NewsletterConfirmRoute
   '/oauth/authorize': typeof OauthAuthorizeRoute
   '/oauth/callback': typeof OauthCallbackRoute
   '/og_/{$page}.png': typeof OgChar123pageChar125DotpngRoute
@@ -2693,6 +2861,7 @@ export interface FileRoutesById {
   '/_app/admin/provider-marks': typeof AppAdminProviderMarksRoute
   '/_app/admin/reserved-usernames': typeof AppAdminReservedUsernamesRoute
   '/_app/admin/roles': typeof AppAdminRolesRoute
+  '/_app/admin/starter-templates': typeof AppAdminStarterTemplatesRoute
   '/_app/admin/system-email': typeof AppAdminSystemEmailRoute
   '/_app/admin/users': typeof AppAdminUsersRoute
   '/_kody/auth/$': typeof KodyAuthSplatRoute
@@ -2701,6 +2870,7 @@ export interface FileRoutesById {
   '/blog/series/$series': typeof BlogSeriesSeriesRoute
   '/blog_/$slug_/og.png': typeof BlogSlugOgDotpngRoute
   '/community_/$listingId_/og.png': typeof CommunityListingIdOgDotpngRoute
+  '/dev/mockups/$': typeof DevMockupsSplatRoute
   '/docs_/$slug_/og.png': typeof DocsSlugOgDotpngRoute
   '/file-assets_/$orgSlug/$fileId': typeof FileAssetsOrgSlugFileIdRoute
   '/file-session_/$orgSlug/$fileId': typeof FileSessionOrgSlugFileIdRoute
@@ -2709,12 +2879,14 @@ export interface FileRoutesById {
   '/integrations_/provider-marks_/$slug': typeof IntegrationsProviderMarksSlugRoute
   '/oauth/package-app/authorize': typeof OauthPackageAppAuthorizeRoute
   '/oauth/package-app/device': typeof OauthPackageAppDeviceRoute
+  '/oauth/package-app/run-as-me': typeof OauthPackageAppRunAsMeRoute
   '/office-preview_/$orgSlug/$kind': typeof OfficePreviewOrgSlugKindRoute
   '/onboarding/step-1_/$agent': typeof OnboardingStep1AgentRoute
   '/onboarding/step-2_/$service': typeof OnboardingStep2ServiceRoute
   '/onboarding/step-3_/$agent': typeof OnboardingStep3AgentRoute
   '/profiles_/$username_/og.png': typeof ProfilesUsernameOgDotpngRoute
   '/_app/admin/': typeof AppAdminIndexRoute
+  '/dev/mockups/': typeof DevMockupsIndexRoute
   '/.well-known_/agent-skills_/$skillId_/SKILL.md': typeof DotwellKnownAgentSkillsSkillIdSKILLDotmdRoute
   '/@{$orgSlug}_/-/connections_/$': typeof AtChar123orgSlugChar125ConnectionsSplatRoute
   '/@{$username}_/$kodyId_/assets_/$': typeof AtChar123usernameChar125KodyIdAssetsSplatRoute
@@ -2779,9 +2951,12 @@ export interface FileRoutesById {
   '/_app/account_/secrets_/new': typeof AppAccountSecretsNewRoute
   '/_app/account_/workflows_/$workflowId': typeof AppAccountWorkflowsWorkflowIdRoute
   '/_app/admin/account-deletions_/$approvalId': typeof AppAdminAccountDeletionsApprovalIdRoute
+  '/_app/admin/insights_/sessions': typeof AppAdminInsightsSessionsRoute
   '/_app/admin/orgs_/$orgSlug': typeof AppAdminOrgsOrgSlugRoute
   '/_app/admin/platform-integrations_/$slug': typeof AppAdminPlatformIntegrationsSlugRoute
   '/_app/admin/platform-integrations_/new': typeof AppAdminPlatformIntegrationsNewRoute
+  '/_app/admin/starter-templates_/$packageId': typeof AppAdminStarterTemplatesPackageIdRoute
+  '/_app/admin/starter-templates_/new': typeof AppAdminStarterTemplatesNewRoute
   '/_app/admin/users_/$stableUserId': typeof AppAdminUsersStableUserIdRoute
   '/account_/mcp-servers_/logos_/$serverId': typeof AccountMcpServersLogosServerIdRoute
   '/account_/mcp-servers_/oauth_/callback': typeof AccountMcpServersOauthCallbackRoute
@@ -2801,10 +2976,12 @@ export interface FileRoutesById {
   '/_app/@{$orgSlug}_/-/agents_/new': typeof AppAtChar123orgSlugChar125AgentsNewRoute
   '/_app/@{$orgSlug}_/-/agents_/usage': typeof AppAtChar123orgSlugChar125AgentsUsageRoute
   '/_app/@{$orgSlug}_/-/approvals/$bundleId': typeof AppAtChar123orgSlugChar125ApprovalsBundleIdRoute
+  '/_app/@{$orgSlug}_/-/billing_/checkout': typeof AppAtChar123orgSlugChar125BillingCheckoutRoute
   '/_app/@{$orgSlug}_/-/billing_/move-plan': typeof AppAtChar123orgSlugChar125BillingMovePlanRoute
   '/_app/@{$orgSlug}_/-/billing_/success': typeof AppAtChar123orgSlugChar125BillingSuccessRoute
   '/_app/@{$orgSlug}_/-/credentials_/$credentialId': typeof AppAtChar123orgSlugChar125CredentialsCredentialIdRoute
   '/_app/@{$orgSlug}_/-/credentials_/new': typeof AppAtChar123orgSlugChar125CredentialsNewRoute
+  '/_app/@{$orgSlug}_/-/dev-mockups/$': typeof AppAtChar123orgSlugChar125DevMockupsSplatRoute
   '/_app/@{$orgSlug}_/-/email_/$messageId': typeof AppAtChar123orgSlugChar125EmailMessageIdRoute
   '/_app/@{$orgSlug}_/-/execution-contexts_/$contextId': typeof AppAtChar123orgSlugChar125ExecutionContextsContextIdRoute
   '/_app/@{$orgSlug}_/-/grants_/everyone': typeof AppAtChar123orgSlugChar125GrantsEveryoneRoute
@@ -2818,6 +2995,7 @@ export interface FileRoutesById {
   '/_app/@{$orgSlug}_/-/secret-providers_/approve': typeof AppAtChar123orgSlugChar125SecretProvidersApproveRoute
   '/_app/@{$orgSlug}_/-/secrets_/approve': typeof AppAtChar123orgSlugChar125SecretsApproveRoute
   '/_app/@{$orgSlug}_/-/secrets_/new': typeof AppAtChar123orgSlugChar125SecretsNewRoute
+  '/_app/@{$orgSlug}_/-/settings_/session-insights': typeof AppAtChar123orgSlugChar125SettingsSessionInsightsRoute
   '/_app/@{$orgSlug}_/-/workflows_/$workflowId': typeof AppAtChar123orgSlugChar125WorkflowsWorkflowIdRoute
   '/_app/@{$username}_/$kodyId_/files/$': typeof AppAtChar123usernameChar125KodyIdFilesSplatRoute
   '/_app/account_/agents_/new_/$agent': typeof AppAccountAgentsNewAgentRoute
@@ -2868,11 +3046,13 @@ export interface FileRouteTypes {
     | '/health'
     | '/llms.txt'
     | '/login'
+    | '/newsletter'
     | '/onboarding'
     | '/pending-verification'
     | '/pricing'
     | '/privacy'
     | '/reset-password'
+    | '/restore-account'
     | '/robots.txt'
     | '/sentry-tunnel'
     | '/session'
@@ -2910,17 +3090,23 @@ export interface FileRouteTypes {
     | '/connect/webhook-apply'
     | '/desktop/login'
     | '/desktop/session'
+    | '/dev/ui'
     | '/docs/$slug'
     | '/docs/connect'
     | '/docs/connect.md'
     | '/docs/llms.txt'
     | '/docs/{$slug}.md'
+    | '/features/agent-profiles'
     | '/features/apps'
+    | '/features/context'
     | '/features/credentials'
+    | '/features/email'
+    | '/features/files'
     | '/features/integrations'
     | '/features/memory'
     | '/features/packages'
     | '/features/secrets'
+    | '/features/skills'
     | '/features/triggers'
     | '/for/business'
     | '/guides/$'
@@ -2931,6 +3117,7 @@ export interface FileRouteTypes {
     | '/integrations/slack'
     | '/join/$token'
     | '/login/device'
+    | '/newsletter/confirm'
     | '/oauth/authorize'
     | '/oauth/callback'
     | '/og/{$page}.png'
@@ -2993,6 +3180,7 @@ export interface FileRouteTypes {
     | '/admin/provider-marks'
     | '/admin/reserved-usernames'
     | '/admin/roles'
+    | '/admin/starter-templates'
     | '/admin/system-email'
     | '/admin/users'
     | '/_kody/auth/$'
@@ -3001,6 +3189,7 @@ export interface FileRouteTypes {
     | '/blog/series/$series'
     | '/blog/$slug/og.png'
     | '/community/$listingId/og.png'
+    | '/dev/mockups/$'
     | '/docs/$slug/og.png'
     | '/file-assets/$orgSlug/$fileId'
     | '/file-session/$orgSlug/$fileId'
@@ -3009,12 +3198,14 @@ export interface FileRouteTypes {
     | '/integrations/provider-marks/$slug'
     | '/oauth/package-app/authorize'
     | '/oauth/package-app/device'
+    | '/oauth/package-app/run-as-me'
     | '/office-preview/$orgSlug/$kind'
     | '/onboarding/step-1/$agent'
     | '/onboarding/step-2/$service'
     | '/onboarding/step-3/$agent'
     | '/profiles/$username/og.png'
     | '/admin/'
+    | '/dev/mockups/'
     | '/.well-known/agent-skills/$skillId/SKILL.md'
     | '/@{$orgSlug}/-/connections/$'
     | '/@{$username}/$kodyId/assets/$'
@@ -3079,9 +3270,12 @@ export interface FileRouteTypes {
     | '/account/secrets/new'
     | '/account/workflows/$workflowId'
     | '/admin/account-deletions/$approvalId'
+    | '/admin/insights/sessions'
     | '/admin/orgs/$orgSlug'
     | '/admin/platform-integrations/$slug'
     | '/admin/platform-integrations/new'
+    | '/admin/starter-templates/$packageId'
+    | '/admin/starter-templates/new'
     | '/admin/users/$stableUserId'
     | '/account/mcp-servers/logos/$serverId'
     | '/account/mcp-servers/oauth/callback'
@@ -3101,10 +3295,12 @@ export interface FileRouteTypes {
     | '/@{$orgSlug}/-/agents/new'
     | '/@{$orgSlug}/-/agents/usage'
     | '/@{$orgSlug}/-/approvals/$bundleId'
+    | '/@{$orgSlug}/-/billing/checkout'
     | '/@{$orgSlug}/-/billing/move-plan'
     | '/@{$orgSlug}/-/billing/success'
     | '/@{$orgSlug}/-/credentials/$credentialId'
     | '/@{$orgSlug}/-/credentials/new'
+    | '/@{$orgSlug}/-/dev-mockups/$'
     | '/@{$orgSlug}/-/email/$messageId'
     | '/@{$orgSlug}/-/execution-contexts/$contextId'
     | '/@{$orgSlug}/-/grants/everyone'
@@ -3118,6 +3314,7 @@ export interface FileRouteTypes {
     | '/@{$orgSlug}/-/secret-providers/approve'
     | '/@{$orgSlug}/-/secrets/approve'
     | '/@{$orgSlug}/-/secrets/new'
+    | '/@{$orgSlug}/-/settings/session-insights'
     | '/@{$orgSlug}/-/workflows/$workflowId'
     | '/@{$username}/$kodyId/files/$'
     | '/account/agents/new/$agent'
@@ -3166,10 +3363,12 @@ export interface FileRouteTypes {
     | '/health'
     | '/llms.txt'
     | '/login'
+    | '/newsletter'
     | '/pending-verification'
     | '/pricing'
     | '/privacy'
     | '/reset-password'
+    | '/restore-account'
     | '/robots.txt'
     | '/sentry-tunnel'
     | '/session'
@@ -3207,17 +3406,23 @@ export interface FileRouteTypes {
     | '/connect/webhook-apply'
     | '/desktop/login'
     | '/desktop/session'
+    | '/dev/ui'
     | '/docs/$slug'
     | '/docs/connect'
     | '/docs/connect.md'
     | '/docs/llms.txt'
     | '/docs/{$slug}.md'
+    | '/features/agent-profiles'
     | '/features/apps'
+    | '/features/context'
     | '/features/credentials'
+    | '/features/email'
+    | '/features/files'
     | '/features/integrations'
     | '/features/memory'
     | '/features/packages'
     | '/features/secrets'
+    | '/features/skills'
     | '/features/triggers'
     | '/for/business'
     | '/guides/$'
@@ -3228,6 +3433,7 @@ export interface FileRouteTypes {
     | '/integrations/slack'
     | '/join/$token'
     | '/login/device'
+    | '/newsletter/confirm'
     | '/oauth/authorize'
     | '/oauth/callback'
     | '/og/{$page}.png'
@@ -3290,6 +3496,7 @@ export interface FileRouteTypes {
     | '/admin/provider-marks'
     | '/admin/reserved-usernames'
     | '/admin/roles'
+    | '/admin/starter-templates'
     | '/admin/system-email'
     | '/admin/users'
     | '/_kody/auth/$'
@@ -3298,6 +3505,7 @@ export interface FileRouteTypes {
     | '/blog/series/$series'
     | '/blog/$slug/og.png'
     | '/community/$listingId/og.png'
+    | '/dev/mockups/$'
     | '/docs/$slug/og.png'
     | '/file-assets/$orgSlug/$fileId'
     | '/file-session/$orgSlug/$fileId'
@@ -3306,12 +3514,14 @@ export interface FileRouteTypes {
     | '/integrations/provider-marks/$slug'
     | '/oauth/package-app/authorize'
     | '/oauth/package-app/device'
+    | '/oauth/package-app/run-as-me'
     | '/office-preview/$orgSlug/$kind'
     | '/onboarding/step-1/$agent'
     | '/onboarding/step-2/$service'
     | '/onboarding/step-3/$agent'
     | '/profiles/$username/og.png'
     | '/admin'
+    | '/dev/mockups'
     | '/.well-known/agent-skills/$skillId/SKILL.md'
     | '/@{$orgSlug}/-/connections/$'
     | '/@{$username}/$kodyId/assets/$'
@@ -3376,9 +3586,12 @@ export interface FileRouteTypes {
     | '/account/secrets/new'
     | '/account/workflows/$workflowId'
     | '/admin/account-deletions/$approvalId'
+    | '/admin/insights/sessions'
     | '/admin/orgs/$orgSlug'
     | '/admin/platform-integrations/$slug'
     | '/admin/platform-integrations/new'
+    | '/admin/starter-templates/$packageId'
+    | '/admin/starter-templates/new'
     | '/admin/users/$stableUserId'
     | '/account/mcp-servers/logos/$serverId'
     | '/account/mcp-servers/oauth/callback'
@@ -3398,10 +3611,12 @@ export interface FileRouteTypes {
     | '/@{$orgSlug}/-/agents/new'
     | '/@{$orgSlug}/-/agents/usage'
     | '/@{$orgSlug}/-/approvals/$bundleId'
+    | '/@{$orgSlug}/-/billing/checkout'
     | '/@{$orgSlug}/-/billing/move-plan'
     | '/@{$orgSlug}/-/billing/success'
     | '/@{$orgSlug}/-/credentials/$credentialId'
     | '/@{$orgSlug}/-/credentials/new'
+    | '/@{$orgSlug}/-/dev-mockups/$'
     | '/@{$orgSlug}/-/email/$messageId'
     | '/@{$orgSlug}/-/execution-contexts/$contextId'
     | '/@{$orgSlug}/-/grants/everyone'
@@ -3415,6 +3630,7 @@ export interface FileRouteTypes {
     | '/@{$orgSlug}/-/secret-providers/approve'
     | '/@{$orgSlug}/-/secrets/approve'
     | '/@{$orgSlug}/-/secrets/new'
+    | '/@{$orgSlug}/-/settings/session-insights'
     | '/@{$orgSlug}/-/workflows/$workflowId'
     | '/@{$username}/$kodyId/files/$'
     | '/account/agents/new/$agent'
@@ -3464,11 +3680,13 @@ export interface FileRouteTypes {
     | '/health'
     | '/llms.txt'
     | '/login'
+    | '/newsletter'
     | '/onboarding'
     | '/pending-verification'
     | '/pricing'
     | '/privacy'
     | '/reset-password'
+    | '/restore-account'
     | '/robots.txt'
     | '/sentry-tunnel'
     | '/session'
@@ -3506,17 +3724,23 @@ export interface FileRouteTypes {
     | '/connect/webhook-apply'
     | '/desktop/login'
     | '/desktop/session'
+    | '/dev/ui'
     | '/docs/$slug'
     | '/docs/connect'
     | '/docs_/connect.md'
     | '/docs_/llms.txt'
     | '/docs_/{$slug}.md'
+    | '/features_/agent-profiles'
     | '/features_/apps'
+    | '/features_/context'
     | '/features_/credentials'
+    | '/features_/email'
+    | '/features_/files'
     | '/features_/integrations'
     | '/features_/memory'
     | '/features_/packages'
     | '/features_/secrets'
+    | '/features_/skills'
     | '/features_/triggers'
     | '/for/business'
     | '/guides_/$'
@@ -3527,6 +3751,7 @@ export interface FileRouteTypes {
     | '/integrations_/slack'
     | '/join/$token'
     | '/login_/device'
+    | '/newsletter_/confirm'
     | '/oauth/authorize'
     | '/oauth/callback'
     | '/og_/{$page}.png'
@@ -3589,6 +3814,7 @@ export interface FileRouteTypes {
     | '/_app/admin/provider-marks'
     | '/_app/admin/reserved-usernames'
     | '/_app/admin/roles'
+    | '/_app/admin/starter-templates'
     | '/_app/admin/system-email'
     | '/_app/admin/users'
     | '/_kody/auth/$'
@@ -3597,6 +3823,7 @@ export interface FileRouteTypes {
     | '/blog/series/$series'
     | '/blog_/$slug_/og.png'
     | '/community_/$listingId_/og.png'
+    | '/dev/mockups/$'
     | '/docs_/$slug_/og.png'
     | '/file-assets_/$orgSlug/$fileId'
     | '/file-session_/$orgSlug/$fileId'
@@ -3605,12 +3832,14 @@ export interface FileRouteTypes {
     | '/integrations_/provider-marks_/$slug'
     | '/oauth/package-app/authorize'
     | '/oauth/package-app/device'
+    | '/oauth/package-app/run-as-me'
     | '/office-preview_/$orgSlug/$kind'
     | '/onboarding/step-1_/$agent'
     | '/onboarding/step-2_/$service'
     | '/onboarding/step-3_/$agent'
     | '/profiles_/$username_/og.png'
     | '/_app/admin/'
+    | '/dev/mockups/'
     | '/.well-known_/agent-skills_/$skillId_/SKILL.md'
     | '/@{$orgSlug}_/-/connections_/$'
     | '/@{$username}_/$kodyId_/assets_/$'
@@ -3675,9 +3904,12 @@ export interface FileRouteTypes {
     | '/_app/account_/secrets_/new'
     | '/_app/account_/workflows_/$workflowId'
     | '/_app/admin/account-deletions_/$approvalId'
+    | '/_app/admin/insights_/sessions'
     | '/_app/admin/orgs_/$orgSlug'
     | '/_app/admin/platform-integrations_/$slug'
     | '/_app/admin/platform-integrations_/new'
+    | '/_app/admin/starter-templates_/$packageId'
+    | '/_app/admin/starter-templates_/new'
     | '/_app/admin/users_/$stableUserId'
     | '/account_/mcp-servers_/logos_/$serverId'
     | '/account_/mcp-servers_/oauth_/callback'
@@ -3697,10 +3929,12 @@ export interface FileRouteTypes {
     | '/_app/@{$orgSlug}_/-/agents_/new'
     | '/_app/@{$orgSlug}_/-/agents_/usage'
     | '/_app/@{$orgSlug}_/-/approvals/$bundleId'
+    | '/_app/@{$orgSlug}_/-/billing_/checkout'
     | '/_app/@{$orgSlug}_/-/billing_/move-plan'
     | '/_app/@{$orgSlug}_/-/billing_/success'
     | '/_app/@{$orgSlug}_/-/credentials_/$credentialId'
     | '/_app/@{$orgSlug}_/-/credentials_/new'
+    | '/_app/@{$orgSlug}_/-/dev-mockups/$'
     | '/_app/@{$orgSlug}_/-/email_/$messageId'
     | '/_app/@{$orgSlug}_/-/execution-contexts_/$contextId'
     | '/_app/@{$orgSlug}_/-/grants_/everyone'
@@ -3714,6 +3948,7 @@ export interface FileRouteTypes {
     | '/_app/@{$orgSlug}_/-/secret-providers_/approve'
     | '/_app/@{$orgSlug}_/-/secrets_/approve'
     | '/_app/@{$orgSlug}_/-/secrets_/new'
+    | '/_app/@{$orgSlug}_/-/settings_/session-insights'
     | '/_app/@{$orgSlug}_/-/workflows_/$workflowId'
     | '/_app/@{$username}_/$kodyId_/files/$'
     | '/_app/account_/agents_/new_/$agent'
@@ -3764,11 +3999,13 @@ export interface RootRouteChildren {
   HealthRoute: typeof HealthRoute
   LlmsDottxtRoute: typeof LlmsDottxtRoute
   LoginRoute: typeof LoginRoute
+  NewsletterRoute: typeof NewsletterRoute
   OnboardingRoute: typeof OnboardingRouteWithChildren
   PendingVerificationRoute: typeof PendingVerificationRoute
   PricingRoute: typeof PricingRoute
   PrivacyRoute: typeof PrivacyRoute
   ResetPasswordRoute: typeof ResetPasswordRoute
+  RestoreAccountRoute: typeof RestoreAccountRoute
   RobotsDottxtRoute: typeof RobotsDottxtRoute
   SentryTunnelRoute: typeof SentryTunnelRoute
   SessionRoute: typeof SessionRoute
@@ -3804,17 +4041,23 @@ export interface RootRouteChildren {
   ConnectWebhookApplyRoute: typeof ConnectWebhookApplyRoute
   DesktopLoginRoute: typeof DesktopLoginRoute
   DesktopSessionRoute: typeof DesktopSessionRoute
+  DevUiRoute: typeof DevUiRoute
   DocsSlugRoute: typeof DocsSlugRoute
   DocsConnectRoute: typeof DocsConnectRoute
   DocsConnectDotmdRoute: typeof DocsConnectDotmdRoute
   DocsLlmsDottxtRoute: typeof DocsLlmsDottxtRoute
   DocsChar123slugChar125DotmdRoute: typeof DocsChar123slugChar125DotmdRoute
+  FeaturesAgentProfilesRoute: typeof FeaturesAgentProfilesRoute
   FeaturesAppsRoute: typeof FeaturesAppsRoute
+  FeaturesContextRoute: typeof FeaturesContextRoute
   FeaturesCredentialsRoute: typeof FeaturesCredentialsRoute
+  FeaturesEmailRoute: typeof FeaturesEmailRoute
+  FeaturesFilesRoute: typeof FeaturesFilesRoute
   FeaturesIntegrationsRoute: typeof FeaturesIntegrationsRoute
   FeaturesMemoryRoute: typeof FeaturesMemoryRoute
   FeaturesPackagesRoute: typeof FeaturesPackagesRoute
   FeaturesSecretsRoute: typeof FeaturesSecretsRoute
+  FeaturesSkillsRoute: typeof FeaturesSkillsRoute
   FeaturesTriggersRoute: typeof FeaturesTriggersRoute
   ForBusinessRoute: typeof ForBusinessRoute
   GuidesSplatRoute: typeof GuidesSplatRoute
@@ -3825,6 +4068,7 @@ export interface RootRouteChildren {
   IntegrationsSlackRoute: typeof IntegrationsSlackRoute
   JoinTokenRoute: typeof JoinTokenRoute
   LoginDeviceRoute: typeof LoginDeviceRoute
+  NewsletterConfirmRoute: typeof NewsletterConfirmRoute
   OauthAuthorizeRoute: typeof OauthAuthorizeRoute
   OauthCallbackRoute: typeof OauthCallbackRoute
   OgChar123pageChar125DotpngRoute: typeof OgChar123pageChar125DotpngRoute
@@ -3850,6 +4094,7 @@ export interface RootRouteChildren {
   BlogSeriesSeriesRoute: typeof BlogSeriesSeriesRoute
   BlogSlugOgDotpngRoute: typeof BlogSlugOgDotpngRoute
   CommunityListingIdOgDotpngRoute: typeof CommunityListingIdOgDotpngRoute
+  DevMockupsSplatRoute: typeof DevMockupsSplatRoute
   DocsSlugOgDotpngRoute: typeof DocsSlugOgDotpngRoute
   FileAssetsOrgSlugFileIdRoute: typeof FileAssetsOrgSlugFileIdRoute
   FileSessionOrgSlugFileIdRoute: typeof FileSessionOrgSlugFileIdRoute
@@ -3858,8 +4103,10 @@ export interface RootRouteChildren {
   IntegrationsProviderMarksSlugRoute: typeof IntegrationsProviderMarksSlugRoute
   OauthPackageAppAuthorizeRoute: typeof OauthPackageAppAuthorizeRoute
   OauthPackageAppDeviceRoute: typeof OauthPackageAppDeviceRoute
+  OauthPackageAppRunAsMeRoute: typeof OauthPackageAppRunAsMeRoute
   OfficePreviewOrgSlugKindRoute: typeof OfficePreviewOrgSlugKindRoute
   ProfilesUsernameOgDotpngRoute: typeof ProfilesUsernameOgDotpngRoute
+  DevMockupsIndexRoute: typeof DevMockupsIndexRoute
   DotwellKnownAgentSkillsSkillIdSKILLDotmdRoute: typeof DotwellKnownAgentSkillsSkillIdSKILLDotmdRoute
   AtChar123orgSlugChar125ConnectionsSplatRoute: typeof AtChar123orgSlugChar125ConnectionsSplatRoute
   AtChar123usernameChar125KodyIdAssetsSplatRoute: typeof AtChar123usernameChar125KodyIdAssetsSplatRoute
@@ -4050,6 +4297,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof LoginRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/newsletter': {
+      id: '/newsletter'
+      path: '/newsletter'
+      fullPath: '/newsletter'
+      preLoaderRoute: typeof NewsletterRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/onboarding': {
       id: '/onboarding'
       path: '/onboarding'
@@ -4083,6 +4337,13 @@ declare module '@tanstack/react-router' {
       path: '/reset-password'
       fullPath: '/reset-password'
       preLoaderRoute: typeof ResetPasswordRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/restore-account': {
+      id: '/restore-account'
+      path: '/restore-account'
+      fullPath: '/restore-account'
+      preLoaderRoute: typeof RestoreAccountRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/robots.txt': {
@@ -4351,6 +4612,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DesktopSessionRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/dev/ui': {
+      id: '/dev/ui'
+      path: '/dev/ui'
+      fullPath: '/dev/ui'
+      preLoaderRoute: typeof DevUiRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/docs/': {
       id: '/docs/'
       path: '/docs'
@@ -4393,6 +4661,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DocsChar123slugChar125DotmdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/features_/agent-profiles': {
+      id: '/features_/agent-profiles'
+      path: '/features/agent-profiles'
+      fullPath: '/features/agent-profiles'
+      preLoaderRoute: typeof FeaturesAgentProfilesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/features_/apps': {
       id: '/features_/apps'
       path: '/features/apps'
@@ -4400,11 +4675,32 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof FeaturesAppsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/features_/context': {
+      id: '/features_/context'
+      path: '/features/context'
+      fullPath: '/features/context'
+      preLoaderRoute: typeof FeaturesContextRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/features_/credentials': {
       id: '/features_/credentials'
       path: '/features/credentials'
       fullPath: '/features/credentials'
       preLoaderRoute: typeof FeaturesCredentialsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/features_/email': {
+      id: '/features_/email'
+      path: '/features/email'
+      fullPath: '/features/email'
+      preLoaderRoute: typeof FeaturesEmailRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/features_/files': {
+      id: '/features_/files'
+      path: '/features/files'
+      fullPath: '/features/files'
+      preLoaderRoute: typeof FeaturesFilesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/features_/integrations': {
@@ -4433,6 +4729,13 @@ declare module '@tanstack/react-router' {
       path: '/features/secrets'
       fullPath: '/features/secrets'
       preLoaderRoute: typeof FeaturesSecretsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/features_/skills': {
+      id: '/features_/skills'
+      path: '/features/skills'
+      fullPath: '/features/skills'
+      preLoaderRoute: typeof FeaturesSkillsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/features_/triggers': {
@@ -4503,6 +4806,13 @@ declare module '@tanstack/react-router' {
       path: '/login/device'
       fullPath: '/login/device'
       preLoaderRoute: typeof LoginDeviceRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/newsletter_/confirm': {
+      id: '/newsletter_/confirm'
+      path: '/newsletter/confirm'
+      fullPath: '/newsletter/confirm'
+      preLoaderRoute: typeof NewsletterConfirmRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/oauth/authorize': {
@@ -4932,6 +5242,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppAdminRolesRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/admin/starter-templates': {
+      id: '/_app/admin/starter-templates'
+      path: '/admin/starter-templates'
+      fullPath: '/admin/starter-templates'
+      preLoaderRoute: typeof AppAdminStarterTemplatesRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/admin/system-email': {
       id: '/_app/admin/system-email'
       path: '/admin/system-email'
@@ -4988,6 +5305,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof CommunityListingIdOgDotpngRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/dev/mockups/': {
+      id: '/dev/mockups/'
+      path: '/dev/mockups'
+      fullPath: '/dev/mockups/'
+      preLoaderRoute: typeof DevMockupsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/dev/mockups/$': {
+      id: '/dev/mockups/$'
+      path: '/dev/mockups/$'
+      fullPath: '/dev/mockups/$'
+      preLoaderRoute: typeof DevMockupsSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/docs_/$slug_/og.png': {
       id: '/docs_/$slug_/og.png'
       path: '/docs/$slug/og.png'
@@ -5042,6 +5373,13 @@ declare module '@tanstack/react-router' {
       path: '/oauth/package-app/device'
       fullPath: '/oauth/package-app/device'
       preLoaderRoute: typeof OauthPackageAppDeviceRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/oauth/package-app/run-as-me': {
+      id: '/oauth/package-app/run-as-me'
+      path: '/oauth/package-app/run-as-me'
+      fullPath: '/oauth/package-app/run-as-me'
+      preLoaderRoute: typeof OauthPackageAppRunAsMeRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/office-preview_/$orgSlug/$kind': {
@@ -5534,6 +5872,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppAdminAccountDeletionsApprovalIdRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/admin/insights_/sessions': {
+      id: '/_app/admin/insights_/sessions'
+      path: '/admin/insights/sessions'
+      fullPath: '/admin/insights/sessions'
+      preLoaderRoute: typeof AppAdminInsightsSessionsRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/admin/orgs_/$orgSlug': {
       id: '/_app/admin/orgs_/$orgSlug'
       path: '/admin/orgs/$orgSlug'
@@ -5553,6 +5898,20 @@ declare module '@tanstack/react-router' {
       path: '/admin/platform-integrations/new'
       fullPath: '/admin/platform-integrations/new'
       preLoaderRoute: typeof AppAdminPlatformIntegrationsNewRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/admin/starter-templates_/$packageId': {
+      id: '/_app/admin/starter-templates_/$packageId'
+      path: '/admin/starter-templates/$packageId'
+      fullPath: '/admin/starter-templates/$packageId'
+      preLoaderRoute: typeof AppAdminStarterTemplatesPackageIdRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/admin/starter-templates_/new': {
+      id: '/_app/admin/starter-templates_/new'
+      path: '/admin/starter-templates/new'
+      fullPath: '/admin/starter-templates/new'
+      preLoaderRoute: typeof AppAdminStarterTemplatesNewRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/admin/users_/$stableUserId': {
@@ -5681,6 +6040,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppAtChar123orgSlugChar125ApprovalsBundleIdRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/@{$orgSlug}_/-/billing_/checkout': {
+      id: '/_app/@{$orgSlug}_/-/billing_/checkout'
+      path: '/@{$orgSlug}/-/billing/checkout'
+      fullPath: '/@{$orgSlug}/-/billing/checkout'
+      preLoaderRoute: typeof AppAtChar123orgSlugChar125BillingCheckoutRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/@{$orgSlug}_/-/billing_/move-plan': {
       id: '/_app/@{$orgSlug}_/-/billing_/move-plan'
       path: '/@{$orgSlug}/-/billing/move-plan'
@@ -5707,6 +6073,13 @@ declare module '@tanstack/react-router' {
       path: '/@{$orgSlug}/-/credentials/new'
       fullPath: '/@{$orgSlug}/-/credentials/new'
       preLoaderRoute: typeof AppAtChar123orgSlugChar125CredentialsNewRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/@{$orgSlug}_/-/dev-mockups/$': {
+      id: '/_app/@{$orgSlug}_/-/dev-mockups/$'
+      path: '/@{$orgSlug}/-/dev-mockups/$'
+      fullPath: '/@{$orgSlug}/-/dev-mockups/$'
+      preLoaderRoute: typeof AppAtChar123orgSlugChar125DevMockupsSplatRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/@{$orgSlug}_/-/email_/$messageId': {
@@ -5798,6 +6171,13 @@ declare module '@tanstack/react-router' {
       path: '/@{$orgSlug}/-/secrets/new'
       fullPath: '/@{$orgSlug}/-/secrets/new'
       preLoaderRoute: typeof AppAtChar123orgSlugChar125SecretsNewRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/@{$orgSlug}_/-/settings_/session-insights': {
+      id: '/_app/@{$orgSlug}_/-/settings_/session-insights'
+      path: '/@{$orgSlug}/-/settings/session-insights'
+      fullPath: '/@{$orgSlug}/-/settings/session-insights'
+      preLoaderRoute: typeof AppAtChar123orgSlugChar125SettingsSessionInsightsRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/@{$orgSlug}_/-/workflows_/$workflowId': {
@@ -6021,6 +6401,7 @@ interface AppRouteChildren {
   AppAdminProviderMarksRoute: typeof AppAdminProviderMarksRoute
   AppAdminReservedUsernamesRoute: typeof AppAdminReservedUsernamesRoute
   AppAdminRolesRoute: typeof AppAdminRolesRoute
+  AppAdminStarterTemplatesRoute: typeof AppAdminStarterTemplatesRoute
   AppAdminSystemEmailRoute: typeof AppAdminSystemEmailRoute
   AppAdminUsersRoute: typeof AppAdminUsersRoute
   AppAdminIndexRoute: typeof AppAdminIndexRoute
@@ -6084,19 +6465,24 @@ interface AppRouteChildren {
   AppAccountSecretsNewRoute: typeof AppAccountSecretsNewRoute
   AppAccountWorkflowsWorkflowIdRoute: typeof AppAccountWorkflowsWorkflowIdRoute
   AppAdminAccountDeletionsApprovalIdRoute: typeof AppAdminAccountDeletionsApprovalIdRoute
+  AppAdminInsightsSessionsRoute: typeof AppAdminInsightsSessionsRoute
   AppAdminOrgsOrgSlugRoute: typeof AppAdminOrgsOrgSlugRoute
   AppAdminPlatformIntegrationsSlugRoute: typeof AppAdminPlatformIntegrationsSlugRoute
   AppAdminPlatformIntegrationsNewRoute: typeof AppAdminPlatformIntegrationsNewRoute
+  AppAdminStarterTemplatesPackageIdRoute: typeof AppAdminStarterTemplatesPackageIdRoute
+  AppAdminStarterTemplatesNewRoute: typeof AppAdminStarterTemplatesNewRoute
   AppAdminUsersStableUserIdRoute: typeof AppAdminUsersStableUserIdRoute
   AppAccountPackagesIndexRoute: typeof AppAccountPackagesIndexRoute
   AppAtChar123orgSlugChar125ActivityRunIdRoute: typeof AppAtChar123orgSlugChar125ActivityRunIdRoute
   AppAtChar123orgSlugChar125AgentsNewRoute: typeof AppAtChar123orgSlugChar125AgentsNewRoute
   AppAtChar123orgSlugChar125AgentsUsageRoute: typeof AppAtChar123orgSlugChar125AgentsUsageRoute
   AppAtChar123orgSlugChar125ApprovalsBundleIdRoute: typeof AppAtChar123orgSlugChar125ApprovalsBundleIdRoute
+  AppAtChar123orgSlugChar125BillingCheckoutRoute: typeof AppAtChar123orgSlugChar125BillingCheckoutRoute
   AppAtChar123orgSlugChar125BillingMovePlanRoute: typeof AppAtChar123orgSlugChar125BillingMovePlanRoute
   AppAtChar123orgSlugChar125BillingSuccessRoute: typeof AppAtChar123orgSlugChar125BillingSuccessRoute
   AppAtChar123orgSlugChar125CredentialsCredentialIdRoute: typeof AppAtChar123orgSlugChar125CredentialsCredentialIdRoute
   AppAtChar123orgSlugChar125CredentialsNewRoute: typeof AppAtChar123orgSlugChar125CredentialsNewRoute
+  AppAtChar123orgSlugChar125DevMockupsSplatRoute: typeof AppAtChar123orgSlugChar125DevMockupsSplatRoute
   AppAtChar123orgSlugChar125EmailMessageIdRoute: typeof AppAtChar123orgSlugChar125EmailMessageIdRoute
   AppAtChar123orgSlugChar125ExecutionContextsContextIdRoute: typeof AppAtChar123orgSlugChar125ExecutionContextsContextIdRoute
   AppAtChar123orgSlugChar125GrantsEveryoneRoute: typeof AppAtChar123orgSlugChar125GrantsEveryoneRoute
@@ -6110,6 +6496,7 @@ interface AppRouteChildren {
   AppAtChar123orgSlugChar125SecretProvidersApproveRoute: typeof AppAtChar123orgSlugChar125SecretProvidersApproveRoute
   AppAtChar123orgSlugChar125SecretsApproveRoute: typeof AppAtChar123orgSlugChar125SecretsApproveRoute
   AppAtChar123orgSlugChar125SecretsNewRoute: typeof AppAtChar123orgSlugChar125SecretsNewRoute
+  AppAtChar123orgSlugChar125SettingsSessionInsightsRoute: typeof AppAtChar123orgSlugChar125SettingsSessionInsightsRoute
   AppAtChar123orgSlugChar125WorkflowsWorkflowIdRoute: typeof AppAtChar123orgSlugChar125WorkflowsWorkflowIdRoute
   AppAtChar123usernameChar125KodyIdFilesSplatRoute: typeof AppAtChar123usernameChar125KodyIdFilesSplatRoute
   AppAccountAgentsNewAgentRoute: typeof AppAccountAgentsNewAgentRoute
@@ -6175,6 +6562,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppAdminProviderMarksRoute: AppAdminProviderMarksRoute,
   AppAdminReservedUsernamesRoute: AppAdminReservedUsernamesRoute,
   AppAdminRolesRoute: AppAdminRolesRoute,
+  AppAdminStarterTemplatesRoute: AppAdminStarterTemplatesRoute,
   AppAdminSystemEmailRoute: AppAdminSystemEmailRoute,
   AppAdminUsersRoute: AppAdminUsersRoute,
   AppAdminIndexRoute: AppAdminIndexRoute,
@@ -6272,9 +6660,13 @@ const AppRouteChildren: AppRouteChildren = {
   AppAccountWorkflowsWorkflowIdRoute: AppAccountWorkflowsWorkflowIdRoute,
   AppAdminAccountDeletionsApprovalIdRoute:
     AppAdminAccountDeletionsApprovalIdRoute,
+  AppAdminInsightsSessionsRoute: AppAdminInsightsSessionsRoute,
   AppAdminOrgsOrgSlugRoute: AppAdminOrgsOrgSlugRoute,
   AppAdminPlatformIntegrationsSlugRoute: AppAdminPlatformIntegrationsSlugRoute,
   AppAdminPlatformIntegrationsNewRoute: AppAdminPlatformIntegrationsNewRoute,
+  AppAdminStarterTemplatesPackageIdRoute:
+    AppAdminStarterTemplatesPackageIdRoute,
+  AppAdminStarterTemplatesNewRoute: AppAdminStarterTemplatesNewRoute,
   AppAdminUsersStableUserIdRoute: AppAdminUsersStableUserIdRoute,
   AppAccountPackagesIndexRoute: AppAccountPackagesIndexRoute,
   AppAtChar123orgSlugChar125ActivityRunIdRoute:
@@ -6285,6 +6677,8 @@ const AppRouteChildren: AppRouteChildren = {
     AppAtChar123orgSlugChar125AgentsUsageRoute,
   AppAtChar123orgSlugChar125ApprovalsBundleIdRoute:
     AppAtChar123orgSlugChar125ApprovalsBundleIdRoute,
+  AppAtChar123orgSlugChar125BillingCheckoutRoute:
+    AppAtChar123orgSlugChar125BillingCheckoutRoute,
   AppAtChar123orgSlugChar125BillingMovePlanRoute:
     AppAtChar123orgSlugChar125BillingMovePlanRoute,
   AppAtChar123orgSlugChar125BillingSuccessRoute:
@@ -6293,6 +6687,8 @@ const AppRouteChildren: AppRouteChildren = {
     AppAtChar123orgSlugChar125CredentialsCredentialIdRoute,
   AppAtChar123orgSlugChar125CredentialsNewRoute:
     AppAtChar123orgSlugChar125CredentialsNewRoute,
+  AppAtChar123orgSlugChar125DevMockupsSplatRoute:
+    AppAtChar123orgSlugChar125DevMockupsSplatRoute,
   AppAtChar123orgSlugChar125EmailMessageIdRoute:
     AppAtChar123orgSlugChar125EmailMessageIdRoute,
   AppAtChar123orgSlugChar125ExecutionContextsContextIdRoute:
@@ -6319,6 +6715,8 @@ const AppRouteChildren: AppRouteChildren = {
     AppAtChar123orgSlugChar125SecretsApproveRoute,
   AppAtChar123orgSlugChar125SecretsNewRoute:
     AppAtChar123orgSlugChar125SecretsNewRoute,
+  AppAtChar123orgSlugChar125SettingsSessionInsightsRoute:
+    AppAtChar123orgSlugChar125SettingsSessionInsightsRoute,
   AppAtChar123orgSlugChar125WorkflowsWorkflowIdRoute:
     AppAtChar123orgSlugChar125WorkflowsWorkflowIdRoute,
   AppAtChar123usernameChar125KodyIdFilesSplatRoute:
@@ -6420,11 +6818,13 @@ const rootRouteChildren: RootRouteChildren = {
   HealthRoute: HealthRoute,
   LlmsDottxtRoute: LlmsDottxtRoute,
   LoginRoute: LoginRoute,
+  NewsletterRoute: NewsletterRoute,
   OnboardingRoute: OnboardingRouteWithChildren,
   PendingVerificationRoute: PendingVerificationRoute,
   PricingRoute: PricingRoute,
   PrivacyRoute: PrivacyRoute,
   ResetPasswordRoute: ResetPasswordRoute,
+  RestoreAccountRoute: RestoreAccountRoute,
   RobotsDottxtRoute: RobotsDottxtRoute,
   SentryTunnelRoute: SentryTunnelRoute,
   SessionRoute: SessionRoute,
@@ -6461,17 +6861,23 @@ const rootRouteChildren: RootRouteChildren = {
   ConnectWebhookApplyRoute: ConnectWebhookApplyRoute,
   DesktopLoginRoute: DesktopLoginRoute,
   DesktopSessionRoute: DesktopSessionRoute,
+  DevUiRoute: DevUiRoute,
   DocsSlugRoute: DocsSlugRoute,
   DocsConnectRoute: DocsConnectRoute,
   DocsConnectDotmdRoute: DocsConnectDotmdRoute,
   DocsLlmsDottxtRoute: DocsLlmsDottxtRoute,
   DocsChar123slugChar125DotmdRoute: DocsChar123slugChar125DotmdRoute,
+  FeaturesAgentProfilesRoute: FeaturesAgentProfilesRoute,
   FeaturesAppsRoute: FeaturesAppsRoute,
+  FeaturesContextRoute: FeaturesContextRoute,
   FeaturesCredentialsRoute: FeaturesCredentialsRoute,
+  FeaturesEmailRoute: FeaturesEmailRoute,
+  FeaturesFilesRoute: FeaturesFilesRoute,
   FeaturesIntegrationsRoute: FeaturesIntegrationsRoute,
   FeaturesMemoryRoute: FeaturesMemoryRoute,
   FeaturesPackagesRoute: FeaturesPackagesRoute,
   FeaturesSecretsRoute: FeaturesSecretsRoute,
+  FeaturesSkillsRoute: FeaturesSkillsRoute,
   FeaturesTriggersRoute: FeaturesTriggersRoute,
   ForBusinessRoute: ForBusinessRoute,
   GuidesSplatRoute: GuidesSplatRoute,
@@ -6482,6 +6888,7 @@ const rootRouteChildren: RootRouteChildren = {
   IntegrationsSlackRoute: IntegrationsSlackRoute,
   JoinTokenRoute: JoinTokenRoute,
   LoginDeviceRoute: LoginDeviceRoute,
+  NewsletterConfirmRoute: NewsletterConfirmRoute,
   OauthAuthorizeRoute: OauthAuthorizeRoute,
   OauthCallbackRoute: OauthCallbackRoute,
   OgChar123pageChar125DotpngRoute: OgChar123pageChar125DotpngRoute,
@@ -6509,6 +6916,7 @@ const rootRouteChildren: RootRouteChildren = {
   BlogSeriesSeriesRoute: BlogSeriesSeriesRoute,
   BlogSlugOgDotpngRoute: BlogSlugOgDotpngRoute,
   CommunityListingIdOgDotpngRoute: CommunityListingIdOgDotpngRoute,
+  DevMockupsSplatRoute: DevMockupsSplatRoute,
   DocsSlugOgDotpngRoute: DocsSlugOgDotpngRoute,
   FileAssetsOrgSlugFileIdRoute: FileAssetsOrgSlugFileIdRoute,
   FileSessionOrgSlugFileIdRoute: FileSessionOrgSlugFileIdRoute,
@@ -6517,8 +6925,10 @@ const rootRouteChildren: RootRouteChildren = {
   IntegrationsProviderMarksSlugRoute: IntegrationsProviderMarksSlugRoute,
   OauthPackageAppAuthorizeRoute: OauthPackageAppAuthorizeRoute,
   OauthPackageAppDeviceRoute: OauthPackageAppDeviceRoute,
+  OauthPackageAppRunAsMeRoute: OauthPackageAppRunAsMeRoute,
   OfficePreviewOrgSlugKindRoute: OfficePreviewOrgSlugKindRoute,
   ProfilesUsernameOgDotpngRoute: ProfilesUsernameOgDotpngRoute,
+  DevMockupsIndexRoute: DevMockupsIndexRoute,
   DotwellKnownAgentSkillsSkillIdSKILLDotmdRoute:
     DotwellKnownAgentSkillsSkillIdSKILLDotmdRoute,
   AtChar123orgSlugChar125ConnectionsSplatRoute:

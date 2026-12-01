@@ -5,6 +5,10 @@ existing CLI execution context daemon. Website releases update the UI without a
 desktop release. Published desktop releases automatically update the shell and
 its bundled CLI.
 
+See [installed package apps](#installed-package-apps) for app-specific windows
+and launchers, or [packaging and checks](#packaging-and-checks) for development
+and distribution.
+
 ```sh
 npm install
 npm run desktop:dev
@@ -54,11 +58,12 @@ Clicking the Dock icon brings back the same page without reloading, preserving
 navigation history, scroll position, and unfinished input. Quit stops the CLI
 and its workerd processes. On Windows, closing all windows quits unless
 background mode is on. On Linux, closing all windows quits. Pausing persists
-across launches. **Pause routing** in **This machine** is the server-side pause
-(`kody daemon pause`): chains skip this machine from anywhere until **Resume
-routing**, while the runner stays connected. Sleep and network reconnects use
-the CLI's reconnect behavior, a sleeping machine cannot run compute. A running
-process is not necessarily connected, the website shows the context's status.
+across launches. Turning off **Accept new executes** in **This machine** is the
+server-side pause (`kody daemon pause`): chains skip this machine from anywhere
+until it is turned back on, while the runner stays connected. Sleep and network
+reconnects use the CLI's reconnect behavior, a sleeping machine cannot run
+compute. A running process is not necessarily connected, the website shows the
+context's status.
 
 Keys, credentials, grants, and host-folder policy stay owned by the CLI. The
 shell saves the context ID, name, account, enabled state, and onboarding
@@ -84,6 +89,13 @@ authenticated shell actions. Browser permissions are denied by default. The
 shell bundles the workspace CLI and runs it in a separate process using
 Electron's Node runtime, without needing Node or a global CLI on PATH. Native
 Node-API dependencies keep their normal Node build, not an Electron rebuild.
+
+## Installed package apps
+
+Use **Install** on a package's page to open its app in a dedicated desktop
+window and add a launcher. See
+[installed package apps](installed-package-apps.md) for availability, deep
+links, and desktop features such as notifications and menu-bar items.
 
 ## Background mode
 
@@ -112,12 +124,12 @@ permissioned capabilities.
 
 ## Host commands
 
-**This machine > Allow host commands** opens a native confirmation explaining
-that granted runs can execute any shell command as your user, without approval
-per command. It uses the CLI's `context commands on|off --context <ecid>`.
-Turning it off stops background commands too. The website and CLI can also turn
-it off, and the controls refresh while the machine panel is open. Commands are
-disabled before setup. See
+Turning on **This machine > Host commands** opens a native confirmation
+explaining that granted runs can execute any shell command as your user, without
+approval per command. It uses the CLI's
+`context commands on|off --context <ecid>`. Turning it off stops background
+commands too. The website and CLI can also turn it off, and the controls refresh
+while the machine panel is open. Commands are disabled before setup. See
 [Host commands](../../docs/use/execution-contexts.md#host-commands).
 
 ## Packaging and checks
@@ -220,7 +232,9 @@ machine.
 
 The **Desktop binaries** workflow runs on main and pull requests when desktop,
 CLI, shared code, or dependency manifests change. It can also be run manually
-from GitHub Actions. Each OS and architecture builds on a matching runner.
+from GitHub Actions. Each OS and architecture builds on a matching runner. Pull
+requests skip win arm64 (win x64 covers Windows there); main pushes and manual
+runs build every target (`packages/desktop/scripts/binaries-plan.cjs`).
 
 Each job builds the workspace CLI, runs desktop tests, builds the installer, and
 runs that packaged Electron executable in Node mode to check its CLI and native
@@ -344,8 +358,19 @@ Later releases install automatically when Kody launches. Moving to a publicly
 trusted publisher changes the package identity, so sideloaded installs need one
 uninstall and a fresh install from the new release.
 
-**Desktop release** runs automatically when desktop, bundled CLI, shared code,
-dependency manifests, or the release workflow change on main. CI chooses the
+**Desktop release** starts on main when desktop or bundled CLI files (not their
+tests or markdown, except CLI skills), `package-lock.json`, or the release
+workflow change. Its first job then fingerprints what the release would ship:
+desktop and CLI ship files, every workspace module they import (walked from
+source, so shared and worker modules the CLI bundles count), and the lockfile
+packages desktop and the CLI install or bundle, Electron and electron-builder
+included. When that matches the latest published source, the run skips with no
+new version and no build. When only bundled workspace modules differ, it builds
+the CLI at both commits and skips when every file except source maps matches.
+Anything it cannot resolve releases. Shared and worker changes alone do not
+start a run; they ship with the next run that starts. Dispatch the workflow with
+`force` to release even when nothing changed.
+`packages/desktop/scripts/release-inputs.cjs` holds that logic. CI chooses the
 next patch version above the latest published release, or uses the desktop
 package version when it is higher. It updates the package and lockfile inside
 each build, without committing version bumps back to main. Every build uses the
