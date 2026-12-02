@@ -24,6 +24,28 @@ export type DesktopExecutionState = {
 	cliReady: boolean
 	error: string | null
 }
+type DesktopPackageAppInstall = {
+	owner: string
+	packageName: string
+	name: string
+	/** Absolute URL on the app origin or the matching Kody Open app handoff. */
+	openUrl: string
+	appOrigin: string
+	iconUrl: string | null
+	installIconUrl?: string | null
+	menuBar?: { path: string; tooltip?: string } | null
+}
+type DesktopInstalledPackageApp = {
+	owner: string
+	packageName: string
+	name: string
+}
+/** Manage locally installed package apps from the main Kody window. */
+export type DesktopAppsBridge = {
+	install: (app: DesktopPackageAppInstall) => Promise<void>
+	list: () => Promise<Array<DesktopInstalledPackageApp>>
+	uninstall: (app: { owner: string; packageName: string }) => Promise<void>
+}
 export type DesktopExecutionBridge = {
 	/** Sign-in approves in an app window when it can. Older apps omit this. */
 	approvesInApp?: boolean
@@ -56,11 +78,14 @@ export type DesktopNavigationState = {
 export type DesktopShell = {
 	version: 1
 	execution?: DesktopExecutionBridge
+	/** Older desktop shells omit this bridge. */
+	apps?: DesktopAppsBridge
 	authentication?: {
 		signIn: (mode: 'login' | 'signup') => Promise<void>
 		cancel: () => Promise<void>
 	}
 	navigation: {
+		initialState?: DesktopNavigationState | null
 		getState: () => Promise<DesktopNavigationState>
 		back: () => Promise<DesktopNavigationState>
 		forward: () => Promise<DesktopNavigationState>

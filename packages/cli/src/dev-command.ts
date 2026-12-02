@@ -43,11 +43,18 @@ import {
 	unpublishedBundleInputPaths,
 } from './package-check-files.js'
 import { formatDevEvent, type DevEvent } from './dev/dev-events.js'
-import { defaultDevPort } from './dev/dev-port.js'
-import { assertDevHostAllowed, devHostExposureWarning } from './dev/dev-host.js'
+import { defaultDevPort, reserveDevPort } from './dev/dev-port.js'
+import {
+	devCallUnavailable,
+	resolveLocalKodySession,
+} from './dev/local-kody-session.js'
+import {
+	assertDevHostAllowed,
+	defaultDevHost,
+	devHostExposureWarning,
+} from './dev/dev-host.js'
 import {
 	devStatusPath,
-	devCallPath,
 	findRunningDevServer,
 	removeDevRegistration,
 	writeDevRegistration,
@@ -148,7 +155,7 @@ export async function runDevServe(input: {
 	cpuLimitMs?: number
 	/** NDJSON events on stdout instead of human output. */
 	json?: boolean
-	/** Write `{ url, port, basePath, pid, statusUrl }` here once the first build settles. */
+	/** Write `{ url, localUrl, port, basePath, pid, statusUrl }` here once the first build settles. */
 	readyFile?: string
 	cwd?: string
 	io: DevIo
@@ -157,7 +164,15 @@ export async function runDevServe(input: {
 	/** Start the real local Kody workers (`@kodycodes/dev-runtime`) for this package. */
 	startLocalKody?: (
 		manifest: Awaited<ReturnType<typeof loadPackageManifest>>,
-	) => Promise<{ upstream: LocalKodyUpstream; close: () => Promise<void> }>
+		/** Port the app will be served on; local Kody builds its origin from it. */
+		packageAppPort: number,
+		/** Dev events from the local workers (their `console.error` lines). */
+		onEvent: (event: DevEvent) => void,
+	) => Promise<{
+		upstream: LocalKodyUpstream
+		close: () => Promise<void>
+		api?: { origin: string; apiToken: string }
+	}>
 }): Promise<number> {
 	if (input.host !== undefined) {
 		assertDevHostAllowed({
@@ -187,9 +202,24 @@ export async function runDevServe(input: {
 		: (event: DevEvent) => writeDevEvent(input.io, event)
 	let registered = false
 	let server: Awaited<ReturnType<typeof startPackageAppDev>>
-	const localKody = input.startLocalKody
-		? await input.startLocalKody(manifest)
-		: null
+	// Until the dev server is up, local Kody events go straight to the terminal;
+	// after that they also land in its status for `kody app check` to read.
+	let localKodyEvent = onEvent
+	// Local Kody is configured with the app's origin, so the port is settled
+	// before it starts and the dev server then binds exactly that port.
+	const localKodyPort = input.startLocalKody
+		? await reserveDevPort({
+				host: input.host ?? defaultDevHost,
+				port: input.port ?? defaultDevPort(manifest.kodyId),
+				explicit: input.port !== undefined,
+			})
+		: undefined
+	const localKody =
+		input.startLocalKody && localKodyPort !== undefined
+			? await input.startLocalKody(manifest, localKodyPort, (event) =>
+					localKodyEvent(event),
+				)
+			: null
 	try {
 		server = await startPackageAppDev({
 			manifest,
@@ -198,7 +228,7 @@ export async function runDevServe(input: {
 			apiUrl: input.auth.apiUrl,
 			target: input.target,
 			...(input.host !== undefined ? { host: input.host } : {}),
-			port: input.port,
+			port: localKodyPort ?? input.port,
 			defaultPort: defaultDevPort(manifest.kodyId),
 			appBasePath: input.appBasePath,
 			...(input.auth.org ? { org: input.auth.org } : {}),
@@ -230,10 +260,13 @@ export async function runDevServe(input: {
 					basePath: appBasePath,
 					target: input.target,
 					root: manifest.root,
+					...(input.auth.org ? { org: input.auth.org } : {}),
+					...(localKody?.api ? { localKody: localKody.api } : {}),
 				})
 				registered = true
 			},
 		})
+		localKodyEvent = server.emit
 	} catch (error) {
 		if (registered) {
 			await removeDevRegistration(
@@ -264,6 +297,7 @@ export async function runDevServe(input: {
 		)
 		const ready = {
 			url: status.url,
+			localUrl: `${server.localUrl}${server.appBasePath || '/'}`,
 			port: server.port,
 			basePath: server.appBasePath,
 			pid: process.pid,
@@ -483,85 +517,26 @@ async function tryAttachedDevCall(input: {
 	} catch {
 		return null
 	}
-	const running = await findRunningDevServer({
-		root: manifest.root,
-		target: input.target,
-	})
-	let call: (
-		operation: string,
-		args: Record<string, unknown>,
-	) => Promise<unknown>
-	let ranOn: string
-	let closeLocal: (() => Promise<void>) | undefined
-	if (running) {
-		const { registration } = running
-		const url = new URL(
-			`${registration.basePath}${devCallPath}`,
-			registration.origin,
-		)
-		ranOn = `running kody dev (pid ${registration.pid})`
-		call = async (operation, args) => {
-			const response = await fetch(url, {
-				method: 'POST',
-				headers: { 'content-type': 'application/json' },
-				body: JSON.stringify({ operation, input: args }),
-			})
-			const body = (await response.json().catch(() => null)) as {
-				result?: unknown
-				error?: string
-			} | null
-			if (response.status === 404) return devCallUnavailable
-			if (!response.ok) {
-				throw new StructuredCliError({
-					code: 'dev_local_call_failed',
-					message:
-						body?.error ??
-						`Local Kody ${operation} failed (HTTP ${response.status}).`,
-					target: input.target,
-				})
-			}
-			return body?.result
-		}
-	} else {
-		// The stub runtime only exists for the CLI's own offline test suite.
-		if (process.env.KODY_DEV_STUB_RUNTIME === '1') return null
-		const local = await import('./dev/local-kody.js')
-		const kody = await local.startLocalKody({
-			manifest,
-			onStatus: (message) => input.io.stderr(`${message}\n`),
-		})
-		closeLocal = kody.close
-		ranOn = 'a one-shot local Kody'
-		try {
-			const upstream = local.createLocalKodyUpstream({ kody, manifest })
-			await upstream.sync()
-			call = async (operation, args) => {
-				const packageId = upstream.packageId()
-				return await upstream.call(
-					operation,
-					packageId && operation !== 'jobList' && operation !== 'jobRunNow'
-						? { ...args, package_id: packageId }
-						: args,
-				)
-			}
-		} catch (error) {
-			await closeLocal()
-			await input.closeMock?.()
-			throw error
-		}
-	}
-	let first: unknown
-	try {
-		first = await input.steps(call)
-	} catch (error) {
-		await closeLocal?.()
+	const session = await resolveLocalKodySession({
+		manifest,
+		onStatus: (message) => input.io.stderr(`${message}\n`),
+	}).catch(async (error: unknown) => {
 		await input.closeMock?.()
 		throw error
+	})
+	if (!session) return null
+	let first: unknown
+	try {
+		first = await input.steps(session.call)
+	} catch (error) {
+		await input.closeMock?.()
+		throw error
+	} finally {
+		await session.close()
 	}
-	await closeLocal?.()
 	if (first === devCallUnavailable) return null
 	await input.closeMock?.()
-	input.io.stderr(`Ran on local Kody via ${ranOn}\n`)
+	input.io.stderr(`Ran on local Kody via ${session.ranOn}\n`)
 	input.io.stdout(`${JSON.stringify(first, null, 2)}\n`)
 	const failed =
 		first &&
@@ -571,8 +546,6 @@ async function tryAttachedDevCall(input: {
 		first.status >= 400
 	return failed ? 1 : 0
 }
-
-const devCallUnavailable = Symbol('devCallUnavailable')
 
 export async function runDevJob(input: {
 	target: KodyTarget
@@ -1052,6 +1025,9 @@ export function parsePackageCheckResult(value: unknown): PackageCheckResult {
  * tree publish will not have. Soft-suggests `.kody/mocks.ts` when credentialed
  * fetch is detected. `offline` skips the server checks and says so.
  */
+const devCheckAppCheckHint =
+	'Run `kody app check` while you develop to see your app on desktop and mobile, in light and dark, then fix what it shows.'
+
 export async function runDevCheck(input: {
 	target: KodyTarget
 	cwd?: string
@@ -1270,6 +1246,8 @@ export async function runDevCheck(input: {
 	}
 
 	const failed = checks.filter((check) => !check.ok)
+	// Optional and never counted as a check: it only recommends the browser check.
+	const appCheckHint = manifest.app?.entry ? devCheckAppCheckHint : null
 	if (input.json) {
 		input.io.stdout(
 			`${JSON.stringify(
@@ -1284,6 +1262,7 @@ export async function runDevCheck(input: {
 								ok: publishChecksOk,
 								...(publishChecksError ? { error: publishChecksError } : {}),
 							},
+					...(appCheckHint ? { hints: [appCheckHint] } : {}),
 					...(credentialSignals.length > 0
 						? {
 								credentialedFetch: {
@@ -1314,6 +1293,7 @@ export async function runDevCheck(input: {
 				? `kody dev check passed (${checks.length} checks, target ${input.target})\n`
 				: `kody dev check failed: ${failed.length}/${checks.length}\n`,
 		)
+		if (appCheckHint) input.io.stdout(`Tip: ${appCheckHint}\n`)
 	}
 	return failed.length === 0 ? 0 : 1
 }
@@ -1345,9 +1325,7 @@ async function runPackageModuleOnce(input: {
 }): Promise<number> {
 	const packageContext = buildLocalPackageContext({
 		kodyId: input.manifest.kodyId,
-		hostedUrl: input.auth.apiUrl.startsWith('http')
-			? 'http://127.0.0.1:0'
-			: 'http://127.0.0.1:0',
+		hostedUrl: 'http://127.0.0.1:0',
 		appBasePath: '',
 	})
 	try {
@@ -1463,7 +1441,9 @@ export async function removeOwnedReadyFile(
 	ownerPid: number,
 ): Promise<void> {
 	try {
-		const parsed = JSON.parse(await readFile(path, 'utf8')) as { pid?: unknown }
+		const parsed = JSON.parse(await readFile(path, 'utf8')) as {
+			pid?: unknown
+		}
 		if (parsed.pid !== ownerPid) return
 		await rm(path, { force: true })
 	} catch {

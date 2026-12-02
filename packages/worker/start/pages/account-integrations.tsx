@@ -1,4 +1,6 @@
 /** @jsxImportSource @emotion/react */
+import { TextLink } from '../components/text-link.tsx'
+import { Button } from '../components/button.tsx'
 import {
 	setIntegrationUsage,
 	approveIntegrationPackage,
@@ -27,8 +29,7 @@ import type {
 	AccountIntegrationsLoaderData,
 	AccountOauthAppListItem,
 } from '#universal/loader-data.ts'
-import { useState, useRef, useEffect, useLayoutEffect, useMemo } from 'react'
-import { SiteLink } from '../components/site-link.tsx'
+import { useCallback, useState, useRef, useMemo } from 'react'
 import { useUndoableAction } from '../components/use-undoable-action.ts'
 import { UndoToast } from '../components/undo-toast.tsx'
 import {
@@ -37,10 +38,6 @@ import {
 	AccountPageHeader,
 } from './account-management-components.tsx'
 import { RecordTable, RecordTableSearch } from './record-table.tsx'
-import {
-	getGhostButtonCss,
-	primaryLinkCss,
-} from '#universal/styles/style-primitives.ts'
 import {
 	type IntegrationUsageDraft,
 	buildIntegrationHref,
@@ -139,16 +136,18 @@ export function AccountIntegrationsPage({
 	const [holdingOptimisticRemoval, setHoldingOptimisticRemoval] =
 		useState(false)
 	const mounted = useRef(false)
-	useEffect(() => {
-		mounted.current = true
-		return () => {
-			mounted.current = false
-		}
-	}, [])
 	const live = useRef({ integrations, apps })
-	useLayoutEffect(() => {
-		live.current = { integrations, apps }
-	}, [integrations, apps])
+	const trackShell = useCallback(
+		(node: HTMLElement | null) => {
+			if (!node) return
+			live.current = { integrations, apps }
+			mounted.current = true
+			return () => {
+				mounted.current = false
+			}
+		},
+		[integrations, apps],
+	)
 
 	function isHoldingOptimisticRemoval() {
 		return Boolean(undoable.pending) || holdingOptimisticRemoval
@@ -426,7 +425,7 @@ export function AccountIntegrationsPage({
 	const search = filters.q?.trim() ?? ''
 	const setupIntro =
 		apps.length === 0
-			? 'No integrations yet. Pick a service and copy its prompt into your agent — setup takes a few minutes.'
+			? 'No integrations yet. Pick a service and copy its prompt into your agent. Setup takes a few minutes.'
 			: 'Add another service: copy a prompt into your agent.'
 	const filteredApps = filterOauthApps(apps, search)
 	const { selectedApp, highlightedConnectionName, missingKind } =
@@ -447,6 +446,7 @@ export function AccountIntegrationsPage({
 
 	return (
 		<AccountManagementShell
+			ref={trackShell}
 			layout="list"
 			currentHref={currentHref}
 			busy={false}
@@ -458,12 +458,12 @@ export function AccountIntegrationsPage({
 				currentHref={currentHref}
 				actions={
 					orgSlug ? (
-						<SiteLink
+						<Button
 							href={credentialsConnectionsHref(orgSlug)}
-							css={getGhostButtonCss({ size: 'sm' })}
+							variant="secondary"
 						>
 							Connections in Credentials
-						</SiteLink>
+						</Button>
 					) : null
 				}
 			/>
@@ -571,9 +571,7 @@ export function AccountIntegrationsPage({
 			{renderIntegrationsSetupSections(setupIntro, platformCatalog)}
 
 			<p css={{ margin: 0 }}>
-				<SiteLink href="/account" css={primaryLinkCss}>
-					Back to account
-				</SiteLink>
+				<TextLink href="/account">Back to account</TextLink>
 			</p>
 			{undoable.pending ? (
 				<UndoToast

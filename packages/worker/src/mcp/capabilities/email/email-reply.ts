@@ -1,3 +1,4 @@
+import { McpCallerError } from '#mcp/caller-error.ts'
 import { z } from 'zod'
 import { defineDomainCapability } from '#mcp/capabilities/define-domain-capability.ts'
 import { capabilityDomainNames } from '#mcp/capabilities/domain-metadata.ts'
@@ -5,6 +6,7 @@ import {
 	emailOwnerOrgId,
 	requireVerifiedEmailAccountUser,
 } from './require-verified-user.ts'
+import { authorizeEmailMessageInbox } from '#worker/email/authorize-email-message.ts'
 import { sendOutboundEmail } from '#worker/email/outbound.ts'
 import { mailboxRpc } from '#worker/email/mailbox-client.ts'
 import { mailboxMessageToEmailMessageRecord } from '#worker/email/mailbox-record-mappers.ts'
@@ -15,6 +17,10 @@ import {
 	toMessageSummary,
 	toOutboundEmailAttachments,
 } from './shared.ts'
+import {
+	outboundTimeoutMs,
+	withDeadline,
+} from '@kody-internal/shared/with-deadline.ts'
 
 const recipientsNotAccepted = z
 	.unknown()
@@ -99,12 +105,19 @@ export const emailReplyCapability = defineDomainCapability(
 		outputSchema: emailReplyOutputSchema,
 		async handler(args, ctx) {
 			const user = await requireVerifiedEmailAccountUser(ctx)
-			const originalRecord = await mailboxRpc({
-				env: ctx.env,
-				userId: emailOwnerOrgId(ctx, user),
-			}).getMessage({
-				messageId: args.message_id,
-			})
+			const originalRecord = await withDeadline(
+				{
+					label: 'mailbox.get_message',
+					timeoutMs: outboundTimeoutMs.durableObject,
+				},
+				() =>
+					mailboxRpc({
+						env: ctx.env,
+						userId: emailOwnerOrgId(ctx, user),
+					}).getMessage({
+						messageId: args.message_id,
+					}),
+			)
 			const original = originalRecord
 				? mailboxMessageToEmailMessageRecord(
 						originalRecord,
@@ -112,7 +125,16 @@ export const emailReplyCapability = defineDomainCapability(
 					)
 				: null
 			if (!original)
-				throw new Error(`Email message not found: ${args.message_id}`)
+				throw new McpCallerError(`Email message not found: ${args.message_id}`)
+			for (const permission of ['email:read', 'email:send'] as const) {
+				await authorizeEmailMessageInbox({
+					env: ctx.env,
+					request: ctx.callerContext.request,
+					ownerId: emailOwnerOrgId(ctx, user),
+					message: original,
+					permission,
+				})
+			}
 			// The recipient is derived from the stored message inside
 			// sendOutboundEmail; this capability never chooses it.
 			const result = await sendOutboundEmail({

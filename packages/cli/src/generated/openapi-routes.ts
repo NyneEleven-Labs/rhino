@@ -31,6 +31,24 @@ export const bakedOpenApiRoutes = [
 		pathParamNames: ['section'],
 	},
 	{
+		operationId: 'appFetch',
+		method: 'POST',
+		pathTemplate: '/v1/apps/fetch',
+		pathParamNames: [],
+	},
+	{
+		operationId: 'appList',
+		method: 'GET',
+		pathTemplate: '/v1/apps',
+		pathParamNames: [],
+	},
+	{
+		operationId: 'appOpenLink',
+		method: 'POST',
+		pathTemplate: '/v1/apps/open-link',
+		pathParamNames: [],
+	},
+	{
 		operationId: 'approvalBundleCreate',
 		method: 'POST',
 		pathTemplate: '/v1/approval-bundles',
@@ -52,6 +70,18 @@ export const bakedOpenApiRoutes = [
 		operationId: 'automationExecutionSet',
 		method: 'PUT',
 		pathTemplate: '/v1/automation-execution',
+		pathParamNames: [],
+	},
+	{
+		operationId: 'billingCheckoutLink',
+		method: 'POST',
+		pathTemplate: '/v1/billing/checkout-link',
+		pathParamNames: [],
+	},
+	{
+		operationId: 'billingManageLink',
+		method: 'POST',
+		pathTemplate: '/v1/billing/manage-link',
 		pathParamNames: [],
 	},
 	{
@@ -403,6 +433,30 @@ export const bakedOpenApiRoutes = [
 		pathParamNames: [],
 	},
 	{
+		operationId: 'executionContextMachineAccessGrant',
+		method: 'PUT',
+		pathTemplate: '/v1/execution-contexts/{id}/machine-access',
+		pathParamNames: ['id'],
+	},
+	{
+		operationId: 'executionContextMachineAccessList',
+		method: 'GET',
+		pathTemplate: '/v1/execution-contexts/{id}/machine-access',
+		pathParamNames: ['id'],
+	},
+	{
+		operationId: 'executionContextMachineAccessPackagesSet',
+		method: 'PUT',
+		pathTemplate: '/v1/execution-contexts/{id}/machine-access/packages',
+		pathParamNames: ['id'],
+	},
+	{
+		operationId: 'executionContextMachineAccessRevoke',
+		method: 'DELETE',
+		pathTemplate: '/v1/execution-contexts/{id}/machine-access/{grant_id}',
+		pathParamNames: ['id', 'grant_id'],
+	},
+	{
 		operationId: 'executionContextNoticeDismiss',
 		method: 'POST',
 		pathTemplate: '/v1/execution-contexts/{id}/notices/dismiss',
@@ -472,6 +526,12 @@ export const bakedOpenApiRoutes = [
 		operationId: 'executionContextShareSet',
 		method: 'PUT',
 		pathTemplate: '/v1/execution-contexts/{id}/sharing',
+		pathParamNames: ['id'],
+	},
+	{
+		operationId: 'executionContextShellSuggestions',
+		method: 'GET',
+		pathTemplate: '/v1/execution-contexts/{id}/shell-suggestions',
 		pathParamNames: ['id'],
 	},
 	{
@@ -997,27 +1057,15 @@ export const bakedOpenApiRoutes = [
 		pathParamNames: ['id'],
 	},
 	{
-		operationId: 'packageAppFetch',
-		method: 'POST',
-		pathTemplate: '/v1/packages/app-fetch',
-		pathParamNames: [],
-	},
-	{
-		operationId: 'packageAppRunsAsGet',
-		method: 'GET',
-		pathTemplate: '/v1/packages/{package_id}/runs-as',
-		pathParamNames: ['package_id'],
-	},
-	{
-		operationId: 'packageAppRunsAsSet',
-		method: 'PUT',
-		pathTemplate: '/v1/packages/{package_id}/runs-as',
-		pathParamNames: ['package_id'],
-	},
-	{
 		operationId: 'packageCheck',
 		method: 'POST',
 		pathTemplate: '/v1/packages/check',
+		pathParamNames: [],
+	},
+	{
+		operationId: 'packageCheckUploadCreate',
+		method: 'POST',
+		pathTemplate: '/v1/packages/check-uploads',
 		pathParamNames: [],
 	},
 	{
@@ -1099,6 +1147,12 @@ export const bakedOpenApiRoutes = [
 		pathParamNames: ['package_id'],
 	},
 	{
+		operationId: 'packageRunResult',
+		method: 'GET',
+		pathTemplate: '/v1/packages/runs/{workflow_id}',
+		pathParamNames: ['workflow_id'],
+	},
+	{
 		operationId: 'packageSave',
 		method: 'POST',
 		pathTemplate: '/v1/packages',
@@ -1108,6 +1162,12 @@ export const bakedOpenApiRoutes = [
 		operationId: 'packageSecurityAuditRecord',
 		method: 'POST',
 		pathTemplate: '/v1/packages/{package_id}/security-audits',
+		pathParamNames: ['package_id'],
+	},
+	{
+		operationId: 'packageSessionInsights',
+		method: 'GET',
+		pathTemplate: '/v1/packages/{package_id}/session-insights',
 		pathParamNames: ['package_id'],
 	},
 	{
@@ -1447,6 +1507,18 @@ export const bakedOpenApiRoutes = [
 		pathParamNames: [],
 	},
 	{
+		operationId: 'sessionInsightsDelete',
+		method: 'POST',
+		pathTemplate: '/v1/orgs/session-insights/delete',
+		pathParamNames: [],
+	},
+	{
+		operationId: 'sessionInsightsGet',
+		method: 'GET',
+		pathTemplate: '/v1/orgs/session-insights',
+		pathParamNames: [],
+	},
+	{
 		operationId: 'storageExport',
 		method: 'GET',
 		pathTemplate: '/v1/storage/{storage_id}/export',
@@ -1565,6 +1637,12 @@ export const bakedOpenApiRoutes = [
 		method: 'GET',
 		pathTemplate: '/v1/webhooks/{webhookName}/deliveries',
 		pathParamNames: ['webhookName'],
+	},
+	{
+		operationId: 'webhookEndpointDelete',
+		method: 'DELETE',
+		pathTemplate: '/v1/webhooks/endpoints/{endpointId}',
+		pathParamNames: ['endpointId'],
 	},
 	{
 		operationId: 'webhookList',

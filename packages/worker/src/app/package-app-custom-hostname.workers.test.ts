@@ -14,7 +14,6 @@ import { testStableUserIdFromEmail } from '#worker/test-support/stable-user-id.t
 import { ensurePackageAppCustomHostnamesTestSchema } from '#worker/test-support/package-app-custom-hostnames-test-schema.ts'
 import {
 	accessFixture,
-	accessFixtureOrigin,
 	seedPackageAppAccessFixture,
 } from '#worker/test-support/package-app-access-fixture.ts'
 
@@ -252,9 +251,20 @@ test('anonymous and signed-in outsiders are not redirected to an app custom host
 	expect(new URL(ownerResponse.headers.get('Location') ?? '').origin).toBe(
 		customOrigin,
 	)
+
+	// A visitor who started on the app's own host returns there: the custom
+	// hostname would hold the session and leave the app host signed out.
+	const appHostResponse = await workerFetch(
+		`${appOrigin}/@${ownerUsername}/packages/demo/open?__kody_app_host=1`,
+		{ headers: { Cookie: sessionCookie } },
+	)
+	expect(appHostResponse.status).toBe(302)
+	expect(new URL(appHostResponse.headers.get('Location') ?? '').origin).toBe(
+		`https://demo--${ownerUsername}.packages.isolated.test`,
+	)
 })
 
-test('a verified app custom hostname serves at / behind the same host-only handoff', async () => {
+test('a private app on its verified custom hostname serves at / behind the same host-only handoff', async () => {
 	silenceExpectedConsoleErrors([
 		'Package app handler failed:',
 		'package-app-http-error',
@@ -379,6 +389,28 @@ test('internet-visible apps skip an org-level custom hostname and go to the subd
 		orgHostname,
 	)
 
+	// The path-mount cutover retires `{handle}.kody.run/{app}/` only. The org
+	// domain keeps serving its apps by path, so the handoff still lands.
+	const mutableEnv = env as unknown as Record<string, string | undefined>
+	mutableEnv.PACKAGE_APP_PATH_MOUNT_CUTOVER_AT = '2020-01-01T00:00:00Z'
+	try {
+		const afterCutoverEntry = await workerFetch(
+			`${appOrigin}/@${orgSlug}/packages/${privateApp.slug}`,
+			{ headers: { Cookie: memberSession.split(';')[0] ?? '' } },
+		)
+		const handoffLocation = new URL(
+			afterCutoverEntry.headers.get('Location') ?? '',
+		)
+		expect(handoffLocation.host).toBe(orgHostname)
+		const handoff = await workerFetch(handoffLocation)
+		expect(handoff.status).toBe(302)
+		expect(
+			new URL(handoff.headers.get('Location') ?? '', handoffLocation).host,
+		).toBe(orgHostname)
+	} finally {
+		delete mutableEnv.PACKAGE_APP_PATH_MOUNT_CUTOVER_AT
+	}
+
 	// The org domain serves only session-gated apps. A signed-out visitor of
 	// an internet-visible app is not redirected there or to the subdomain;
 	// the page links at the subdomain.
@@ -388,7 +420,9 @@ test('internet-visible apps skip an org-level custom hostname and go to the subd
 	expect(publicEntry.status).toBe(200)
 	expect(publicEntry.headers.get('Location')).toBeNull()
 	const publicBody = await publicEntry.text()
-	expect(publicBody).toContain(`${accessFixtureOrigin}/${publicApp.slug}`)
+	expect(publicBody).toContain(
+		`https://${publicApp.slug}--${orgSlug}.packages.isolated.test/`,
+	)
 	expect(publicBody).not.toContain(orgHostname)
 	const publicPost = await workerFetch(
 		`${appOrigin}/@${orgSlug}/packages/${publicApp.slug}`,

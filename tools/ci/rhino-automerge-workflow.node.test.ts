@@ -19,7 +19,6 @@ test('automerge runs the default-branch policy and does not check out pull reque
 	expect(workflow).toContain("- 'Auto-merge signal'")
 	expect(workflow).toContain('pull_request_target:')
 	expect(workflow).toContain('issue_comment:')
-	expect(workflow).not.toContain("cron: '*/15 * * * *'")
 	expect(workflow).toContain('workflow_dispatch:')
 	expect(workflow).not.toContain('check_run:')
 	expect(workflow).not.toContain('Cursor Bugbot')

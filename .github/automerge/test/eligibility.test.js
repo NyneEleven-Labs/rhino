@@ -656,7 +656,10 @@ test('the workflow config block equals the fixture config', () => {
 	assert.match(source, /expectedHeadOid/)
 	assert.equal(source.includes('pulls.merge'), false)
 	assert.equal(source.includes('workflow_id'), false)
-	const postMerge = readFileSync(join(root, '.github/automerge/post-merge.js'), 'utf8')
+	const postMerge = readFileSync(
+		join(root, '.github/automerge/post-merge.js'),
+		'utf8',
+	)
 	assert.match(postMerge, /state_reason: 'completed'/)
 	assert.match(postMerge, /closingIssuesReferences/)
 })
@@ -1164,14 +1167,8 @@ test('run.js enables native auto-merge for the pinned SHA without dispatching de
 					String(call.params.query).includes('enablePullRequestAutoMerge'),
 			)
 			assert.equal(enable.params.variables.head, SHA)
-			assert.equal(
-				dispatch(outcome.calls, 'deploy.yml', 'POST ').length,
-				0,
-			)
-			assert.equal(
-				dispatch(outcome.calls, 'preview.yml', 'POST ').length,
-				0,
-			)
+			assert.equal(dispatch(outcome.calls, 'deploy.yml', 'POST ').length, 0)
+			assert.equal(dispatch(outcome.calls, 'preview.yml', 'POST ').length, 0)
 			assert.equal(outcome.stats.fetchCount, 0)
 			assertNoSecret(outcome.blob)
 		}),
@@ -1332,7 +1329,10 @@ test('post-merge closes linked issues and posts the merged Discord notice', asyn
 				const patches = harness.calls.filter((call) =>
 					call.route.startsWith('PATCH '),
 				)
-				assert.deepEqual(patches.map((call) => call.params.issue_number), [18])
+				assert.deepEqual(
+					patches.map((call) => call.params.issue_number),
+					[18],
+				)
 				assert.equal(harness.stats().fetchCount, 1)
 				assert.match(
 					harness.comments[0].body,

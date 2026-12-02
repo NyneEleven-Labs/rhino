@@ -1,9 +1,11 @@
 /** @jsxImportSource @emotion/react */
+import { Button } from '../components/button.tsx'
 import { isRedirect } from '@tanstack/react-router'
 import { postPackageCredentialChanges } from '../package-credential-changes.ts'
-import { SiteLink } from '../components/site-link.tsx'
+import { TextLink } from '../components/text-link.tsx'
 
-import { type ReactNode, useState, useRef, useEffect } from 'react'
+import { type ReactNode, useState, useRef } from 'react'
+import { useResourceLifetime } from '../lib/primitives.ts'
 import { useCredentialMutation } from '../credential-mutation.ts'
 import { CopyTextButton } from '../components/copy-text-button.tsx'
 import type {
@@ -12,10 +14,6 @@ import type {
 	PackageCredentialsWriteError,
 } from '#universal/credential-contracts.ts'
 import { credentialRefLabel } from '#universal/package-credentials-page.ts'
-import {
-	getPillButtonCss,
-	getGhostButtonCss,
-} from '#universal/styles/style-primitives.ts'
 import { colors, spacing, typography } from '#universal/styles/tokens.ts'
 import {
 	type MappingDraft,
@@ -34,18 +32,7 @@ import {
 	type MappingCellInput,
 	renderStored,
 } from './package-credentials-tabs.tsx'
-const primaryButtonCss = getPillButtonCss({ size: 'sm' })
-const secondaryButtonCss = getGhostButtonCss({ size: 'sm' })
-const linkButtonCss = {
-	padding: 0,
-	border: 'none',
-	background: 'none',
-	color: colors.primaryText,
-	fontSize: typography.fontSize.sm,
-	fontWeight: typography.fontWeight.semibold,
-	textDecoration: 'underline',
-	cursor: 'pointer',
-}
+import { Checkbox, Radio } from '../components/choice-controls.tsx'
 const optionCss = {
 	display: 'flex',
 	gap: spacing.xs,
@@ -95,7 +82,7 @@ export function usePackageMappingEditor(
 ) {
 	const [open, setOpen] = useState<OpenEditor | null>(null)
 	const session = useRef(0)
-	useEffect(
+	useResourceLifetime(
 		() => () => {
 			session.current += 1
 		},
@@ -188,7 +175,7 @@ export function usePackageMappingEditor(
 						{message.createUrl ? (
 							<>
 								{' '}
-								<SiteLink href={message.createUrl}>Add a credential</SiteLink>
+								<TextLink href={message.createUrl}>Add a credential</TextLink>
 							</>
 						) : null}
 					</p>
@@ -211,11 +198,11 @@ export function usePackageMappingEditor(
 		const choices = mappingOptions(input.need, input.target)
 		const group = `mapping-${state.key}`
 		const multiple = input.need.multiple
+		const Choice = multiple ? Checkbox : Radio
 		const draft = state.draft
 		const radio = (mode: 'inherit' | 'none', label: string) => (
 			<label css={optionCss}>
-				<input
-					type="radio"
+				<Radio
 					name={group}
 					value={mode}
 					checked={draft.mode === mode}
@@ -250,8 +237,7 @@ export function usePackageMappingEditor(
 					</legend>
 					{choices.map((choice) => (
 						<label key={choice.id} css={optionCss}>
-							<input
-								type={multiple ? 'checkbox' : 'radio'}
+							<Choice
 								name={group}
 								value={choice.id}
 								checked={draft.mode === 'pick' && draft.ids.includes(choice.id)}
@@ -272,7 +258,7 @@ export function usePackageMappingEditor(
 					{choices.length === 0 ? (
 						<p css={{ margin: 0, color: colors.textMuted }}>
 							No credential you can map matches this need.{' '}
-							<SiteLink href={input.need.createUrl}>Add a credential</SiteLink>
+							<TextLink href={input.need.createUrl}>Add a credential</TextLink>
 						</p>
 					) : (
 						<p
@@ -309,24 +295,24 @@ export function usePackageMappingEditor(
 				) : null}
 				{renderMessages(input, state)}
 				<div css={{ display: 'flex', gap: spacing.sm, flexWrap: 'wrap' }}>
-					<button
+					<Button
 						type="submit"
 						disabled={state.saving}
 						data-testid="package-mapping-save"
-						css={primaryButtonCss}
+						variant="primary"
 					>
 						{state.saving ? 'Saving…' : 'Save mapping'}
-					</button>
-					<button
+					</Button>
+					<Button
 						type="button"
 						disabled={state.saving}
-						css={secondaryButtonCss}
+						variant="secondary"
 						onClick={() => {
 							openEditor(null)
 						}}
 					>
 						Cancel
-					</button>
+					</Button>
 				</div>
 			</form>
 		)
@@ -348,22 +334,22 @@ export function usePackageMappingEditor(
 					</p>
 					{renderMessages(input, open)}
 					<div css={{ display: 'flex', gap: spacing.sm }}>
-						<button
+						<Button
 							type="submit"
 							disabled={open.saving}
 							data-testid="package-mapping-clear"
-							css={primaryButtonCss}
+							variant="primary"
 						>
 							{open.saving ? 'Clearing…' : 'Clear mapping'}
-						</button>
-						<button
+						</Button>
+						<Button
 							type="button"
 							disabled={open.saving}
-							css={secondaryButtonCss}
+							variant="secondary"
 							onClick={() => openEditor(null)}
 						>
 							Cancel
-						</button>
+						</Button>
 					</div>
 				</form>
 			)
@@ -381,11 +367,12 @@ export function usePackageMappingEditor(
 			>
 				{renderStored(page.orgSlug, input.stored, input.inheritLabel)}
 				{input.editable || input.clearable ? (
-					<button
+					<Button
 						type="button"
+						variant="ghost"
+						size="xs"
 						aria-label={`${input.clearable ? 'Clear' : 'Change'} ${describeMappingTarget(input.target)} for ${input.need.key}`}
 						disabled={open?.saving === true}
-						css={linkButtonCss}
 						onClick={() => {
 							openEditor({
 								key,
@@ -404,7 +391,7 @@ export function usePackageMappingEditor(
 						}}
 					>
 						{input.clearable ? 'Clear' : 'Change'}
-					</button>
+					</Button>
 				) : null}
 			</span>
 		)

@@ -17,7 +17,8 @@ async function readConfig(path: string) {
 }
 
 // Per-Worker sampling: high-volume Workers trace at 10%, mid-volume at 25%,
-// low-volume Workers keep everything. Logs stay at 100% in production.
+// low-volume Workers keep everything. Logs stay at 100% in production. Rhino
+// keeps 10% on kody-production and platform instead of upstream's 2%.
 const productionSampling = [
 	['packages/worker/wrangler.jsonc', 0.1],
 	['packages/platform-worker/wrangler.jsonc', 0.1],
@@ -52,13 +53,22 @@ test.each(productionSampling)(
 
 test.each([
 	'packages/status/wrangler.jsonc',
-	'packages/nx-cache/wrangler.jsonc',
 	'packages/backup-control-plane/wrangler.jsonc',
 ])('%s keeps every log and no traces', async (path) => {
 	const config = await readConfig(path)
 	expect(config.observability?.logs).toMatchObject({
 		enabled: true,
 		head_sampling_rate: 1,
+	})
+	expect(config.observability?.traces).toBeUndefined()
+})
+
+// CI cache traffic: a 10% log sample is enough to diagnose R2 failures.
+test('packages/nx-cache/wrangler.jsonc samples logs and has no traces', async () => {
+	const config = await readConfig('packages/nx-cache/wrangler.jsonc')
+	expect(config.observability?.logs).toMatchObject({
+		enabled: true,
+		head_sampling_rate: 0.1,
 	})
 	expect(config.observability?.traces).toBeUndefined()
 })

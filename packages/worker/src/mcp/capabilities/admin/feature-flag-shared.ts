@@ -65,6 +65,31 @@ export const adminFeatureFlagMetricReadoutSchema = z.discriminatedUnion(
 	],
 )
 
+const mcpEventsClientSupportCountsSchema = z.object({
+	users: z.number().int().min(0),
+	doesNotAdvertise: z.number().int().min(0),
+	advertisesNotSubscribed: z.number().int().min(0),
+	subscribed: z.number().int().min(0),
+})
+
+export const mcpEventsClientSupportReadoutSchema = z.discriminatedUnion(
+	'status',
+	[
+		z.object({
+			status: z.literal('unavailable'),
+			reason: z.string(),
+		}),
+		mcpEventsClientSupportCountsSchema.extend({
+			status: z.literal('ok'),
+			windowStart: z.string(),
+			windowEnd: z.string(),
+			clients: z.array(
+				mcpEventsClientSupportCountsSchema.extend({ clientName: z.string() }),
+			),
+		}),
+	],
+)
+
 export const adminFeatureFlagSchema = z.object({
 	key: z.string(),
 	description: z.string().nullable(),
@@ -73,6 +98,7 @@ export const adminFeatureFlagSchema = z.object({
 	stale: z.boolean(),
 	successMetric: featureFlagSuccessMetricSchema.nullable(),
 	metricReadout: adminFeatureFlagMetricReadoutSchema.optional(),
+	clientSupportReadout: mcpEventsClientSupportReadoutSchema.optional(),
 	global: z
 		.object({
 			enabled: z.boolean(),
@@ -144,21 +170,21 @@ export async function resolveTargetUser(
 
 export async function resolveTargetOrg(
 	db: D1Database,
-	input: { orgId?: string; orgSlug?: string },
+	input: { orgId?: string; org?: string },
 ): Promise<{ orgId: string; slug: string }> {
-	if (input.orgId !== undefined && input.orgSlug !== undefined) {
-		throw new McpCallerError('Provide either orgId or orgSlug, not both.')
+	if (input.orgId !== undefined && input.org !== undefined) {
+		throw new McpCallerError('Provide either orgId or org, not both.')
 	}
-	if (input.orgId === undefined && input.orgSlug === undefined) {
-		throw new McpCallerError('Provide either orgId or orgSlug.')
+	if (input.orgId === undefined && input.org === undefined) {
+		throw new McpCallerError('Provide either orgId or org.')
 	}
 	const byId = input.orgId !== undefined
 	const value = byId
 		? (input.orgId ?? '').trim()
-		: (input.orgSlug ?? '').trim().replace(/^@/, '').toLowerCase()
+		: (input.org ?? '').trim().replace(/^@/, '').toLowerCase()
 	if (!value) {
 		throw new McpCallerError(
-			byId ? 'orgId must not be empty.' : 'orgSlug must not be empty.',
+			byId ? 'orgId must not be empty.' : 'org must not be empty.',
 		)
 	}
 	const row = await db
@@ -171,7 +197,7 @@ export async function resolveTargetOrg(
 		throw new McpCallerError(
 			byId
 				? `Organization not found for orgId ${value}.`
-				: `Organization not found for orgSlug "${value}".`,
+				: `Organization not found for org "${value}".`,
 		)
 	}
 	return { orgId: row.id, slug: row.slug }

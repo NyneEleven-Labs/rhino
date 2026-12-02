@@ -31,6 +31,7 @@ type NeedShape = Pick<
 	| 'provider'
 	| 'package'
 	| 'multiple'
+	| 'prefix'
 	| 'ownerCredentialForVisitors'
 	| 'supplier'
 	| 'required'
@@ -65,6 +66,7 @@ export type PausedSessionPublish = {
 export type PausedExternalPublish = {
 	allowForce: boolean
 	destructiveOverwriteConfirmed: boolean
+	uploadedBuildId?: string
 }
 
 export type CredentialNeedsApprovalRequired = {
@@ -83,6 +85,7 @@ function shape(need: CredentialNeed): NeedShape {
 		provider: need.provider,
 		...(need.package ? { package: need.package } : {}),
 		multiple: need.multiple,
+		...(need.prefix ? { prefix: true as const } : {}),
 		...(need.ownerCredentialForVisitors
 			? { ownerCredentialForVisitors: true as const }
 			: {}),
@@ -106,7 +109,10 @@ function supplierChanged(prior: CredentialNeed, next: CredentialNeed) {
 	return before !== after && !(before === 'publisher' && after === null)
 }
 
-/** Who fills the need: publisher (or its older alias), executor, or legacy. */
+/**
+ * Who fills the need: publisher (or its older alias), executor, or legacy.
+ * Remove when: no published package declares `ownerCredentialForVisitors`.
+ */
 function needSupplier(
 	need: Pick<CredentialNeed, 'supplier' | 'ownerCredentialForVisitors'>,
 ) {
@@ -141,6 +147,8 @@ export function diffCredentialNeeds(
 			prior.provider !== need.provider ||
 			prior.package !== need.package ||
 			prior.multiple !== need.multiple ||
+			// A prefix slot covers more names; dropping it only narrows.
+			(need.prefix === true && prior.prefix !== true) ||
 			sharesWithVisitors ||
 			supplierChanged(prior, need)
 		) {
@@ -164,6 +172,9 @@ function describeNeedKind(kind: NeedShape['kind']) {
 
 function describeNeedTail(need: NeedShape) {
 	const viaMultiple = need.multiple ? ' (several allowed)' : ''
+	const viaPrefix = need.prefix
+		? ' (and names that start with this key and a hyphen)'
+		: ''
 	const forVisitors = need.ownerCredentialForVisitors
 		? ' (app visitors may use your credential)'
 		: need.supplier === 'publisher'
@@ -174,7 +185,7 @@ function describeNeedTail(need: NeedShape) {
 					: ' (each person who uses it supplies their own, required)'
 				: ''
 	if (need.package) return `secret provider package ${need.package}`
-	return `${describeNeedKind(need.kind)} from ${need.provider}${viaMultiple}${forVisitors}`
+	return `${describeNeedKind(need.kind)} from ${need.provider}${viaMultiple}${viaPrefix}${forVisitors}`
 }
 
 /**
@@ -295,6 +306,8 @@ export async function requireCredentialNeedsApproval(input: {
 				: {}),
 		},
 		requestedByUserId: input.requestedByUserId ?? null,
+		replaceSameCommitDetails:
+			input.pausedExternalPublish?.uploadedBuildId != null,
 	})
 	return {
 		requestId: request.id,
@@ -371,5 +384,8 @@ export function readPausedExternalPublish(
 		allowForce: options['allowForce'] === true,
 		destructiveOverwriteConfirmed:
 			options['destructiveOverwriteConfirmed'] === true,
+		...(typeof options['uploadedBuildId'] === 'string'
+			? { uploadedBuildId: options['uploadedBuildId'] }
+			: {}),
 	}
 }

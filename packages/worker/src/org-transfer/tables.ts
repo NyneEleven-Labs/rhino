@@ -43,6 +43,9 @@ export const orgTransferTables: Record<string, OrgTransferTableDisposition> = {
 	package_app_rate_limits: keep(
 		'Rate-limit buckets bind to package ids, which do not change on org transfer.',
 	),
+	package_app_run_consents: keep(
+		'Approval belongs to the consenting person and the stable package id.',
+	),
 	package_app_grant_credential_mappings: keep(
 		'Visitor credential mappings follow the person and their app grant, not the package owner.',
 	),
@@ -171,12 +174,18 @@ export const orgTransferTables: Record<string, OrgTransferTableDisposition> = {
 	execution_contexts: keep(
 		'Execution contexts are machines their operator controls; they stay in the owning org and are not moved by a resource transfer.',
 	),
+	machine_capabilities: keep(
+		'Machine capabilities belong to an execution context, which stays in the owning org.',
+	),
 	automation_execution_settings: keep(
 		'Org overrides of where an automation runs; the manifest declaration travels with the package and the target org sets its own override.',
 	),
 	execution_context_opt_ins: keep(personOwned),
 	execution_context_notices: keep(
 		'Notices are about a person and a context that stays in the owning org; nothing to move.',
+	),
+	publish_build_chunks: keep(
+		'Publish build chunk rows count one upload job toward its limits and go away with the build.',
 	),
 	publish_builds: keep(
 		'Publish builds are short-lived upload jobs for one commit; they expire on their own and are not resources a transfer moves.',
@@ -240,7 +249,9 @@ export const orgTransferTables: Record<string, OrgTransferTableDisposition> = {
 	pending_email_claim_releases: keep(personOwned),
 	pending_email_destination_verifications: keep(personOwned),
 	platform_feedback: keep(personOwned),
-	referrals: keep(personOwned),
+	referrals: keep(
+		'Referral attribution stays with the referee person and the referrer org that earns the credit.',
+	),
 	repo_session_due_owners: keep(
 		'Repo session scheduling; sessions on moved sources are discarded after commit.',
 	),
@@ -250,12 +261,25 @@ export const orgTransferTables: Record<string, OrgTransferTableDisposition> = {
 	usage_attribution_daily: keep(usageHistory),
 	package_app_visitor_attribution_daily: keep(usageHistory),
 	usage_connection_daily: keep(usageHistory),
+	session_analytics_links: keep(
+		"Session analytics counts describe sessions run in the organization that held the resource at the time, under that organization's own opt-in. They stay there and are never copied to the destination.",
+	),
+	session_analytics_open_sessions: keep(
+		"Session analytics counts describe sessions run in the organization that held the resource at the time, under that organization's own opt-in. They stay there and are never copied to the destination.",
+	),
+	session_analytics_counts: keep(
+		"Session analytics counts describe sessions run in the organization that held the resource at the time, under that organization's own opt-in. They stay there and are never copied to the destination.",
+	),
+	session_analytics_package_counts: keep(
+		"Session analytics counts describe sessions run in the organization that held the resource at the time, under that organization's own opt-in. They stay there and are never copied to the destination.",
+	),
 	jwt_sign_any_host_callers: keep(
 		'Any-host secretJwtSign deprecation state is keyed to the caller org; a moved package starts over as a new caller and must pass send_to_host.',
 	),
 	jwt_sign_any_host_destinations: keep(
 		'Fill-host counts for any-host secretJwtSign JWTs stay with the org that sent them.',
 	),
+	recap_monthly_rollups: keep(usageHistory),
 	usage_rollups: keep(usageHistory),
 	user_email_claims: keep(personOwned),
 	user_mcp_oauth_clients: keep(personOwned),

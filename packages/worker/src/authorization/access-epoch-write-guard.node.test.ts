@@ -48,11 +48,13 @@ const writers: Record<string, Invalidation> = {
 	'credentials/credential-grant-cleanup.ts': 'same-batch-bump',
 	'identity/permissions-db.ts': 'same-batch-bump',
 	'execution-contexts/service.ts': 'same-batch-bump',
+	'execution-contexts/machine-capabilities.ts': 'same-batch-bump',
 	'orgs/soft-delete.ts': 'org-tombstone-then-restore-bump',
 	'orgs/provision.ts': 'org-row-lifecycle',
 	'guest/guest-accounts.ts': 'org-row-lifecycle',
 	'account/data-targets.ts': 'person-row-gone',
 	'profiles/creator-grants.ts': 'profile-subject-only',
+	'package-runtime/package-app-profile.ts': 'profile-subject-only',
 	'profiles/package-grants.ts': 'profile-subject-only',
 	'profiles/store.ts': 'profile-subject-only',
 }

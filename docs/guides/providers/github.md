@@ -14,8 +14,9 @@ lastVerified: 2026-11
 
 GitHub has two good lanes:
 
-- **Personal access token** — fastest for many automations; saved as a Kody
-  secret that `@kody/github` reads when you pass its name as `secretName`.
+- **Personal access token** — fastest for many automations; saved as a Kody Key
+  credential with provider `github`, which fills the `github` credential
+  `@kody/github` reads.
 - **Bring-your-own OAuth App** — when you want a durable OAuth connection with
   your own client and rate limits.
 
@@ -81,8 +82,8 @@ already set at GitHub. Fill it only when they want Kody to stop sending the
 token on a chosen date.
 
 The link already lists `api.github.com` under **Where this secret can be sent**.
-Saving stores the token and that host. `githubAccessToken` is the name
-`@kody/github` (and a fork of it) documents for `secretName`.
+Saving stores the token and that host. Set the Key's provider to `github` on its
+credential page so the smoke test and `@kody/github` can select it.
 
 When they confirm the save, open
 `search({ entity: "guide:provider_github#confirm-the-call" })`.
@@ -92,11 +93,13 @@ When they confirm the save, open
 Run this in `execute`:
 
 ```ts
+import { credential } from 'kody:runtime'
+
 export default async function main() {
-	const response = await fetch('https://api.github.com/user', {
+	const github = await credential('github')
+	const response = await github.fetch('https://api.github.com/user', {
 		headers: {
 			Accept: 'application/vnd.github+json',
-			Authorization: 'Bearer {{secret:githubAccessToken}}',
 			'X-GitHub-Api-Version': '2022-11-28',
 		},
 	})
@@ -153,11 +156,13 @@ call a fine-grained token can make:
 The verdict query, run in `execute`:
 
 ```ts
+import { credential } from 'kody:runtime'
+
 export default async function main() {
-	const response = await fetch('https://api.github.com/graphql', {
+	const github = await credential('github')
+	const response = await github.fetch('https://api.github.com/graphql', {
 		method: 'POST',
 		headers: {
-			Authorization: 'Bearer {{secret:githubAccessToken}}',
 			'Content-Type': 'application/json',
 		},
 		body: JSON.stringify({
@@ -314,19 +319,28 @@ community package from the `@kody` org.
 1. Search for `@kody/github`. It wraps REST, GraphQL, pagination, and PR
    helpers.
 2. `communityFork` it into your org (or click **Install** on the listing).
-3. Check the fork's README **Prerequisites / setup**. Pass
-   `secretName: 'githubAccessToken'` (the name [Save the token](#save-the-token)
-   uses) on each call for the saved token. Without `secretName`, helpers use the
-   OAuth integration named `github`, or the one you pass as `integrationName`.
-4. Verify the fork against your credentials from `execute`:
+3. Check the fork's README **Prerequisites / setup**. The package declares one
+   credential named `github` with no kind, so the saved token (provider
+   `github`) or a GitHub OAuth connection can fill it. Helpers take no auth
+   options: since `@kody/github` 1.0.0, passing `secretName`, `integrationName`,
+   or `account` throws. With one GitHub credential, Kody uses it. The execute
+   credentials map is only needed when you have more than one: pass your own
+   credential's name (the token Key you saved, or your GitHub OAuth connection)
+   as `credentials: { github: '<credential-name>' }` next to `code`, or
+   `--credential github=<credential-name>` with the CLI. A package that imports
+   the fork from a job or webhook needs a default mapping for its `github` need
+   on that package's **Credentials** tab.
+4. Verify the fork against your credentials from `execute`, adding the
+   credentials map from step 3 if you have more than one GitHub credential:
 
 ```ts
 import getViewer from 'kody:@<your-username>/github/get-viewer'
 
 export default async function main() {
-	return getViewer({ secretName: 'githubAccessToken' })
+	return getViewer()
 }
 ```
 
-A successful response returns the GitHub login your token resolves to — proving
-the fork, the secret, and `api.github.com` all line up.
+A successful response returns the GitHub login your token resolves to, and
+`auth` names the credential it used. That proves the fork, the credential, and
+`api.github.com` all line up.

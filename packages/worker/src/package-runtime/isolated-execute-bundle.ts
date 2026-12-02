@@ -1,21 +1,24 @@
 /**
  * Hosted execute bundling without risking the calling isolate.
  *
- * Bundling an execute module that imports saved packages or npm packages
- * loads every imported module and runs esbuild over them. Done inline, one
- * large import reset the shared API isolate and every other in-flight request
- * with it (2026-11-13). Such a module is now bundled in a throwaway
- * `REPO_SESSION` Durable Object, so a build that exceeds the isolate's memory
- * or CPU limits fails only its own request. That request is refused with a
- * message that points at `execute --local`, which bundles on the caller's
- * machine.
+ * An execute module that imports saved `kody:@` packages or npm packages is
+ * bundled in a throwaway `REPO_SESSION` Durable Object. Done inline, one
+ * large import reset the shared API isolate and every other in-flight
+ * request with it: first through esbuild (2026-11-13), then while loading
+ * and preparing a 5 MB published artifact with esbuild skipped (2026-11-16).
+ * In the throwaway isolate, a build that exceeds the memory or CPU limits
+ * fails only its own request.
+ * That request is refused with a message that points at `execute --local`,
+ * which bundles on the caller's machine.
  */
+import { executeModuleEntryFile } from '@kody-internal/shared/execute-module.ts'
 import {
 	errorCauseChainIncludes,
 	getErrorMessage,
 } from '@kody-internal/shared/error-message.ts'
 import type { OwnerId } from '@kody-internal/shared/owner-person-ids.ts'
 import type { RequestContext } from '@kody-internal/shared/request-context.ts'
+import { sha256Hex } from '@kody-internal/shared/sha256.ts'
 import { runWithRequestPermissions } from '#worker/authorization/authorize.ts'
 import { isMcpCallerError, McpCallerError } from '#mcp/caller-error.ts'
 import { executeBundleResourceLimitMessage } from '#mcp/execute-bundle-limit-messages.ts'
@@ -27,6 +30,10 @@ import {
 import { packageSpecifierPrefix } from './package-import-resolution.ts'
 import { buildKodyModuleBundle } from './module-graph.ts'
 import type { RuntimeBundle } from './runtime-bundle-types.ts'
+import {
+	outboundTimeoutMs,
+	withDeadline,
+} from '@kody-internal/shared/with-deadline.ts'
 
 export class ExecuteBundleResourceLimitError extends McpCallerError {
 	constructor(options?: ErrorOptions) {
@@ -57,9 +64,9 @@ type IsolatedExecuteBundleStub = {
  * True when bundling loads code Kody does not ship in the runtime: a saved
  * package or an npm package. `kody:runtime` and relative imports cost nothing.
  */
-function importsPackages(code: string) {
+async function importsPackages(code: string) {
 	if (!code.includes('import') && !code.includes('from')) return false
-	return collectLiteralImportSpecifiers(code).some(
+	return (await collectLiteralImportSpecifiers(code)).some(
 		(specifier) =>
 			specifier.startsWith(packageSpecifierPrefix) ||
 			getBarePackageNameFromSpecifier(specifier) != null,
@@ -67,9 +74,8 @@ function importsPackages(code: string) {
 }
 
 /**
- * Bundle an ad hoc execute module. A module that imports a saved package
- * or an npm package is built in a throwaway isolate; any other module is one
- * small file and is built here.
+ * Bundle an ad hoc execute module. A module with no package imports is built
+ * here; any other module is bundled in a throwaway isolate.
  */
 export async function buildExecuteModuleBundle(input: {
 	env: Env
@@ -79,24 +85,33 @@ export async function buildExecuteModuleBundle(input: {
 	sourceFiles: Record<string, string>
 	request: RequestContext | null
 }): Promise<RuntimeBundle> {
-	if (!importsPackages(input.code)) {
+	if (!(await importsPackages(input.code))) {
 		return await buildAdHocExecuteBundle(input.env, input)
 	}
-	// A fresh, org-namespaced id per build puts it in its own isolate, never
-	// the calling isolate. The instance never touches its storage.
+	// One org-namespaced instance per source keeps the build out of the
+	// calling isolate, and a repeat of the same module reaches the instance
+	// whose isolate already holds its bundle cache (a fresh id per build put
+	// every call in a cold isolate). The instance never touches its storage.
 	const stub = input.env.REPO_SESSION.get(
 		input.env.REPO_SESSION.idFromName(
-			`isolated-execute-bundle-${input.userId}-${crypto.randomUUID()}`,
+			await isolatedExecuteBundleInstanceName(input.userId, input.sourceFiles),
 		),
 	) as unknown as IsolatedExecuteBundleStub
 	let outcome: IsolatedExecuteBundleOutcome
 	try {
-		outcome = await stub.buildIsolatedExecuteBundle({
-			userId: input.userId,
-			baseUrl: input.baseUrl,
-			sourceFiles: input.sourceFiles,
-			request: input.request,
-		})
+		outcome = await withDeadline(
+			{
+				label: 'stub.build_isolated_execute_bundle',
+				timeoutMs: outboundTimeoutMs.durableObjectLongWork,
+			},
+			() =>
+				stub.buildIsolatedExecuteBundle({
+					userId: input.userId,
+					baseUrl: input.baseUrl,
+					sourceFiles: input.sourceFiles,
+					request: input.request,
+				}),
+		)
 	} catch (error) {
 		if (
 			errorCauseChainIncludes(
@@ -114,6 +129,17 @@ export async function buildExecuteModuleBundle(input: {
 		: new Error(outcome.message)
 	error.name = outcome.name
 	throw error
+}
+
+/** `RepoSession` name for one org's build of one set of source files. */
+export async function isolatedExecuteBundleInstanceName(
+	userId: OwnerId,
+	sourceFiles: Record<string, string>,
+) {
+	const files = Object.keys(sourceFiles)
+		.sort()
+		.map((path) => [path, sourceFiles[path]])
+	return `isolated-execute-bundle-${userId}-${await sha256Hex(JSON.stringify(files))}`
 }
 
 /** The isolate side of {@link buildExecuteModuleBundle}. Runs in `RepoSession`. */
@@ -151,8 +177,9 @@ async function buildAdHocExecuteBundle(
 		baseUrl: input.baseUrl,
 		userId: input.userId,
 		sourceFiles: input.sourceFiles,
-		entryPoint: 'entry.ts',
+		entryPoint: executeModuleEntryFile,
 		reuseCachedBundle: true,
 		bundleContext: 'ad-hoc-execute',
+		attachPublishedArtifacts: true,
 	})
 }

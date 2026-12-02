@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { rhinoPersonalUse } from '../../packages/worker/start/brand/rhino-personal.ts'
 import { seedStableUserIdFromEmail } from '../../tools/seed-sql.ts'
 import { executeE2eD1Command } from '../d1-utils.ts'
 import {
@@ -31,6 +32,10 @@ test('owner moves a paid monthly Pro plan from a personal org to a Free work org
 	seedE2eUser,
 	login,
 }) => {
+	test.skip(
+		rhinoPersonalUse,
+		'Rhino personal-use mode has no purchasable Stripe checkout',
+	)
 	test.skip(
 		Boolean(process.env.PLAYWRIGHT_BASE_URL),
 		'Requires the isolated E2E Stripe simulator',

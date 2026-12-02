@@ -67,34 +67,42 @@ Usage:
   kody git-credential <get|store|erase>
   kody whoami [--org <slug>] [--target prod|mock] [--mcp-url <url>] [--token <token>] [--api-url <url>] [--json]
   kody search [query] [--org <slug>] [--entity <ref>] [--domain <id>] [--limit <n>] [--target prod|mock] [--token <token>] [--api-url <url>] [--json]
-  kody api <operationId> [--org <slug>] [--params <json>] [--token <token>] [--api-url <url>] [--json]
+  kody api <operationId> [--org <slug>] [--params <json> | --params-file <path|->] [--token <token>] [--api-url <url>] [--json]
   kody secret get <name>… [--format raw|env|json] [--reveal] [--org <slug>] [--token <token>] [--api-url <url>]
   kody run --secret <name>[=ENV_NAME]… [--org <slug>] [--token <token>] [--api-url <url>] -- <command> [args…]
-  kody package publish [<@owner/leaf|package_id>] [--build local|context] [--context <name|cloud>] [--org <slug>] [--params <json>] [--token <token>] [--api-url <url>] [--json]
+  kody package publish [<@owner/leaf|package_id>] [--build local|context] [--context <name|cloud>] [--org <slug>] [--params <json> | --params-file <path|->] [--token <token>] [--api-url <url>] [--json]
   kody package collaborators <package> [--org <slug>] [--json] [--token <token>] [--api-url <url>]
   kody package grant <package> (--team <slug> | --user <username>) [--preset read|use|contribute|manage] [--allow-changes-despite-unmappable-credentials | --disallow-changes-despite-unmappable-credentials] [--org <slug>] [--json]
   kody package revoke <package> (--team <slug> | --user <username> | --grant <grant_id>) [--org <slug>] [--json]
-  kody execute [--org <slug>] [--invoke <ref> | --code <esm> | --file <path>] [--params <json>] [--conversation-id <id>] [--json]
+  kody execute [--org <slug>] [--invoke <ref> | --code <esm> | --file <path>] [--params <json> | --params-file <path|->] [--conversation-id <id>] [--json]
   kody context register --name <name> [--org <slug>] | kody context list [--json]
   kody context revoke <name|ec id> | kody context delete <name|ec id> [--org <slug>] [--json]
   kody context cancel-run <name|ec id> <run id> [--org <slug>] [--json]
   kody context policy [show] | allow <path> [--mode ro|rw] | remove <path> [--json]
+  kody context capability [list] | add command|lan <file.json> | remove command|lan <name> [--json]
   kody context grant [show] | allow <path> [--mode ro|rw] | remove <path> | lan on|off [--context <name|ec id>] [--json]
   kody chain show | add <name> | remove <name> [--org <slug>] [--json]
   kody connect --name <name> [--org <slug>] [--no-install] [--key-storage keyring|file] [--yes]
-  kody daemon [--context <ec id>] [--max-concurrent <n>]
-  kody daemon install [--context <ec id>] [--max-concurrent <n>] [--key-storage keyring|file] [--yes]
+  kody daemon [--context <ec id>]
+  kody daemon install [--context <ec id>] [--key-storage keyring|file] [--yes]
   kody daemon status [--context <ec id>] [--json] | logs [--lines <n>] [--follow] | restart | start | stop
+  kody daemon health [--context <ec id>] [--max-age <seconds>] [--json]
   kody daemon uninstall [--context <ec id>] [--unregister | --no-unregister]
   kody daemon auto-update [on | off | status] [--json]
   kody update
-               [--credential <key=name>]… [--context <id|name>] [--fallback chain] [--requires fs,lan] [--chain <a,b,cloud>] [--target prod|mock] [--token <token>] [--api-url <url>] [--local] [--allow-private-network]
+               [--credential <key=id:credential-id>]… [--context <id|name>] [--fallback chain] [--requires fs,lan] [--chain <a,b,cloud>] [--target prod|mock] [--token <token>] [--api-url <url>] [--local] [--allow-private-network]
   kody dev [serve] [--org <slug>] [--target prod|mock] [--reset-storage] [--host <addr>] [--expose-prod] [--port <n>] [--app-base-path <path>] [--allow-private-network] [--no-live-reload] [--run-jobs] [--simulate-latency] [--cold] [--clock <iso|ms>] [--cpu-limit-ms <n>] [--json] [--ready-file <path>]
   kody dev fetch <path> [--method <verb>] [--body <file>] [--target prod|mock] [--json] [--no-attach]
   kody dev job <name> [--target prod|mock] [--dry-run] [--json]
   kody dev webhook <name> --body <file.json> [--target prod|mock] [--dry-run] [--json]
   kody dev emit <event> --body <event.json> [--target prod|mock] [--dry-run] [--json]
-  kody dev check [--target prod|mock] [--offline] [--debug] [--json]
+  kody dev check [--target prod|mock] [--build local] [--offline] [--debug] [--json]
+  kody app check [<package-dir>] [--out <dir>] [--target prod|mock] [--org <slug>] [--json]
+  kody app fetch <@org/app | hosted-url> [path] [--method <verb>] [--header "Name: value"] [--body <text | @file>] [--out <file>] [--synthetic] [--json]
+  kody app list [--org <slug>] [--json]
+  kody app open-link <@org/app | hosted-url> [path] [--json]
+  kody billing checkout-link [--org <slug>] [--interval month|year] [--promo-code <code>] [--json]
+  kody billing manage-link [--org <slug>] [--json]
   kody install [--mcp-url <url>] [--clients <ids>] [--yes] [--project] [--json]
   kody skill install [--project]
 
@@ -162,10 +170,11 @@ ${orgBlock}
 
   auth bootstrap
              Agents on Kody MCP: call the MCP \`api\` tool with operationId
-             \`cliCredentialBootstrap\` and params \`{ lifetime: "short",
-             scopes: [...] }\` (\`execute\` is refused) and run the returned
-             \`cli_command\`
-             (never ask a human to paste a token). Humans: \`kody login\`.
+             \`cliCredentialBootstrap\` with no params (\`execute\` is
+             refused) and run the returned \`cli_command\` (never ask a
+             human to paste a token). \`lifetime: "short"\` has no refresh
+             and expires mid-task in waiting loops such as ship-pr.
+             Humans: \`kody login\`.
              This command redeems a one-shot \`kody_bc_…\` (POST
              /v1/tokens/bootstrap/redeem, no Authorization header).
              Saves the same credential \`kody login\` saves (every scope
@@ -221,6 +230,9 @@ ${orgBlock}
              JSON (same shape as the MCP \`api\` tool). Uses scoped API
              auth only (\`--token\` / ${apiTokenEnvVar} / stored bootstrap).
              Prints JSON. Example: \`kody api usageGet --params '{}'\`.
+             Large params: \`--params-file patch.json\`, or pipe them with
+             \`--params -\` (\`--params-file -\` also reads stdin). Params
+             must be one JSON object.
              Credential fill placement via \`secretSet\` /
              \`credentialUpdate\` params, e.g. \`placement:{"headers":true}\`
              (new secrets default headers-only when omitted). The gateway
@@ -236,17 +248,22 @@ ${orgBlock}
              auth as \`kody api\`). Optional positional is a \`package_id\`, or a
              name (\`@owner/leaf\` or bare leaf) resolved to its package_id
              via \`packageList\` in the current org. Extra fields
-             via \`--params\` JSON (e.g. \`allow_force\`). Prints the API JSON
-             body. Exit 0 for \`published\`, \`already_published\` (including
-             when \`artifacts_rebuilt\` is true), and \`dispatched\` (poll
-             \`workflowRunList({ workflow_id })\`). Exit 1 for refusal/rejection
+             via \`--params\` JSON (e.g. \`allow_force\`). Publish always runs
+             as a durable workflow: the CLI follows it, prints each phase
+             to stderr, then prints the stored result JSON. Ctrl-C cancels
+             the run. Exit 0 for \`published\` and \`already_published\`
+             (including when \`artifacts_rebuilt\` is true). Exit 1 for a
+             run that failed, and for refusal/rejection
              statuses (\`checks_failed\`, \`locked\`, \`approval_required\`,
              \`not_fast_forward\`) — the API \`message\` (or a checks summary)
-             goes to stderr, like npm. Auth / permission / network failures
+             goes to stderr, like npm. Exit 1 for \`held_for_approval\` too:
+             the commit is built but not live until the owner approves its
+             new capabilities at \`approval_url\` (also printed to stderr);
+             \`serving_commit\` is what still runs. Auth / permission / network failures
              also exit 1; with \`--json\`, stdout also gets
              \`{ error, message, sent }\` where \`sent\` is \`false\` (connect
              phase — request not sent) or \`"unknown"\` (may have reached the
-             server — prefer \`kody api workflowRunList\` with \`workflow_id\`
+             server — prefer \`kody api packageRunResult\` with \`workflow_id\`
              when known before retrying).
              Re-publishing the same commit is safe: an active durable run is
              deduped; a finished publish returns \`already_published\`.
@@ -281,7 +298,7 @@ ${orgBlock}
              \`--org\` / ${orgEnvVar} as \`?org=\` on API calls.
 
   --local    Run the execute module on this machine (workerd, Linux/macOS/Windows).
-             Requires Node.js 22 or newer. \`--file\` entries are bundled
+             Requires Node.js 22.19 or newer. \`--file\` entries are bundled
              (relative imports and npm packages; \`kody:*\` stays external)
              before workerd loads them — same shape as hosted execute /
              publish. Unresolvable imports fail with a clear bundle error.
@@ -298,10 +315,10 @@ ${orgBlock}
              whole-module cloud kody.execute defer). Fails clearly when that
              package-graph API is unavailable. Cloud token execute (no
              --local) uses CapabilityProxy → kody.execute for every module.
-             Package-scoped \`secretSet\` / \`secretSetMany\` / \`secretDelete\`
-             are unavailable locally (no package secret authority; do not
-             trust a client package id) — use hosted package execute or
-             \`/connect/secret-set\` / Open API with a user scope.
+             Package-scoped \`secretSet\` needs \`package_id\` locally (Kody
+             checks the package is in your org and that you may create
+             secrets there). \`secretSetMany\` / \`secretDelete\` with scope
+             package stay unavailable locally (no package secret authority).
 
   --context <id|name>
              Run on one execution context (no fallback unless
@@ -311,17 +328,16 @@ ${orgBlock}
              Skip targets that lack local files (fs) or the local network
              (lan); Kody cloud never satisfies either.
   --chain <a,b,cloud>
-             This run's own ordered chain (up to 3 contexts, \`cloud\` only
+             This run's own ordered chain (up to 8 contexts, \`cloud\` only
              last), replacing your default chain. Skipped entries are listed
              with a reason when nothing qualifies.
              Automations set theirs with
              \`kody api automationExecutionSet --params '{"kind":"job","jobId":"…","execution":{"context":"laptop"}}'\`
              (read with \`automationExecutionGet\`).
-  --credential <key=name>
-             ADR 0068 call map: pick which credential each \`credential(key)\`
+  --credential <key=id:credential-id>
+             Pick which credential each \`credential(key)\`
              / \`credentials(key)\` call gets. Repeatable.
-             \`--credential github=work\`, \`--credential x=org:work\`
-             (or \`personal:name\`), \`--credential github=\` for none on
+             Use an id from \`credentialList\`, or \`--credential github=\` for none on
              purpose. With \`--local\`, sent as CapabilityProxy top-level
              \`credentials\` (code never sets the map) after a
              \`credentialClientCheck\` preflight. With a \`kody login\` MCP
@@ -356,12 +372,15 @@ ${orgBlock}
              before the command.
 
   --app-base-path <path>
-             With \`kody dev\`, public mount path the Node proxy strips
-             before workerd (also \`packageContext.appBasePath\`; the
-             \`--ready-file\` JSON reports the same value as \`basePath\`).
-             Default is empty (serve at \`/\`). Use
-             \`--app-base-path /<package-name>\` to match the
-             hosted app mount while iterating locally.
+             With \`kody dev\`, serve the old path address instead of the
+             app's own origin. By default the app is at the root of
+             \`http://<package-name>--<scope>.localhost:<port>/\` with an
+             empty \`packageContext.appBasePath\`. With
+             \`--app-base-path /<package-name>\` it is under that path on
+             \`http://<scope>.localhost:<port>\`, like the hosted path
+             address (the \`--ready-file\` JSON reports it as
+             \`basePath\`). With \`--target mock\` that is the only path
+             accepted.
 
   --host <addr>
              With \`kody dev serve\`, the address the dev server listens on
@@ -429,7 +448,10 @@ ${orgBlock}
              when a bundle input is gitignored / untracked-ignored, since
              publish builds the git snapshot), then runs the server publish
              checks on the same tree (\`packageCheck\`, the checks publish
-             runs, credential stamp gate included) with your login. Without
+             runs, credential stamp gate included) with your login. The
+             tree is uploaded once and checked in a durable run: phase and
+             artifact chunk progress prints to stderr, and Ctrl-C cancels
+             the run. Without
              \`--offline\`, a passing check means publish will not refuse it;
              \`--offline\` skips the server checks (a WARN says so) and that
              guarantee does not apply. \`--debug\` prints the publish checks
@@ -453,6 +475,56 @@ ${orgBlock}
              the handlers. Unmocked requests fail closed with a
              ready-to-paste MSW handler stub pointing at
              \`.kody/mocks.ts\`. Share previews are out of scope.
+
+  kody app check
+             Optional quality check for a package app. Starts the
+             \`kody dev\` preview, renders it in Chromium at desktop and
+             mobile sizes in light and dark, and runs axe-core and
+             Lighthouse. Writes \`app-check.md\` (short summary for agents)
+             and \`app-check.json\` (full results) to
+             \`<package>/.kody/app-check/\` (or \`--out <dir>\`). Pass or fail
+             is in the report; the command exits non-zero only when the
+             preview or browser cannot start. The first run installs
+             Playwright, axe-core, Lighthouse, and Chromium into the Kody
+             cache (\`KODY_CACHE_DIR\`) and reuses them after that. Run it
+             during development and fix what it shows.
+
+  kody app fetch
+             Call a hosted package app you can run, as you: one HTTP request
+             through the Kody API (\`appFetch\`), answered with the app's
+             status and body. Name the app as \`@org/app\` or by its hosted
+             URL; apps shared with you from other orgs work too. This is a
+             real visit with real side effects. Your token goes to the Kody
+             API only, never to the app's hosted URL. If the app needs your
+             one-time confirmation, the error gives the link to open. The
+             body prints to stdout (up to 102400 bytes); \`--out <file>\`
+             writes up to 10 MB to a file.
+
+  kody app list
+             List the package apps you can run, across your orgs and apps
+             shared with you. \`--org <slug>\` lists one org only.
+
+  kody app open-link
+             Print a one-time link that opens a hosted package app in a
+             browser as you (\`appOpenLink\`), for an agent that needs the
+             app in its own browser. The link works once, within 5 minutes,
+             and signs that browser in to that one app for 60 minutes with
+             the same access as \`kody app fetch\`. It is not a Kody
+             sign-in, and your token never goes to the app's hosted URL.
+
+  kody billing checkout-link
+             Print a kody.codes link that starts Pro checkout for an org
+             (\`billingCheckoutLink\`). Whoever opens it signs in, needs to
+             be an owner or billing admin, and pays on Stripe; a running sale
+             price is applied for people who qualify. Prints the reason and
+             exits 1 when checkout does not apply. \`--promo-code <code>\` is
+             optional: a sale code picks its own billing interval, and a code
+             that cannot be used is left out.
+
+  kody billing manage-link
+             Print the link to an org's billing page (\`billingManageLink\`),
+             where a person changes or cancels a paid plan or switches from
+             an older plan to current Pro. No checkout, no promo.
 
 Environment:
   KODY_MCP_URL        Override the default MCP URL (${defaultMcpUrl})

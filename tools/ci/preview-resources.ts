@@ -23,6 +23,9 @@ import {
 	ensureCloudflareQueue,
 	ensureD1Database,
 	ensureR2Bucket,
+	ensureR2BucketLifecycle,
+	packageRunStagingLifecyclePolicy,
+	packageWasmStagingLifecyclePolicy,
 	fail,
 	isWranglerNotFoundOutput,
 	listD1Databases,
@@ -39,6 +42,10 @@ import {
 	deleteVectorizeIndex,
 	ensureVectorizeIndex,
 } from './vectorize-resources.ts'
+import {
+	applyVectorIndexLayout,
+	splitVectorIndexCount,
+} from './vectorize-split-config.ts'
 
 type Command = 'ensure' | 'cleanup' | 'reset-d1'
 
@@ -56,8 +63,8 @@ export type PreviewResourceKind =
  * workflow resolves (`kody-pr-<number>` for pull requests, `kody-branch-<slug>`
  * for manual branch previews) plus a lowercase kebab suffix: `-runtime`,
  * `-platform`, `-jobs`, `-highlight`, `-push-queue`, `-api`, `-mock-<service>`, `-db`, `-audit-db`,
- * `-jobs-db`, `-vectors`, `-oauth-kv`, `-bundle-artifacts-kv`, `-community-assets`, `-email-blobs`,
- * `-repo-session-blobs`, `-operator-backups`, and one queue plus dead-letter queue for each origin
+ * `-jobs-db`, `-vectors`, `-vectors-<shard>`, `-oauth-kv`, `-bundle-artifacts-kv`, `-community-assets`, `-email-blobs`,
+ * `-repo-session-blobs`, `-operator-backups`, `-recap-archive`, and one queue plus dead-letter queue for each origin
  * producer preview provisions (`tools/ci/preview-queue-plan.ts`;
  * `truncateWithSuffix` may shorten the base but keeps this shape). The
  * Artifacts namespace uses the bare worker name (`kody-pr-<n>` /
@@ -176,6 +183,7 @@ export function buildPreviewResourceNames(workerName: string) {
 	const emailBlobsSuffix = '-email-blobs'
 	const repoSessionBlobsSuffix = '-repo-session-blobs'
 	const operatorBackupsSuffix = '-operator-backups'
+	const recapArchiveSuffix = '-recap-archive'
 	const d1DatabaseName = truncateWithSuffix(workerName, d1Suffix, maxLen)
 	const auditD1DatabaseName = truncateWithSuffix(
 		workerName,
@@ -191,6 +199,15 @@ export function buildPreviewResourceNames(workerName: string) {
 		workerName,
 		vectorizeIndexSuffix,
 		maxLen,
+	)
+	const splitVectorizeIndexNames = Array.from(
+		{ length: splitVectorIndexCount },
+		(_, shard) =>
+			truncateWithSuffix(
+				workerName,
+				`${vectorizeIndexSuffix}-${shard}`,
+				maxLen,
+			),
 	)
 	const oauthKvTitle = truncateWithSuffix(workerName, oauthKvSuffix, maxLen)
 	const bundleArtifactsKvTitle = truncateWithSuffix(
@@ -213,9 +230,19 @@ export function buildPreviewResourceNames(workerName: string) {
 		'-file-blobs',
 		maxLen,
 	)
+	const packageWasmBucketName = truncateWithSuffix(
+		workerName,
+		'-package-wasm',
+		maxLen,
+	)
 	const operatorBackupsBucketName = truncateWithSuffix(
 		workerName,
 		operatorBackupsSuffix,
+		maxLen,
+	)
+	const recapArchiveBucketName = truncateWithSuffix(
+		workerName,
+		recapArchiveSuffix,
 		maxLen,
 	)
 	const communityAssetsBucketName = truncateWithSuffix(
@@ -241,13 +268,20 @@ export function buildPreviewResourceNames(workerName: string) {
 		jobsD1DatabaseName,
 		/** Per-preview `CAPABILITY_VECTOR_INDEX` shared by origin, platform, and runtime. */
 		vectorizeIndexName,
+		/**
+		 * Per-preview `CAPABILITY_VECTOR_INDEX_<shard>` (decision 0047 split).
+		 * Created only when the preview layout is not `single`.
+		 */
+		splitVectorizeIndexNames,
 		oauthKvTitle,
 		bundleArtifactsKvTitle,
 		communityAssetsBucketName,
 		emailBlobsBucketName,
 		repoSessionBlobsBucketName,
 		fileBlobsBucketName,
+		packageWasmBucketName,
 		operatorBackupsBucketName,
+		recapArchiveBucketName,
 		webhookDispatchQueueName,
 		webhookDispatchDeadLetterQueueName,
 		/** Cloudflare Artifacts namespace: bare preview worker name. */
@@ -550,13 +584,16 @@ async function ensurePreviewResources(options: CliOptions) {
 		auditD1DatabaseName,
 		jobsD1DatabaseName,
 		vectorizeIndexName,
+		splitVectorizeIndexNames,
 		oauthKvTitle,
 		bundleArtifactsKvTitle,
 		communityAssetsBucketName,
 		emailBlobsBucketName,
 		repoSessionBlobsBucketName,
 		fileBlobsBucketName,
+		packageWasmBucketName,
 		operatorBackupsBucketName,
+		recapArchiveBucketName,
 		webhookDispatchQueueName,
 		webhookDispatchDeadLetterQueueName,
 		artifactsNamespace,
@@ -604,12 +641,30 @@ async function ensurePreviewResources(options: CliOptions) {
 		name: repoSessionBlobsBucketName,
 		dryRun: options.dryRun,
 	})
+	ensureR2BucketLifecycle({
+		name: repoSessionBlobs.name,
+		policy: packageRunStagingLifecyclePolicy,
+		dryRun: options.dryRun,
+	})
 	const fileBlobs = await ensureR2Bucket({
 		name: fileBlobsBucketName,
 		dryRun: options.dryRun,
 	})
+	const packageWasm = await ensureR2Bucket({
+		name: packageWasmBucketName,
+		dryRun: options.dryRun,
+	})
+	ensureR2BucketLifecycle({
+		name: packageWasm.name,
+		policy: packageWasmStagingLifecyclePolicy,
+		dryRun: options.dryRun,
+	})
 	const operatorBackups = await ensureR2Bucket({
 		name: operatorBackupsBucketName,
+		dryRun: options.dryRun,
+	})
+	const recapArchive = await ensureR2Bucket({
+		name: recapArchiveBucketName,
 		dryRun: options.dryRun,
 	})
 	const communityAssets = await ensureR2Bucket({
@@ -690,6 +745,7 @@ async function ensurePreviewResources(options: CliOptions) {
 		// the origin never needs the full `index.ts` bootstrap. The full entry
 		// is only the fallback for a legacy preview script that still owns
 		// transferred classes (see planOriginPreviewDeploy).
+		// Permanent: stored data or clients from before this change still exist.
 		...(deployPlan.originEntry === 'slim'
 			? { mainEntryPath: defaultProductionEntryPath }
 			: {}),
@@ -703,7 +759,9 @@ async function ensurePreviewResources(options: CliOptions) {
 		emailBlobsBucketName: emailBlobs.name,
 		repoSessionBlobsBucketName: repoSessionBlobs.name,
 		fileBlobsBucketName: fileBlobs.name,
+		packageWasmBucketName: packageWasm.name,
 		operatorBackupsBucketName: operatorBackups.name,
+		recapArchiveBucketName: recapArchive.name,
 		artifactsNamespace,
 		workerVars: {
 			CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID,
@@ -730,6 +788,21 @@ async function ensurePreviewResources(options: CliOptions) {
 	)
 	stripOriginDurableObjectMigrations(generatedConfig, 'preview')
 	setPreviewVectorizeIndexName(generatedConfig, vectorizeIndexName)
+	// PREVIEW_VECTORIZE_LAYOUT comes from the `preview-vectorize-split` label.
+	const vectorLayout = applyVectorIndexLayout({
+		config: generatedConfig,
+		envName: 'preview',
+		layoutOverride: process.env.PREVIEW_VECTORIZE_LAYOUT,
+		splitIndexName: (shard) => {
+			const name = splitVectorizeIndexNames[shard]
+			if (!name)
+				fail(`No preview split Vectorize index name for shard ${shard}.`)
+			return name
+		},
+	})
+	for (const name of vectorLayout.splitIndexNames) {
+		await ensureVectorizeIndex({ ...queueClient, name })
+	}
 	await writeFile(
 		generatedConfigPath,
 		`${JSON.stringify(generatedConfig, null, '\t')}\n`,
@@ -746,6 +819,7 @@ async function ensurePreviewResources(options: CliOptions) {
 	console.log(`audit_d1_database_id=${auditD1.id}`)
 	console.log(`jobs_d1_database_name=${jobsD1DatabaseName}`)
 	console.log(`vectorize_index_name=${vectorizeIndexName}`)
+	console.log(`vectorize_layout=${vectorLayout.layout}`)
 	console.log(`oauth_kv_title=${oauthKv.title}`)
 	console.log(`oauth_kv_id=${oauthKv.id}`)
 	console.log(`bundle_artifacts_kv_title=${bundleArtifactsKv.title}`)
@@ -754,6 +828,7 @@ async function ensurePreviewResources(options: CliOptions) {
 	console.log(`email_blobs_bucket_name=${emailBlobs.name}`)
 	console.log(`repo_session_blobs_bucket_name=${repoSessionBlobs.name}`)
 	console.log(`operator_backups_bucket_name=${operatorBackups.name}`)
+	console.log(`recap_archive_bucket_name=${recapArchive.name}`)
 	console.log(`webhook_dispatch_queue_name=${webhookDispatchQueueName}`)
 	console.log(
 		`webhook_dispatch_dead_letter_queue_name=${webhookDispatchDeadLetterQueueName}`,
@@ -834,13 +909,16 @@ export async function cleanupPreviewResources(options: PreviewCleanupOptions) {
 		auditD1DatabaseName,
 		jobsD1DatabaseName,
 		vectorizeIndexName,
+		splitVectorizeIndexNames,
 		oauthKvTitle,
 		bundleArtifactsKvTitle,
 		communityAssetsBucketName,
 		emailBlobsBucketName,
 		repoSessionBlobsBucketName,
 		fileBlobsBucketName,
+		packageWasmBucketName,
 		operatorBackupsBucketName,
+		recapArchiveBucketName,
 		artifactsNamespace,
 	} = buildPreviewResourceNames(options.workerName)
 	const queuePlan = planPreviewOriginQueues(options.workerName)
@@ -851,13 +929,16 @@ export async function cleanupPreviewResources(options: PreviewCleanupOptions) {
 		[auditD1DatabaseName, 'd1'] as const,
 		[jobsD1DatabaseName, 'd1'] as const,
 		[vectorizeIndexName, 'vectorize'] as const,
+		...splitVectorizeIndexNames.map((name) => [name, 'vectorize'] as const),
 		[oauthKvTitle, 'kv'] as const,
 		[bundleArtifactsKvTitle, 'kv'] as const,
 		[communityAssetsBucketName, 'r2'] as const,
 		[emailBlobsBucketName, 'r2'] as const,
 		[repoSessionBlobsBucketName, 'r2'] as const,
 		[fileBlobsBucketName, 'r2'] as const,
+		[packageWasmBucketName, 'r2'] as const,
 		[operatorBackupsBucketName, 'r2'] as const,
+		[recapArchiveBucketName, 'r2'] as const,
 		...queuePlan.queueNames.map((name) => [name, 'queue'] as const),
 		[artifactsNamespace, 'artifacts'] as const,
 	]) {
@@ -935,7 +1016,9 @@ export async function cleanupPreviewResources(options: PreviewCleanupOptions) {
 		emailBlobsBucketName,
 		repoSessionBlobsBucketName,
 		fileBlobsBucketName,
+		packageWasmBucketName,
 		operatorBackupsBucketName,
+		recapArchiveBucketName,
 	]) {
 		await attempt(`r2 ${name}`, async () => {
 			await deletePreviewR2Bucket({
@@ -970,12 +1053,11 @@ export async function cleanupPreviewResources(options: PreviewCleanupOptions) {
 			})
 		})
 	}
-	await attempt(`vectorize ${vectorizeIndexName}`, async () => {
-		await deletePreviewVectorizeIndex({
-			...queueClient,
-			name: vectorizeIndexName,
+	for (const name of [vectorizeIndexName, ...splitVectorizeIndexNames]) {
+		await attempt(`vectorize ${name}`, async () => {
+			await deletePreviewVectorizeIndex({ ...queueClient, name })
 		})
-	})
+	}
 	await attempt(`artifacts ${artifactsNamespace}`, async () => {
 		await deletePreviewArtifactsNamespace({
 			namespace: artifactsNamespace,

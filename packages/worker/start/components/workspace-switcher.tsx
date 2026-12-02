@@ -1,7 +1,7 @@
 /** @jsxImportSource @emotion/react */
-import { useEffect, useRef } from 'react'
-import { Menu } from '@base-ui/react/menu'
-import { useLocation } from '@tanstack/react-router'
+import { useCallback, useRef } from 'react'
+import { Menu, MenuTrigger, type MenuActions } from './menu.tsx'
+import { useCloseOnNavigation } from './close-on-navigation.ts'
 import { workspaceSwitchHref } from '#client/routes/account-rail.ts'
 import {
 	SwitcherPopup,
@@ -22,7 +22,12 @@ import {
 	type OrgSwitcherEntry,
 } from '#universal/org-pages.ts'
 import { routes } from '#universal/routes.ts'
-import { colors, transitions, typography } from '#universal/styles/tokens.ts'
+import {
+	colors,
+	transitions,
+	typography,
+	spacing,
+} from '#universal/styles/tokens.ts'
 import { hoverMq } from '#universal/styles/style-primitives.ts'
 import { UserAvatar } from './user-avatar.tsx'
 
@@ -61,7 +66,7 @@ function triggerTestId(placement: WorkspaceSwitcherPlacement) {
  * keeps the current page when the target org can open it, otherwise opens
  * that org's workspace home.
  */
-export function workspaceSwitcherRows(data: WorkspaceSwitcherData) {
+function workspaceSwitcherRows(data: WorkspaceSwitcherData) {
 	const viewer = { displayName: data.displayName, avatarUrl: data.avatarUrl }
 	const listed = data.organizations.some((org) => org.slug === data.currentSlug)
 	// Stale session lists can omit the URL org on `/@slug/-/…`. Show a
@@ -146,18 +151,23 @@ export function workspaceSwitcherRows(data: WorkspaceSwitcherData) {
 export function WorkspaceSwitcher(
 	props: WorkspaceSwitcherData & { placement: WorkspaceSwitcherPlacement },
 ) {
-	const menuActions = useRef<Menu.Root.Actions>(null)
-	const href = useLocation({ select: (location) => location.href })
+	const menuActions = useRef<MenuActions>(null)
 	const trigger = useRef<HTMLButtonElement>(null)
-	useEffect(() => menuActions.current?.close(), [href, props.placement])
-	useEffect(() => {
-		const drawer = trigger.current?.closest('details')
+	const closeOnNavigation = useCloseOnNavigation(
+		useCallback(() => menuActions.current?.close(), []),
+	)
+	const triggerRef = useCallback((node: HTMLButtonElement | null) => {
+		trigger.current = node
+		const drawer = node?.closest('details')
 		if (!drawer) return
 		const close = () => {
 			if (!drawer.open) menuActions.current?.close()
 		}
 		drawer.addEventListener('toggle', close)
-		return () => drawer.removeEventListener('toggle', close)
+		return () => {
+			trigger.current = null
+			drawer.removeEventListener('toggle', close)
+		}
 	}, [])
 	const { placement } = props
 	const { current, orgRows, actionRows } = workspaceSwitcherRows(props)
@@ -169,11 +179,11 @@ export function WorkspaceSwitcher(
 		: null
 	const label = identity?.handle ?? `@${props.currentSlug}`
 	return (
-		<div data-account-nav-heading css={headingCss}>
-			<Menu.Root modal={false} actionsRef={menuActions}>
-				<Menu.Trigger
+		<div ref={closeOnNavigation} data-account-nav-heading css={headingCss}>
+			<Menu key={props.placement} actionsRef={menuActions}>
+				<MenuTrigger
 					id={triggerTestId(placement)}
-					ref={trigger}
+					ref={triggerRef}
 					aria-label={`${label}: switch organization`}
 					title={current?.displayName ?? undefined}
 					data-testid={triggerTestId(placement)}
@@ -191,7 +201,7 @@ export function WorkspaceSwitcher(
 					<span data-rail-label aria-hidden="true" css={chevronCss}>
 						{renderIcon('chevron-down', { size: '1rem' })}
 					</span>
-				</Menu.Trigger>
+				</MenuTrigger>
 				<SwitcherPopup
 					testId={`${triggerTestId(placement)}-panel`}
 					label="Switch organization"
@@ -208,15 +218,15 @@ export function WorkspaceSwitcher(
 						</div>
 					) : null}
 				</SwitcherPopup>
-			</Menu.Root>
+			</Menu>
 		</div>
 	)
 }
 
 const headingCss = {
 	display: 'grid',
-	gap: '0.3rem',
-	padding: '0 0 0.6rem',
+	gap: spacing.xs,
+	padding: `0 0 ${spacing.sm}`,
 	margin: 0,
 	minWidth: 0,
 }
@@ -224,11 +234,11 @@ const headingCss = {
 const triggerCss = {
 	display: 'flex',
 	alignItems: 'center',
-	gap: '0.5rem',
+	gap: spacing.sm,
 	width: '100%',
 	minWidth: 0,
 	minHeight: '44px',
-	padding: '0.3rem 0.5rem 0.3rem 0.4rem',
+	padding: `${spacing.xs} ${spacing.sm} ${spacing.xs} ${spacing.sm}`,
 	boxSizing: 'border-box' as const,
 	borderRadius: '12px',
 	border: `1px solid color-mix(in srgb, ${colors.border} 30%, ${colors.surface})`,

@@ -1,4 +1,5 @@
 /** @jsxImportSource @emotion/react */
+import { Button } from '../components/button.tsx'
 import {
 	approvePackagePublish,
 	checkPackagePublishCommit,
@@ -9,7 +10,7 @@ import { buildHumanApprovalErrorAgentPrompt } from '#universal/error-agent-promp
 import { usePackageMutation } from '../package-mutation.ts'
 import { useSubmitterScope } from '../use-submitter-scope.ts'
 import type { CSSObject } from '@emotion/react'
-import { useState, useRef, useEffect, type ReactNode } from 'react'
+import { useState, useRef, type ReactNode } from 'react'
 import { shortCommunityCommit } from '#universal/community-display.ts'
 import { useRouter } from '@tanstack/react-router'
 
@@ -21,16 +22,12 @@ import {
 	MetadataGrid,
 	accountDisclosureCss,
 } from './account-management-components.tsx'
-import { SiteLink } from '../components/site-link.tsx'
-import {
-	getAccentCalloutCss,
-	getGhostButtonCss,
-	getPillButtonCss,
-} from '#universal/styles/style-primitives.ts'
+import { getAccentCalloutCss } from '#universal/styles/style-primitives.ts'
 import { colors, spacing, typography } from '#universal/styles/tokens.ts'
 import type {
 	AccountPackageListingBehindHint,
 	AccountPackageApprovePublishLoaderData,
+	AccountPackagePublishDiffBinary,
 } from '#universal/loader-data.ts'
 import {
 	PublishChecksPanel,
@@ -105,14 +102,7 @@ export function AccountPackageApprovePublishRoute({
 		[message, setMessage] = useState<string | null>(null)
 	const [promotedListing, setPromotedListing] =
 		useState<AccountPackageListingBehindHint | null>(null)
-	const busyRef = useRef(false),
-		mounted = useRef(false)
-	useEffect(() => {
-		mounted.current = true
-		return () => {
-			mounted.current = false
-		}
-	}, [])
+	const busyRef = useRef(false)
 	async function promoteCommit() {
 		if (!payload.pendingCommit || busyRef.current) return
 		await submit(
@@ -147,7 +137,7 @@ export function AccountPackageApprovePublishRoute({
 				)
 		} finally {
 			busyRef.current = false
-			if (mounted.current) setBusy(false)
+			setBusy(false)
 		}
 	}
 	const nothingToPublish =
@@ -240,12 +230,9 @@ export function AccountPackageApprovePublishRoute({
 						<code>{shortCommunityCommit(payload.pendingCommit ?? '')}</code>.
 					</p>
 					{renderListingBehindPrompt({ listing: promotedListing })}
-					<SiteLink
-						href={payload.packageHref}
-						css={getPillButtonCss({ size: 'sm' })}
-					>
+					<Button href={payload.packageHref} variant="primary">
 						Back to package
-					</SiteLink>
+					</Button>
 				</section>
 			) : null}
 			{payload && !promotedListing ? (
@@ -330,23 +317,20 @@ export function AccountPackageApprovePublishRoute({
 						}}
 					>
 						{payload.alreadyPublished || !payload.pendingCommit ? (
-							<SiteLink
+							<Button
 								href={payload.packageHref}
-								css={{
-									...getPillButtonCss({ size: 'sm' }),
-									display: 'inline-flex',
-									textDecoration: 'none',
-								}}
+								variant="primary"
+								css={{ display: 'inline-flex', textDecoration: 'none' }}
 							>
 								Back to package
-							</SiteLink>
+							</Button>
 						) : (
 							<>
-								<button
+								<Button
 									type="button"
 									data-testid="approve-package-publish"
 									disabled={busy || promoteBlocked}
-									css={getPillButtonCss({ size: 'sm' })}
+									variant="primary"
 									onClick={() => void promoteCommit()}
 								>
 									{busy
@@ -356,29 +340,23 @@ export function AccountPackageApprovePublishRoute({
 										: payload.package.lockedAt
 											? 'Promote this commit'
 											: 'Publish HEAD'}
-								</button>
-								<SiteLink
+								</Button>
+								<Button
 									href={payload.packageHref}
-									css={{
-										...getGhostButtonCss({ size: 'sm' }),
-										display: 'inline-flex',
-										textDecoration: 'none',
-									}}
+									variant="secondary"
+									css={{ display: 'inline-flex', textDecoration: 'none' }}
 								>
 									Cancel
-								</SiteLink>
+								</Button>
 							</>
 						)}
-						<SiteLink
+						<Button
 							href={payload.filesHref}
-							css={{
-								...getGhostButtonCss({ size: 'sm' }),
-								display: 'inline-flex',
-								textDecoration: 'none',
-							}}
+							variant="secondary"
+							css={{ display: 'inline-flex', textDecoration: 'none' }}
 						>
 							Browse published files
-						</SiteLink>
+						</Button>
 					</div>
 					<section
 						data-testid="package-publish-diff"
@@ -415,7 +393,9 @@ export function AccountPackageApprovePublishRoute({
 									<span css={diffStatusCss}>{file.status}</span>
 									<code>{file.path}</code>
 								</summary>
-								{file.patch ? (
+								{file.binary ? (
+									<PublishDiffBinaryChange binary={file.binary} />
+								) : file.patch ? (
 									<pre css={diffPatchCss}>{file.patch}</pre>
 								) : (
 									<p css={{ margin: 0, color: colors.textMuted }}>
@@ -429,6 +409,55 @@ export function AccountPackageApprovePublishRoute({
 			) : null}
 		</AccountManagementShell>
 	)
+}
+
+function shortBinaryHash(binary: AccountPackagePublishDiffBinary | null) {
+	return binary ? binary.sha256.slice(0, 12) : 'none'
+}
+
+function PublishDiffBinaryChange({
+	binary,
+}: {
+	binary: NonNullable<
+		AccountPackageApprovePublishLoaderData['diff']['files'][number]['binary']
+	>
+}) {
+	const current = binary.after ?? binary.before
+	const wasm = binary.after?.wasm ?? null
+	return (
+		<div data-testid="package-publish-diff-binary" css={diffBinaryCss}>
+			<p css={{ margin: 0 }}>
+				Binary changed (<code>{shortBinaryHash(binary.before)}</code> to{' '}
+				<code>{shortBinaryHash(binary.after)}</code>)
+				{current ? `, ${current.byteSize.toLocaleString()} bytes` : ''}
+			</p>
+			{binary.after ? (
+				<p css={{ margin: 0, color: colors.textMuted }}>
+					SHA-256 <code>{binary.after.sha256}</code>
+				</p>
+			) : null}
+			{wasm ? (
+				<p css={{ margin: 0, color: colors.textMuted }}>
+					WebAssembly imports:{' '}
+					{wasm.imports.length > 0 ? wasm.imports.join(', ') : 'none'}. Exports:{' '}
+					{wasm.exports.length > 0 ? wasm.exports.join(', ') : 'none'}.
+				</p>
+			) : null}
+		</div>
+	)
+}
+
+const diffBinaryCss: CSSObject = {
+	display: 'grid',
+	gap: spacing.xs,
+	padding: spacing.sm,
+	borderTop: `1px solid ${colors.border}`,
+	fontSize: typography.fontSize.sm,
+	color: colors.text,
+	'& code': {
+		font: `500 0.8rem/1.3 ${typography.fontFamilyMono}`,
+		wordBreak: 'break-all' as const,
+	},
 }
 
 const diffFileCss: CSSObject = {

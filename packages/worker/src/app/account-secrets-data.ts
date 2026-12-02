@@ -1,3 +1,4 @@
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
 import type { OwnerId } from '@kody-internal/shared/owner-person-ids.ts'
 import { ownerIdFromCaller } from '#worker/request-context/owner-id.ts'
 import {
@@ -15,7 +16,7 @@ import {
 	resolveSecret,
 } from '#mcp/secrets/service.ts'
 import type { SecretScope } from '#mcp/secrets/types.ts'
-import type { RejectedApprovalHost } from '#mcp/secrets/approval-host-shape.ts'
+import type { RejectedApprovalHost } from '#universal/approval-host-shape.ts'
 import { classifyBulkApprovalHosts } from '#mcp/secrets/host-approval.ts'
 import { normalizeBulkPackageSecretApprovalNames } from '#mcp/secrets/package-approval-url.ts'
 import { listSavedPackagesByUserId } from '#worker/package-registry/repo.ts'
@@ -185,6 +186,7 @@ export async function loadAccountSecretsSelection(input: {
 				savedPackageIds: new Set(savedPackages.map((entry) => entry.id)),
 			})
 		} catch (error) {
+			reportHandledError('load-account-secrets-approval-request-read', error)
 			approvalError =
 				error instanceof Error
 					? error.message

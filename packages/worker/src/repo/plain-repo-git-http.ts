@@ -1,3 +1,10 @@
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
+import { ownerIdFromStored } from '@kody-internal/shared/owner-person-ids.ts'
+import {
+	enforceWalletGuard,
+	isWalletGuardLimitError,
+	walletGuardRateLimitedResponse,
+} from '#worker/wallet-guard/enforce.ts'
 import {
 	buildAuthenticatedArtifactsRemote,
 	parseArtifactTokenSecret,
@@ -40,6 +47,10 @@ import {
 	repoPushQueueUpstreamHeader,
 	repoPushQueueV1Path,
 } from '@kody-internal/shared/repo-push-queue-protocol.ts'
+import {
+	outboundTimeoutMs,
+	withDeadline,
+} from '@kody-internal/shared/with-deadline.ts'
 
 const gitUploadPackService = 'git-upload-pack'
 const gitReceivePackService = 'git-receive-pack'
@@ -324,7 +335,10 @@ async function resolvePlainRepoGitTarget(input: {
 
 	let info: Awaited<ReturnType<typeof repo.info>>
 	try {
-		info = await repo.info()
+		info = await withDeadline(
+			{ label: 'artifacts.info', timeoutMs: outboundTimeoutMs.artifacts },
+			() => repo.info(),
+		)
 	} catch {
 		return {
 			kind: 'unavailable',
@@ -541,14 +555,20 @@ async function proxyReceivePackViaQueue(input: {
 	)
 	let queued: Response
 	try {
-		queued = await input.pushQueue.fetch(
-			`https://push-queue.internal${repoPushQueueV1Path}`,
-			{
-				method: 'POST',
-				headers,
-				body: input.request.body,
-				duplex: 'half',
-			} as RequestInit,
+		// The push queue holds the push for its queue budget plus the upstream
+		// response grace, and the client uploads the pack meanwhile.
+		queued = await withDeadline(
+			{ label: 'repo_push_queue.handoff', timeoutMs: outboundTimeoutMs.git },
+			() =>
+				input.pushQueue.fetch(
+					`https://push-queue.internal${repoPushQueueV1Path}`,
+					{
+						method: 'POST',
+						headers,
+						body: input.request.body,
+						duplex: 'half',
+					} as RequestInit,
+				),
 		)
 	} catch (error) {
 		console.warn('repo-push-queue-handoff-failed', {
@@ -776,8 +796,28 @@ export async function handlePlainRepoGitHttpRequest(
 		return serviceUnavailableResponse(resolved.message)
 	}
 
+	// The Artifacts token names no person, so this counts against the org.
+	// Artifacts is what validates the token, so the request is only counted
+	// once Artifacts accepted it: a forged token cannot spend the org's
+	// allowance.
+	const gitGuard = {
+		env,
+		ownerId: ownerIdFromStored(resolved.target.ownerId),
+		email: null,
+		actorUserId: null,
+		guard: 'git',
+	} as const
 	try {
-		return await proxyArtifactsGitRequest({
+		await enforceWalletGuard({ ...gitGuard, mode: 'check' })
+	} catch (error) {
+		if (isWalletGuardLimitError(error)) {
+			return walletGuardRateLimitedResponse(error)
+		}
+		throw error
+	}
+
+	try {
+		const response = await proxyArtifactsGitRequest({
 			env,
 			target: resolved.target,
 			parsed,
@@ -786,7 +826,12 @@ export async function handlePlainRepoGitHttpRequest(
 			service:
 				parsed.kind === 'info-refs' ? url.searchParams.get('service') : null,
 		})
-	} catch {
+		if (response.ok) {
+			await enforceWalletGuard({ ...gitGuard, mode: 'record' })
+		}
+		return response
+	} catch (error) {
+		reportHandledError('handle-plain-repo-git-http-request-proxy', error)
 		return serviceUnavailableResponse(
 			'Failed to proxy git traffic to the artifact repository.',
 		)

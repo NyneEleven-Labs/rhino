@@ -20,6 +20,10 @@ import {
 	runRecordLogSchema,
 	runRecordSchema,
 } from './shared.ts'
+import {
+	outboundTimeoutMs,
+	withDeadline,
+} from '@kody-internal/shared/with-deadline.ts'
 
 const inputSchema = z.object({
 	run_id: z
@@ -45,6 +49,7 @@ export const runGetCapability = defineDomainCapability(
 	capabilityDomainNames.runs,
 	{
 		name: 'runGet',
+		walletGuard: 'run_read',
 		contextRuns: 'allow',
 		orgPermission: 'job:read',
 		description:
@@ -72,11 +77,18 @@ export const runGetCapability = defineDomainCapability(
 			requireMcpUser(ctx.callerContext)
 			const request = ctx.callerContext.request
 			const result =
-				(await getRunRecord({
-					env: ctx.env,
-					userId: ownerIdFromCaller(ctx.callerContext),
-					runId: args.run_id,
-				})) ??
+				(await withDeadline(
+					{
+						label: 'run_log.get_run',
+						timeoutMs: outboundTimeoutMs.durableObject,
+					},
+					() =>
+						getRunRecord({
+							env: ctx.env,
+							userId: ownerIdFromCaller(ctx.callerContext),
+							runId: args.run_id,
+						}),
+				)) ??
 				(request?.actor
 					? await findStartedContextRun(ctx.env, {
 							orgId: request.org.id,

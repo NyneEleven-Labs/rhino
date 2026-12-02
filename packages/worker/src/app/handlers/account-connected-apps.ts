@@ -1,3 +1,4 @@
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
 import type { readAuthenticatedAppUser } from '#app/authenticated-user.ts'
 import { operationResult } from '#app/operation-result.ts'
 import {
@@ -17,6 +18,7 @@ import {
 	visitorNeedKeysOfScopes,
 } from '#app/package-app-oauth-scopes.ts'
 import { resolvePackageAppOrgOwnerByHandle } from '#app/package-app-owner.ts'
+import { listPackageAppRunApprovals } from '#app/package-app-run-consent.ts'
 import { deleteMcpEventSubscriptionsForOauthClient } from '#mcp/events/subscriptions-repo.ts'
 import { getSecretContextForAccountSecret } from '#app/account-secrets-data.ts'
 import { deleteSecret } from '#mcp/secrets/service.ts'
@@ -28,7 +30,7 @@ import type {
 import {
 	auditDatabaseFromEnv,
 	getRequestIp,
-	logAuditEvent,
+	deferAuditEvent,
 } from '#worker/audit-log.ts'
 import {
 	loadInboundMcpConnectionState,
@@ -46,7 +48,7 @@ import {
 } from '#worker/package-invocations/module-artifacts.ts'
 import { getPackageNameLeaf } from '#worker/package-registry/package-name.ts'
 import { getEntitySourceById } from '#worker/repo/entity-sources.ts'
-import { mapWithConcurrency } from '#worker/webhooks/delivery-outcomes.ts'
+import { mapWithConcurrency } from '#worker/concurrency.ts'
 import {
 	personalOrgId,
 	type PersonId,
@@ -80,19 +82,23 @@ export async function loadAccountConnectedAppsData(input: {
 	user: ConnectedAppsUser
 }): Promise<AccountConnectedAppsLoaderData> {
 	const personId = input.user.mcpUser.userId
-	const [grants, agentState] = await Promise.all([
+	const [grants, runApprovals, agentState] = await Promise.all([
 		listLivePackageAppOauthGrantsForPerson({ db: input.env.APP_DB, personId }),
+		listPackageAppRunApprovals(input.env.APP_DB, personId),
 		resolveOAuthHelpers<OAuthGrantListHelpers>(input.env)
 			.then((helpers) =>
 				loadInboundMcpConnectionState(helpers, personalOrgId(personId), {
 					env: input.env,
 				}),
 			)
-			.catch((): InboundMcpConnectionState => ({
-				uniqueClientCount: 0,
-				agents: [],
-				listingFailed: true,
-			})),
+			.catch((error: unknown): InboundMcpConnectionState => {
+				reportHandledError('load-account-connected-apps-agent-state', error)
+				return {
+					uniqueClientCount: 0,
+					agents: [],
+					listingFailed: true,
+				}
+			}),
 	])
 	const orgsByHandle = new Map<
 		string,
@@ -121,6 +127,14 @@ export async function loadAccountConnectedAppsData(input: {
 	return {
 		ok: true,
 		apps,
+		runApprovals: runApprovals.map(
+			({ packageId, name, publisher, publisherName }) => ({
+				packageId,
+				appName: getPackageNameLeaf(name),
+				publisher,
+				publisherName,
+			}),
+		),
 		agents: agentState.agents.map((agent) => ({
 			clientId: agent.clientId,
 			label: agent.label,
@@ -195,7 +209,8 @@ async function describeAppGrant(
 				}
 			}
 		}
-	} catch {
+	} catch (error) {
+		reportHandledError('describe-app-grant-package-read', error)
 		// The grant still lists (and can be revoked) when the app is gone.
 	}
 	const orderedScopes = [...grant.scopes].sort()
@@ -409,7 +424,7 @@ export async function revokeAccountConnectedApp({
 			}),
 		)
 	}
-	void logAuditEvent({
+	deferAuditEvent({
 		db: auditDatabaseFromEnv(env),
 		category: 'oauth',
 		action: 'package_app_grant_revoke',
@@ -490,7 +505,7 @@ export async function revokeAccountConnectedAppScope({
 			)
 		}
 	}
-	void logAuditEvent({
+	deferAuditEvent({
 		db: auditDatabaseFromEnv(env),
 		category: 'oauth',
 		action: 'package_app_grant_scope_revoke',
@@ -601,7 +616,7 @@ export async function revokeAccountConnectedAppAgent({
 			404,
 		)
 	}
-	void logAuditEvent({
+	deferAuditEvent({
 		db: auditDatabaseFromEnv(env),
 		category: 'oauth',
 		action: 'mcp_inbound_grant_revoke',

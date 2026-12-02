@@ -1,9 +1,16 @@
 import { DatabaseSync } from 'node:sqlite'
-import { ownerIdFromStored } from '@kody-internal/shared/owner-person-ids.ts'
+import {
+	ownerIdFromStored,
+	personIdFromStored,
+} from '@kody-internal/shared/owner-person-ids.ts'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { applyAllMigrations } from '#worker/test-support/apply-all-migrations.ts'
 import { createD1FromSqlite } from '#worker/test-support/create-d1-from-sqlite.ts'
 import { updateEntitySource } from '#worker/repo/entity-sources.ts'
+import {
+	PackageServingUpdateQueue,
+	type PackageServingUpdate,
+} from '#worker/repo/package-serving-update.ts'
 import { resolveInternetVisibleApprovedCommit } from '#app/package-app-internet-visible.ts'
 import type { SavedPackageRecord } from '#worker/package-registry/types.ts'
 import { approvedCommitCache } from './approved-commit-cache.ts'
@@ -13,10 +20,51 @@ import {
 } from './capability-set.ts'
 import { insertPackageCapabilityApproval } from './capability-approvals-repo.ts'
 import { emptyDependencySnapshot } from './dependency-snapshot.ts'
-import { advanceServingCommit } from './serving-commit-advance.ts'
+import {
+	heldForApprovalFromSource,
+	listHeldForApprovalPackages,
+	loadHeldForApproval,
+} from './held-for-approval.ts'
+import { approvePackageCapabilitySet } from './capability-approval-service.ts'
+import {
+	advanceServingCommit,
+	releaseHeldServingCommit,
+} from './serving-commit-advance.ts'
+
+const projection = vi.hoisted(() => ({
+	refreshSavedPackageProjection: vi.fn(async () => undefined),
+}))
+
+vi.mock('#worker/package-registry/service.ts', () => projection)
+
+const jobs = vi.hoisted(() => ({
+	syncPublishedPackageJobs: vi.fn(async (_input: unknown) => false),
+}))
+
+type JobSyncCall = { commit: string; checkOnly: boolean; actorUserId?: string }
+
+/** The commits the job rows were written for, in order. A check writes none. */
+function jobRowCommits() {
+	return jobs.syncPublishedPackageJobs.mock.calls
+		.map(([call]) => call as JobSyncCall)
+		.filter((call) => !call.checkOnly)
+		.map((call) => call.commit)
+}
+
+vi.mock('#worker/jobs/service.ts', () => jobs)
+
+const ownerNotice = vi.hoisted(() => ({
+	notifyOwnersOfHeldPublish: vi.fn(async (_input: unknown) => ({
+		recipients: 1,
+		delivered: 1,
+	})),
+}))
+
+vi.mock('./held-for-approval-notice.ts', () => ownerNotice)
 
 const compute = vi.hoisted(() => ({
 	entriesByCommit: new Map<string, Array<unknown>>(),
+	onCompute: undefined as undefined | ((commit: string) => Promise<void>),
 }))
 
 vi.mock('./compute-package-capability-set.ts', () => ({
@@ -26,6 +74,7 @@ vi.mock('./compute-package-capability-set.ts', () => ({
 		sourceId: string
 		publishedCommit: string
 	}) => {
+		await compute.onCompute?.(input.publishedCommit)
 		const entries = compute.entriesByCommit.get(input.publishedCommit)
 		if (!entries)
 			throw new Error(`no capability set for ${input.publishedCommit}`)
@@ -43,6 +92,16 @@ vi.mock('./compute-package-capability-set.ts', () => ({
 		}
 	},
 }))
+
+const profileGrants = vi.hoisted(() => ({
+	applyApprovedPackageAppProfileGrants: vi.fn(async () => ({
+		status: 'skipped' as const,
+	})),
+}))
+vi.mock(
+	'#worker/package-runtime/package-app-profile-publish.ts',
+	() => profileGrants,
+)
 
 vi.mock(
 	'#worker/test-support/apply-all-migrations.ts',
@@ -74,7 +133,13 @@ const mailCredential: CapabilitySetEntry = {
 
 beforeEach(() => {
 	compute.entriesByCommit.clear()
+	compute.onCompute = undefined
+	projection.refreshSavedPackageProjection.mockClear()
+	ownerNotice.notifyOwnersOfHeldPublish.mockClear()
+	jobs.syncPublishedPackageJobs.mockReset()
+	jobs.syncPublishedPackageJobs.mockResolvedValue(false)
 	approvedCommitCache.delete(packageId)
+	profileGrants.applyApprovedPackageAppProfileGrants.mockClear()
 	vi.spyOn(console, 'warn').mockImplementation(() => {})
 })
 
@@ -119,10 +184,21 @@ async function setUp(input: { approvedEntries?: Array<CapabilitySetEntry> }) {
 				now,
 			)
 	}
-	const env = { APP_DB: db } as unknown as Env
+	const queue = new PackageServingUpdateQueue()
+	const env = {
+		APP_DB: db,
+		REPO_SESSION: {
+			idFromName: (name: string) => name,
+			get: () => ({
+				updatePackageServing: (update: PackageServingUpdate) =>
+					queue.run(env, update),
+			}),
+		},
+	} as unknown as Env
 	const savedPackage = {
 		id: packageId,
 		userId: ownerId,
+		kodyId: 'site',
 		sourceId,
 		hasApp: true,
 		isInternetVisible: true,
@@ -156,7 +232,40 @@ async function setUp(input: { approvedEntries?: Array<CapabilitySetEntry> }) {
 		sqlite
 			.prepare('SELECT serving_commit FROM entity_sources WHERE id = ?')
 			.get(sourceId)?.['serving_commit']
+	const heldCommit = () =>
+		sqlite
+			.prepare('SELECT held_commit FROM entity_sources WHERE id = ?')
+			.get(sourceId)?.['held_commit']
+	// The owner approves the live capability set from the approval page.
+	const approveLive = async () => {
+		const commit = sqlite
+			.prepare('SELECT published_commit FROM entity_sources WHERE id = ?')
+			.get(sourceId)?.['published_commit']
+		const entries = compute.entriesByCommit.get(String(commit))
+		const capabilitySet = await buildCapabilitySet(
+			(entries ?? []) as Array<CapabilitySetEntry>,
+		)
+		await approvePackageCapabilitySet({
+			env,
+			ownerUserId: ownerId,
+			actorUserId: 'person-owner',
+			savedPackage,
+			requestUrl: 'https://kody.test/',
+			expectedFingerprint: capabilitySet.fingerprint,
+			recordPin: true,
+		})
+	}
+	// Members, the owner and jobs read the serving commit; anonymous
+	// visitors read the approved commit. On an internet-visible app they
+	// must always match.
+	const expectEveryoneOn = async (commit: string) => {
+		expect(servingCommit()).toBe(commit)
+		await expect(publicCommit()).resolves.toBe(commit)
+	}
 	return {
+		heldCommit,
+		approveLive,
+		expectEveryoneOn,
 		db,
 		env,
 		sqlite,
@@ -186,6 +295,12 @@ test('a republish with the same capabilities carries its approval forward with n
 	expect(site.servingCommit()).toBe('commit-b')
 	expect(site.approvalCommits()).toEqual(['commit-a', 'commit-b'])
 	await expect(site.publicCommit()).resolves.toBe('commit-b')
+	// The carried approval re-applies its profile grants to the new commit.
+	expect(
+		profileGrants.applyApprovedPackageAppProfileGrants,
+	).toHaveBeenCalledWith(
+		expect.objectContaining({ orgId: ownerId, packageId, commit: 'commit-b' }),
+	)
 })
 
 test('a narrower republish is carried forward too', async () => {
@@ -200,38 +315,322 @@ test('a narrower republish is carried forward too', async () => {
 		commit: 'commit-b',
 	})
 	await expect(site.publicCommit()).resolves.toBe('commit-b')
+	// Publish already projected commit-b; nothing needs settling.
+	expect(projection.refreshSavedPackageProjection).not.toHaveBeenCalled()
 })
 
-test('a republish that asks for more keeps visitors on the approved version', async () => {
+test('a wider republish holds everyone on the approved version until it is approved', async () => {
 	const site = await setUp({ approvedEntries: [storage] })
 	compute.entriesByCommit.set('commit-b', [storage, mailCredential])
 	await site.publish('commit-b')
 
+	await expect(
+		advanceServingCommit({
+			env: site.env,
+			sourceId,
+			userId: ownerId,
+			commit: 'commit-b',
+		}),
+	).resolves.toBe(false)
+	// Members, the owner and visitors all keep commit-a.
+	await site.expectEveryoneOn('commit-a')
+	expect(site.heldCommit()).toBe('commit-b')
+	expect(site.approvalCommits()).toEqual(['commit-a'])
+	// Jobs, subscriptions and skills settle back to the commit everyone runs.
+	expect(projection.refreshSavedPackageProjection).toHaveBeenCalledTimes(1)
+	expect(projection.refreshSavedPackageProjection).toHaveBeenCalledWith(
+		expect.objectContaining({
+			packageId,
+			sourceId,
+			rebuildArtifacts: false,
+		}),
+	)
+	projection.refreshSavedPackageProjection.mockClear()
+	// Held: the job rows stay on the commit everyone runs.
+	expect(jobRowCommits().every((commit) => commit === 'commit-a')).toBe(true)
+
+	// A rebuild of the held commit keeps holding it without a new check.
+	compute.entriesByCommit.delete('commit-b')
 	await advanceServingCommit({
 		env: site.env,
 		sourceId,
 		userId: ownerId,
 		commit: 'commit-b',
 	})
-	// Members run commit-b; visitors keep commit-a until the owner approves.
-	expect(site.servingCommit()).toBe('commit-b')
-	expect(site.approvalCommits()).toEqual(['commit-a'])
-	await expect(site.publicCommit()).resolves.toBe('commit-a')
+	await site.expectEveryoneOn('commit-a')
 
-	site.sqlite
-		.prepare(
-			`INSERT INTO package_capability_approvals (
-				id, package_id, owner_user_id, published_commit, fingerprint,
-				capability_set_json, dependency_snapshot_json,
-				approved_by_user_id, approved_at, created_at
-			) VALUES ('approval-b', ?, ?, 'commit-b', 'wider', '[]', '{}',
-				'person-owner', '2026-11-14T00:10:00.000Z', '2026-11-14T00:10:00.000Z')`,
-		)
-		.run(packageId, ownerId)
-	await expect(site.publicCommit()).resolves.toBe('commit-b')
+	// Approving releases everyone to commit-b at once, definitions included.
+	compute.entriesByCommit.set('commit-b', [storage, mailCredential])
+	projection.refreshSavedPackageProjection.mockClear()
+	await site.approveLive()
+	await site.expectEveryoneOn('commit-b')
+	expect(site.heldCommit()).toBeNull()
+	expect(projection.refreshSavedPackageProjection).toHaveBeenCalledTimes(1)
+	// Jobs switch with the code, enabled as the approver.
+	expect(jobs.syncPublishedPackageJobs).toHaveBeenLastCalledWith(
+		expect.objectContaining({
+			packageId,
+			sourceId,
+			commit: 'commit-b',
+			checkOnly: false,
+			actorUserId: 'person-owner',
+		}),
+	)
 })
 
-test('a failed capability check advances serving but carries nothing forward', async () => {
+test('a job sync that fails on approval keeps the hold so approving again releases it', async () => {
+	const site = await setUp({ approvedEntries: [storage] })
+	compute.entriesByCommit.set('commit-b', [storage, mailCredential])
+	await site.publish('commit-b')
+	await advanceServingCommit({
+		env: site.env,
+		sourceId,
+		userId: ownerId,
+		commit: 'commit-b',
+	})
+	jobs.syncPublishedPackageJobs.mockRejectedValueOnce(new Error('d1 busy'))
+
+	await expect(site.approveLive()).rejects.toThrow('d1 busy')
+	await site.expectEveryoneOn('commit-a')
+	expect(site.heldCommit()).toBe('commit-b')
+
+	await site.approveLive()
+	await site.expectEveryoneOn('commit-b')
+	expect(site.heldCommit()).toBeNull()
+})
+
+test('a job sync that fails after approval moved the pointer is finished by approving again', async () => {
+	const site = await setUp({ approvedEntries: [storage] })
+	compute.entriesByCommit.set('commit-b', [storage, mailCredential])
+	await site.publish('commit-b')
+	await advanceServingCommit({
+		env: site.env,
+		sourceId,
+		userId: ownerId,
+		commit: 'commit-b',
+	})
+	// The check passes and the pointer moves, then the sync fails.
+	jobs.syncPublishedPackageJobs
+		.mockResolvedValueOnce(false)
+		.mockRejectedValueOnce(new Error('jobs store busy'))
+	await expect(site.approveLive()).rejects.toThrow('jobs store busy')
+	await site.expectEveryoneOn('commit-b')
+	expect(site.heldCommit()).toBeNull()
+	projection.refreshSavedPackageProjection.mockClear()
+
+	// Nothing is held any more. Approving again settles the definitions
+	// (jobs included) of the commit that serves.
+	await site.approveLive()
+	expect(projection.refreshSavedPackageProjection).toHaveBeenCalledWith(
+		expect.objectContaining({ packageId, sourceId, rebuildArtifacts: false }),
+	)
+	await site.expectEveryoneOn('commit-b')
+})
+
+test('a commit that loses the pointer to a newer publish never has job rows written for it', async () => {
+	const site = await setUp({})
+	const started = Promise.withResolvers<void>()
+	const finish = Promise.withResolvers<boolean>()
+	const advance = (commit: string) =>
+		advanceServingCommit({ env: site.env, sourceId, userId: ownerId, commit })
+	// commit-b is being checked when commit-c is published.
+	jobs.syncPublishedPackageJobs.mockImplementationOnce(async () => {
+		started.resolve()
+		return await finish.promise
+	})
+	await site.publish('commit-b')
+	const older = advance('commit-b')
+	await started.promise
+
+	await site.publish('commit-c')
+	const newer = advance('commit-c')
+	await new Promise<void>((resolve) => setImmediate(resolve))
+	// The newer advance waits its turn on the source's queue.
+	expect(jobs.syncPublishedPackageJobs).toHaveBeenCalledTimes(1)
+	expect(site.servingCommit()).toBe('commit-a')
+	finish.resolve(false)
+
+	await expect(older).resolves.toBe(false)
+	// commit-b did not serve: the rows were only brought to what serves,
+	// so a job commit-b removed is never deleted and keeps its enabled state.
+	expect(site.servingCommit()).toBe('commit-a')
+	expect(jobRowCommits()).toEqual(['commit-a'])
+
+	await expect(newer).resolves.toBe(true)
+	expect(site.servingCommit()).toBe('commit-c')
+	expect(jobRowCommits()).toEqual(['commit-a', 'commit-c'])
+})
+
+test('job rows are written for a commit only after it serves', async () => {
+	const site = await setUp({})
+	const servingAtSync: Array<[boolean, unknown]> = []
+	jobs.syncPublishedPackageJobs.mockImplementation(async (input) => {
+		servingAtSync.push([(input as JobSyncCall).checkOnly, site.servingCommit()])
+		return false
+	})
+	await site.publish('commit-b')
+	await advanceServingCommit({
+		env: site.env,
+		sourceId,
+		userId: ownerId,
+		commit: 'commit-b',
+	})
+	expect(servingAtSync).toEqual([
+		[true, 'commit-a'],
+		[false, 'commit-b'],
+	])
+})
+
+test('a commit whose jobs the plan refuses does not serve and writes no job rows', async () => {
+	const site = await setUp({})
+	jobs.syncPublishedPackageJobs.mockRejectedValueOnce(
+		new Error('too many scheduled jobs'),
+	)
+	await site.publish('commit-b')
+	await expect(
+		advanceServingCommit({
+			env: site.env,
+			sourceId,
+			userId: ownerId,
+			commit: 'commit-b',
+		}),
+	).rejects.toThrow('too many scheduled jobs')
+	expect(site.servingCommit()).toBe('commit-a')
+	expect(jobRowCommits()).toEqual([])
+})
+
+test('a job sync that fails after its commit serves is finished by the next advance, even one that is superseded', async () => {
+	const site = await setUp({})
+	const advance = (commit: string) =>
+		advanceServingCommit({ env: site.env, sourceId, userId: ownerId, commit })
+	await site.publish('commit-b')
+	jobs.syncPublishedPackageJobs
+		.mockResolvedValueOnce(false)
+		.mockRejectedValueOnce(new Error('jobs store busy'))
+	await expect(advance('commit-b')).rejects.toThrow('jobs store busy')
+	expect(site.servingCommit()).toBe('commit-b')
+	jobs.syncPublishedPackageJobs.mockClear()
+
+	// commit-c is published before the retry: commit-b keeps serving.
+	await site.publish('commit-c')
+	await expect(advance('commit-b')).resolves.toBe(false)
+	expect(site.servingCommit()).toBe('commit-b')
+	expect(jobRowCommits()).toEqual(['commit-b'])
+})
+
+test('a first publish superseded before it serves has no job rows', async () => {
+	const site = await setUp({})
+	site.sqlite
+		.prepare('UPDATE entity_sources SET serving_commit = NULL WHERE id = ?')
+		.run(sourceId)
+	await site.publish('commit-b')
+	await expect(
+		advanceServingCommit({
+			env: site.env,
+			sourceId,
+			userId: ownerId,
+			commit: 'commit-a',
+		}),
+	).resolves.toBe(false)
+	expect(site.servingCommit()).toBeNull()
+	// Nothing serves, so there is no build to read jobs from.
+	expect(jobs.syncPublishedPackageJobs).not.toHaveBeenCalled()
+})
+
+test('an approval that lands while a wider build is being checked still releases it', async () => {
+	const site = await setUp({ approvedEntries: [storage] })
+	compute.entriesByCommit.set('commit-b', [storage, mailCredential])
+	await site.publish('commit-b')
+	let approving = false
+	compute.onCompute = async () => {
+		if (approving) return
+		approving = true
+		await site.approveLive()
+	}
+
+	await expect(
+		advanceServingCommit({
+			env: site.env,
+			sourceId,
+			userId: ownerId,
+			commit: 'commit-b',
+		}),
+	).resolves.toBe(true)
+	await site.expectEveryoneOn('commit-b')
+	expect(site.heldCommit()).toBeNull()
+})
+
+test('turning internet-visible off releases a held republish', async () => {
+	const site = await setUp({ approvedEntries: [storage] })
+	compute.entriesByCommit.set('commit-b', [storage, mailCredential])
+	await site.publish('commit-b')
+	await advanceServingCommit({
+		env: site.env,
+		sourceId,
+		userId: ownerId,
+		commit: 'commit-b',
+	})
+	expect(site.servingCommit()).toBe('commit-a')
+
+	site.sqlite
+		.prepare('UPDATE saved_packages SET is_internet_visible = 0 WHERE id = ?')
+		.run(packageId)
+	await expect(
+		releaseHeldServingCommit({ env: site.env, sourceId, userId: ownerId }),
+	).resolves.toBe(true)
+	expect(site.servingCommit()).toBe('commit-b')
+	expect(site.heldCommit()).toBeNull()
+	expect(projection.refreshSavedPackageProjection).toHaveBeenCalledTimes(2)
+})
+
+test('an app that is not internet-visible serves a wider republish right away', async () => {
+	const site = await setUp({ approvedEntries: [storage] })
+	site.sqlite
+		.prepare('UPDATE saved_packages SET is_internet_visible = 0 WHERE id = ?')
+		.run(packageId)
+	compute.entriesByCommit.set('commit-b', [storage, mailCredential])
+	await site.publish('commit-b')
+	await expect(
+		advanceServingCommit({
+			env: site.env,
+			sourceId,
+			userId: ownerId,
+			commit: 'commit-b',
+		}),
+	).resolves.toBe(true)
+	expect(site.servingCommit()).toBe('commit-b')
+	expect(site.heldCommit()).toBeNull()
+})
+
+test('members never run a different commit from the public across republishes', async () => {
+	const site = await setUp({ approvedEntries: [storage, mailCredential] })
+	const republish = async (commit: string, entries: Array<unknown>) => {
+		compute.entriesByCommit.set(commit, entries)
+		await site.publish(commit)
+		// Building: nobody moves yet.
+		await site.expectEveryoneOn(String(site.servingCommit()))
+		await advanceServingCommit({
+			env: site.env,
+			sourceId,
+			userId: ownerId,
+			commit,
+		})
+	}
+	await republish('commit-b', [storage])
+	await site.expectEveryoneOn('commit-b')
+	await republish('commit-c', [storage, mailCredential])
+	await site.expectEveryoneOn('commit-b')
+	// A newer narrower publish replaces the hold and goes live for everyone.
+	await republish('commit-d', [storage])
+	await site.expectEveryoneOn('commit-d')
+	expect(site.heldCommit()).toBeNull()
+	await republish('commit-e', [storage, mailCredential])
+	await site.expectEveryoneOn('commit-d')
+	await site.approveLive()
+	await site.expectEveryoneOn('commit-e')
+})
+
+test('a failed capability check holds everyone on the approved version', async () => {
 	const site = await setUp({ approvedEntries: [storage] })
 	await site.publish('commit-b')
 
@@ -241,8 +640,8 @@ test('a failed capability check advances serving but carries nothing forward', a
 		userId: ownerId,
 		commit: 'commit-b',
 	})
-	expect(site.servingCommit()).toBe('commit-b')
-	await expect(site.publicCommit()).resolves.toBe('commit-a')
+	await site.expectEveryoneOn('commit-a')
+	expect(site.heldCommit()).toBe('commit-b')
 })
 
 test('a superseded commit neither serves nor gets an approval', async () => {
@@ -330,12 +729,18 @@ test('an approval for a commit superseded before it served never reaches visitor
 		userId: ownerId,
 		commit: 'commit-c',
 	})
-	expect(site.servingCommit()).toBe('commit-c')
-	await expect(site.publicCommit()).resolves.toBe('commit-a')
+	// Everyone stays on commit-a, the last approved commit that served.
+	await site.expectEveryoneOn('commit-a')
+	expect(site.heldCommit()).toBe('commit-c')
 
-	// Approving the serving commit marks it served at once.
+	// Approving commit-c releases it and marks it served.
 	await approve('commit-c', '2026-11-14T00:10:00.000Z')
-	await expect(site.publicCommit()).resolves.toBe('commit-c')
+	await releaseHeldServingCommit({
+		env: site.env,
+		sourceId,
+		userId: ownerId,
+	})
+	await site.expectEveryoneOn('commit-c')
 	const servedAt = (id: string) =>
 		site.sqlite
 			.prepare(
@@ -343,7 +748,7 @@ test('an approval for a commit superseded before it served never reaches visitor
 			)
 			.get(id)?.['served_at']
 	expect(servedAt('approval-commit-b')).toBeNull()
-	expect(servedAt('approval-commit-c')).toBe('2026-11-14T00:10:00.000Z')
+	expect(servedAt('approval-commit-c')).toEqual(expect.any(String))
 })
 
 test('an approval recorded while its commit builds is marked served when it serves', async () => {
@@ -381,8 +786,7 @@ test('an approval recorded while its commit builds is marked served when it serv
 		userId: ownerId,
 		commit: 'commit-c',
 	})
-	expect(site.servingCommit()).toBe('commit-c')
-	await expect(site.publicCommit()).resolves.toBe('commit-b')
+	await site.expectEveryoneOn('commit-b')
 })
 
 test('approving a first build before it serves does not mark it served', async () => {
@@ -428,6 +832,187 @@ test('a commit that serves again counts as the most recently served', async () =
 	await serve('commit-b')
 	await new Promise((resolve) => setTimeout(resolve, 5))
 	await serve('commit-a')
-	await serve('commit-c')
-	await expect(site.publicCommit()).resolves.toBe('commit-a')
+	await site.publish('commit-c')
+	await advanceServingCommit({
+		env: site.env,
+		sourceId,
+		userId: ownerId,
+		commit: 'commit-c',
+	})
+	await site.expectEveryoneOn('commit-a')
+})
+
+test('the owner is told everyone is held only while a wider republish waits', async () => {
+	const held = (env: Env) =>
+		loadHeldForApproval({ env, packageId, ownerUserId: ownerId })
+
+	const firstTime = await setUp({})
+	await expect(held(firstTime.env)).resolves.toBe(null)
+
+	const same = await setUp({ approvedEntries: [storage] })
+	compute.entriesByCommit.set('commit-b', [storage])
+	await same.publish('commit-b')
+	await advanceServingCommit({
+		env: same.env,
+		sourceId,
+		userId: ownerId,
+		commit: 'commit-b',
+	})
+	await expect(held(same.env)).resolves.toBe(null)
+
+	const wider = await setUp({ approvedEntries: [storage] })
+	compute.entriesByCommit.set('commit-b', [storage, mailCredential])
+	await wider.publish('commit-b')
+	// Still building: nothing is held yet.
+	await expect(held(wider.env)).resolves.toBe(null)
+	await advanceServingCommit({
+		env: wider.env,
+		sourceId,
+		userId: ownerId,
+		commit: 'commit-b',
+	})
+	await expect(held(wider.env)).resolves.toEqual({
+		servingCommit: 'commit-a',
+		heldCommit: 'commit-b',
+	})
+
+	wider.sqlite
+		.prepare('UPDATE saved_packages SET is_internet_visible = 0 WHERE id = ?')
+		.run(packageId)
+	await expect(held(wider.env)).resolves.toBe(null)
+	wider.sqlite
+		.prepare('UPDATE saved_packages SET is_internet_visible = 1 WHERE id = ?')
+		.run(packageId)
+
+	// A newer publish that is still building replaces the notice.
+	await wider.publish('commit-c')
+	await expect(held(wider.env)).resolves.toBe(null)
+	await wider.publish('commit-b')
+
+	await wider.approveLive()
+	await expect(held(wider.env)).resolves.toBe(null)
+})
+
+test('the owners are told once when a commit is held, whoever caused the publish', async () => {
+	const site = await setUp({ approvedEntries: [storage] })
+	const advance = (commit: string) =>
+		advanceServingCommit({
+			env: site.env,
+			sourceId,
+			userId: ownerId,
+			commit,
+			// An automatic republish or a teammate, not the package owner.
+			actor: { userId: personIdFromStored('person-someone-else') },
+		})
+
+	// A republish that serves right away notifies nobody.
+	compute.entriesByCommit.set('commit-b', [storage])
+	await site.publish('commit-b')
+	await advance('commit-b')
+	expect(ownerNotice.notifyOwnersOfHeldPublish).not.toHaveBeenCalled()
+
+	compute.entriesByCommit.set('commit-c', [storage, mailCredential])
+	await site.publish('commit-c')
+	await advance('commit-c')
+	expect(ownerNotice.notifyOwnersOfHeldPublish).toHaveBeenCalledTimes(1)
+	expect(ownerNotice.notifyOwnersOfHeldPublish).toHaveBeenCalledWith({
+		env: site.env,
+		ownerUserId: ownerId,
+		packageId,
+	})
+
+	// Rebuilding the same held commit does not send a second notice.
+	await advance('commit-c')
+	expect(ownerNotice.notifyOwnersOfHeldPublish).toHaveBeenCalledTimes(1)
+
+	// A newer commit that is held too is a new thing to approve.
+	compute.entriesByCommit.set('commit-d', [storage, mailCredential])
+	await site.publish('commit-d')
+	await advance('commit-d')
+	expect(ownerNotice.notifyOwnersOfHeldPublish).toHaveBeenCalledTimes(2)
+})
+
+test('the held list names the serving and held commits until approval clears it', async () => {
+	const site = await setUp({ approvedEntries: [storage] })
+	const packages = [
+		{
+			id: packageId,
+			name: '@owner/site',
+			kodyId: 'site',
+			sourceId,
+			hasApp: true,
+			isInternetVisible: true,
+		},
+	]
+	await expect(listHeldForApprovalPackages(site.db, packages)).resolves.toEqual(
+		[],
+	)
+
+	compute.entriesByCommit.set('commit-b', [storage, mailCredential])
+	await site.publish('commit-b')
+	await advanceServingCommit({
+		env: site.env,
+		sourceId,
+		userId: ownerId,
+		commit: 'commit-b',
+	})
+	await expect(listHeldForApprovalPackages(site.db, packages)).resolves.toEqual(
+		[
+			{
+				packageId,
+				name: '@owner/site',
+				kodyId: 'site',
+				servingCommit: 'commit-a',
+				heldCommit: 'commit-b',
+			},
+		],
+	)
+	// Only internet-visible apps hold a commit.
+	await expect(
+		listHeldForApprovalPackages(
+			site.db,
+			packages.map((pkg) => ({ ...pkg, isInternetVisible: false })),
+		),
+	).resolves.toEqual([])
+
+	await site.approveLive()
+	await expect(listHeldForApprovalPackages(site.db, packages)).resolves.toEqual(
+		[],
+	)
+	await site.expectEveryoneOn('commit-b')
+})
+
+test('a source is held only while its held commit is the latest publish and not serving', () => {
+	expect(
+		heldForApprovalFromSource({
+			published_commit: 'b',
+			serving_commit: 'a',
+			held_commit: 'b',
+		}),
+	).toEqual({ servingCommit: 'a', heldCommit: 'b' })
+	// A live publish reports no held commit.
+	expect(
+		heldForApprovalFromSource({
+			published_commit: 'b',
+			serving_commit: 'b',
+			held_commit: null,
+		}),
+	).toBeNull()
+	// A newer publish replaced the held commit.
+	expect(
+		heldForApprovalFromSource({
+			published_commit: 'c',
+			serving_commit: 'a',
+			held_commit: 'b',
+		}),
+	).toBeNull()
+	// Nothing served before, so there is nothing to stay on.
+	expect(
+		heldForApprovalFromSource({
+			published_commit: 'b',
+			serving_commit: null,
+			held_commit: 'b',
+		}),
+	).toBeNull()
+	expect(heldForApprovalFromSource(null)).toBeNull()
 })

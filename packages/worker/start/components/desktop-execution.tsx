@@ -1,14 +1,16 @@
 /** @jsxImportSource @emotion/react */
+import { Button } from './button.tsx'
+import { Dialog } from './dialog.tsx'
 import { uiState, uiContext, sendUiEvent } from '#client/ui-actor.ts'
 import {
 	useCallback,
 	createContext,
 	useContext,
-	useEffect,
-	useRef,
 	useState,
+	useSyncExternalStore,
 	type ReactNode,
 } from 'react'
+import { useResourceLifetime } from '../lib/primitives.ts'
 import { useActor } from '@xstate/react'
 import { desktopSetupStepState } from '#universal/desktop-setup-step-state.ts'
 import {
@@ -23,12 +25,7 @@ import {
 	loadExecutionContextsPage,
 	putDesktopExecutionFirst,
 } from '#start/server/execution-contexts'
-import { colors, radius, spacing } from '#universal/styles/tokens.ts'
-import {
-	getPillButtonCss,
-	getGhostButtonCss,
-	inputCss,
-} from '#universal/styles/style-primitives.ts'
+import { colors, spacing } from '#universal/styles/tokens.ts'
 import {
 	chainIsFull,
 	type ExecutionContextsPageData,
@@ -46,6 +43,7 @@ import type {
 	DesktopMachineMenuCommand,
 } from '../desktop-shell.ts'
 import { onboardingQuery } from '../onboarding-query.ts'
+import { Input, Select } from './input.tsx'
 const DesktopMachineContext = createContext<null | {
 	state: DesktopExecutionState | undefined
 	commands: (action: 'status' | 'on' | 'off') => Promise<void>
@@ -65,8 +63,6 @@ export const oneRunnerCopy =
 	'One runner per machine: this app and the kody CLI share this machine’s registration and its runner.'
 
 type SetupData = Extract<ExecutionContextsPageData, { enabled: true }>
-const buttonCss = getPillButtonCss({ size: 'sm' })
-const secondaryCss = getGhostButtonCss({ size: 'sm' })
 
 function SetupStageList({
 	stages,
@@ -129,7 +125,11 @@ export function DesktopExecutionProvider({
 	orgSlug: string | null
 	pathname: string
 }) {
-	const [bridge, setBridge] = useState<DesktopExecutionBridge | null>(null)
+	const bridge = useSyncExternalStore(
+		subscribeToBridge,
+		readDesktopBridge,
+		readNoBridge,
+	)
 	const [opened, setOpened] = useState(false)
 	const [wizardSnapshot, , wizardActor] = useActor(desktopSetupStepState)
 	const wizard = uiState<{
@@ -143,7 +143,7 @@ export function DesktopExecutionProvider({
 
 	const step = wizard.status
 
-	const [name, setName] = useState('')
+	const [editedName, setEditedName] = useState('')
 	const [replace, setReplace] = useState('')
 	const [setup, setSetup] = useState<SetupData | null>(null)
 	// Team org this machine should become available to after personal registration.
@@ -164,7 +164,6 @@ export function DesktopExecutionProvider({
 	)
 	const busy = operation.status === 'running'
 	const error = operation.status === 'error' ? operation.message : null
-	const dialog = useRef<HTMLDialogElement>(null)
 	const client = useQueryClient()
 	const router = useRouter()
 	const enable = useServerFn(setExperiment)
@@ -172,18 +171,15 @@ export function DesktopExecutionProvider({
 	const putFirst = useServerFn(putDesktopExecutionFirst)
 	const [menuCommand, setMenuCommand] =
 		useState<DesktopMachineMenuCommand | null>(null)
-	useEffect(() => {
-		setBridge(window.kodyDesktop?.execution ?? null)
-	}, [])
-	useEffect(() => {
-		if (!bridge?.takeMenuCommand) return
+	useResourceLifetime(() => {
+		if (!bridge?.takeMenuCommand) return () => {}
 		const take = () =>
 			void bridge
 				.takeMenuCommand?.()
 				.then((command) => command && setMenuCommand(command))
 				.catch(() => {})
 		take()
-		return bridge.onMenuCommand?.(take)
+		return bridge.onMenuCommand?.(take) ?? (() => {})
 	}, [bridge])
 	const machine = useQuery({
 		queryKey: ['desktop-machine', actorKey],
@@ -198,18 +194,19 @@ export function DesktopExecutionProvider({
 		refetchInterval: (query) =>
 			query.state.data?.payload.needsOnboarding ? 4000 : false,
 	})
-	useEffect(() => {
-		if (machine.data && !name) setName(machine.data.name)
-	}, [machine.data, name])
 	const existingContext = machine.data?.contextId
 		? null
 		: (machine.data?.existingContext ?? null)
-	useEffect(() => {
-		const existing = existingContext?.name
-		if (existing && /^[a-z0-9][a-z0-9-]{0,62}$/.test(existing))
-			setName(existing)
-	}, [existingContext?.name])
-	useEffect(() => {
+	const existingName =
+		existingContext?.name &&
+		/^[a-z0-9][a-z0-9-]{0,62}$/.test(existingContext.name)
+			? existingContext.name
+			: null
+	const name = editedName || existingName || machine.data?.name || ''
+	const autoOpen = [bridge, username, pathname, onboarding.data, machine.data]
+	const [autoOpenSeen, setAutoOpenSeen] = useState<Array<unknown>>([])
+	if (autoOpen.some((value, index) => value !== autoOpenSeen[index])) {
+		setAutoOpenSeen(autoOpen)
 		if (
 			bridge &&
 			username &&
@@ -222,12 +219,7 @@ export function DesktopExecutionProvider({
 			!machine.data.onboardingSeen
 		)
 			setOpened(true)
-	}, [bridge, username, pathname, onboarding.data, machine.data])
-	useEffect(() => {
-		if (!dialog.current) return
-		if (opened && !dialog.current.open) dialog.current.showModal()
-		if (!opened && dialog.current.open) dialog.current.close()
-	}, [opened])
+	}
 	async function refresh() {
 		await client.invalidateQueries({ queryKey: ['desktop-machine', actorKey] })
 	}
@@ -533,32 +525,17 @@ export function DesktopExecutionProvider({
 		<DesktopMachineContext value={value}>
 			{children}
 			{bridge && username ? (
-				<dialog
+				<Dialog
+					open={opened}
 					aria-busy={busy}
-					ref={dialog}
-					aria-labelledby="desktop-execution-title"
-					onCancel={(event) => {
-						event.preventDefault()
+					size="md"
+					title={title}
+					onClose={() => {
 						if (step === 'forget') {
 							if (getOperation().status !== 'running') setOpened(false)
 						} else void close()
 					}}
-					css={{
-						width: 'min(480px, calc(100vw - 32px))',
-						maxHeight: 'calc(100dvh - 32px)',
-						overflowY: 'auto',
-						boxSizing: 'border-box',
-						border: `1px solid ${colors.border}`,
-						borderRadius: radius.lg,
-						padding: spacing.xl,
-						color: colors.text,
-						background: colors.surface,
-						'&::backdrop': { background: '#0006' },
-					}}
 				>
-					<h2 id="desktop-execution-title" css={{ marginTop: 0 }}>
-						{title}
-					</h2>
 					{step !== 'forget' && step !== 'done' ? (
 						<SetupStageList stages={stages} />
 					) : null}
@@ -569,14 +546,14 @@ export function DesktopExecutionProvider({
 								and chain entry stay on the website. Revoke the device there to
 								remove access.
 							</p>
-							<button
+							<Button
 								type="button"
-								css={buttonCss}
+								variant="primary"
 								disabled={busy}
 								onClick={() =>
 									void run(async () => {
 										await bridge.forgetSetup()
-										setName('')
+										setEditedName('')
 										setSetup(null)
 										setAttached(false)
 										transitionStep({ type: 'RESET', data: {} })
@@ -585,15 +562,16 @@ export function DesktopExecutionProvider({
 								}
 							>
 								Forget desktop setup
-							</button>
-							<button
+							</Button>
+							<Button
 								type="button"
-								css={{ ...secondaryCss, marginLeft: spacing.sm }}
+								variant="secondary"
+								css={{ marginLeft: spacing.sm }}
 								disabled={busy}
 								onClick={() => setOpened(false)}
 							>
 								Cancel
-							</button>
+							</Button>
 						</>
 					) : step === 'overview' ? (
 						<>
@@ -609,9 +587,9 @@ export function DesktopExecutionProvider({
 								folders require separate permission. Your cloud credentials stay
 								in Kody cloud.
 							</p>
-							<button
+							<Button
 								type="button"
-								css={buttonCss}
+								variant="primary"
 								disabled={busy}
 								onClick={() => void prepare()}
 							>
@@ -626,7 +604,7 @@ export function DesktopExecutionProvider({
 										: bridge?.approvesInApp
 											? 'Continue to approve'
 											: 'Continue in browser'}
-							</button>
+							</Button>
 						</>
 					) : step === 'register' ? (
 						<>
@@ -648,10 +626,9 @@ export function DesktopExecutionProvider({
 							) : (
 								<label css={{ display: 'grid', gap: spacing.sm }}>
 									Machine name
-									<input
-										css={inputCss}
+									<Input
 										value={name}
-										onChange={(event) => setName(event.target.value)}
+										onChange={(event) => setEditedName(event.target.value)}
 										pattern="[a-z0-9][a-z0-9-]{0,62}"
 										maxLength={63}
 										disabled={busy || !!machine.data?.contextId}
@@ -673,8 +650,7 @@ export function DesktopExecutionProvider({
 							{!target && needsReplacement ? (
 								<label css={{ display: 'grid', gap: spacing.sm }}>
 									Your chain is full. Replace an entry
-									<select
-										css={inputCss}
+									<Select
 										value={replace}
 										onChange={(event) => setReplace(event.target.value)}
 										disabled={busy}
@@ -691,12 +667,12 @@ export function DesktopExecutionProvider({
 													]
 												: [],
 										)}
-									</select>
+									</Select>
 								</label>
 							) : null}
-							<button
+							<Button
 								type="button"
-								css={buttonCss}
+								variant="primary"
 								disabled={
 									busy ||
 									(!machine.data?.contextId &&
@@ -714,7 +690,7 @@ export function DesktopExecutionProvider({
 												? 'Continue'
 												: 'Enable this machine'
 											: 'Register this device'}
-							</button>
+							</Button>
 						</>
 					) : step === 'attach' && target ? (
 						<>
@@ -724,8 +700,7 @@ export function DesktopExecutionProvider({
 							{needsReplacement ? (
 								<label css={{ display: 'grid', gap: spacing.sm }}>
 									Your chain is full. Replace an entry
-									<select
-										css={inputCss}
+									<Select
 										value={replace}
 										onChange={(event) => setReplace(event.target.value)}
 										disabled={busy}
@@ -742,17 +717,17 @@ export function DesktopExecutionProvider({
 													]
 												: [],
 										)}
-									</select>
+									</Select>
 								</label>
 							) : null}
-							<button
+							<Button
 								type="button"
-								css={buttonCss}
+								variant="primary"
 								disabled={busy || (!!needsReplacement && !replace)}
 								onClick={() => void attachMachine()}
 							>
 								{busy ? 'Adding…' : `Make available to @${target}`}
-							</button>
+							</Button>
 						</>
 					) : (
 						<>
@@ -761,27 +736,28 @@ export function DesktopExecutionProvider({
 								{target ? ` in @${target}` : ''} and its runner is connected.
 								You can pause or resume it from Execution contexts.
 							</p>
-							<button
+							<Button
 								type="button"
-								css={buttonCss}
+								variant="primary"
 								onClick={() => setOpened(false)}
 							>
 								Done
-							</button>
+							</Button>
 						</>
 					)}
 					{error ? <p role="alert">{error}</p> : null}
 					{step !== 'done' && step !== 'forget' ? (
-						<button
+						<Button
 							type="button"
-							css={{ ...secondaryCss, marginLeft: spacing.sm }}
+							variant="secondary"
+							css={{ marginLeft: spacing.sm }}
 							disabled={busy}
 							onClick={() => void close()}
 						>
 							Not now
-						</button>
+						</Button>
 					) : null}
-				</dialog>
+				</Dialog>
 			) : null}
 		</DesktopMachineContext>
 	)
@@ -789,4 +765,16 @@ export function DesktopExecutionProvider({
 
 export function useDesktopMachine() {
 	return useContext(DesktopMachineContext)
+}
+
+function subscribeToBridge() {
+	return () => {}
+}
+
+function readDesktopBridge(): DesktopExecutionBridge | null {
+	return window.kodyDesktop?.execution ?? null
+}
+
+function readNoBridge() {
+	return null
 }

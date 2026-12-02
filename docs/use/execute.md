@@ -77,10 +77,9 @@ export default (params) => action(params)
 ```
 
 **execute** has no `invoke` field
-([ADR 0085](../contributing/decisions/0085-execute-takes-code-only.md)). A call
-that still sends `invoke` fails with an error that shows this `code` form for
-its specifier. The CLI `kody execute --invoke kody:@scope/package/export` flag
-is client-side sugar: the CLI writes this module and sends it as `code`.
+([ADR 0085](../contributing/decisions/0085-execute-takes-code-only.md)). The CLI
+`kody execute --invoke kody:@scope/package/export` flag is client-side sugar:
+the CLI writes this module and sends it as `code`.
 
 Ad hoc worker identity follows the acting user plus that **`code`** module
 graph. Put varying capability args in **`params`**, not string literals inside
@@ -193,10 +192,12 @@ the interactive budget goes in a workflow or a job.
 ### Modules too large to bundle on Kody cloud
 
 Hosted execute bundles a module that imports saved packages (`kody:@…`) or npm
-packages in its own short-lived isolate. If that build exceeds the isolate's
-memory or CPU limit, or takes longer than 90s, only that call fails and nothing
-runs. The error says so, and its structured `errorDetails` has
-`kind: "execute_bundle_too_large"` and a
+packages in its own short-lived isolate. Only your module's own code goes
+through the bundler there. Each imported export's published build is loaded as
+is, and npm packages or a saved package with no usable published build are
+bundled from source. If that build exceeds the isolate's memory or CPU limit, or
+takes longer than 90s, only that call fails and nothing runs. The error says so,
+and its structured `errorDetails` has `kind: "execute_bundle_too_large"` and a
 `suggestedAction: { type: "run_locally", command, requires }`. An agent with a
 shell can save the module to a file and run that command
 (`npx -y @kodycodes/cli@latest execute --local --file <file>`), which bundles on
@@ -294,13 +295,16 @@ call itself is always through the imported `kody` object.
 
 ## Execution contexts
 
-By default execute runs on Kody cloud. With the execution contexts experiment
-on, it can run on your own machine instead: pass `context` (with optional
-`fallback: "chain"`), a per-run `chain`, or `requires: ["fs" | "lan"]`, or let
-your default chain decide. Every routed result carries `ranOn`. `workerUnits` is
-0 on a context and, on Kody cloud, 1 only the first time that worker runs that
-UTC day. An in-progress cloud response omits `workerUnits`. `runGet`
-`metadata.ranOn` does not include it. Credentials stay in Kody cloud. See the
+With the execution contexts experiment on, `execute`, nested `execute`, and
+automations follow your execution chain by default (contexts in order, then Kody
+cloud unless your chain is strict; unset automations always fall back to Kody
+cloud immediately if every context is offline or busy). Omit `context` to use
+your chain, or pass `context` (with optional `fallback: "chain"`), a per-run
+`chain`, or `requires: ["fs" | "lan"]` to override it. Every routed result
+carries `ranOn`. `workerUnits` is 0 on a context and, on Kody cloud, 1 only the
+first time that worker runs that UTC day. An in-progress cloud response omits
+`workerUnits`. `runGet` `metadata.ranOn` does not include it. Credentials stay
+in Kody cloud. See the
 [Execution contexts guide](../guides/execution-contexts.md) and the
 [field reference](./execution-contexts.md); turn the experiment on at
 [`/account/experiments`](https://kody.codes/account/experiments) or with
@@ -337,16 +341,21 @@ module-oriented runtime model:
   Expired jobs are rejected.
 
 Static saved-package imports from ad hoc **execute** run under the ad hoc
-execute runtime. That means imported package modules can share exported helpers,
-but `packageContext` remains **`null`** because the imported module has not been
-entered as its own package runtime. Imported modules keep stamped
-`packageStorage()` and stamp-aligned secret authority: A's export may use
-secrets locked to A (or A's `kody.secretMounts`) without granting those secrets
-to the execute entry. The execute entry cannot select A's id on
-`kody.packageSecretGet` / `Has`; only A's stamped `packageSecrets` binding
-carries that authority. Unstamped execute entry code can still use **your** user
-secrets through `{{secret:...}}` placeholders; it cannot use A's mounts.
-`packageContext` stays `null` on ad hoc execute.
+execute runtime. That means imported package modules can share exported helpers.
+The imported package's own modules read `packageContext` as
+`{ packageId, hostedUrl, appBasePath }`: their package's id plus the URL its app
+is served at (the same canonical URL a browser opens, including a verified
+custom hostname). Both app fields are `null` when the package has no app.
+`kody execute --local` reads the same values. `kodyId` and other run fields are
+absent because the module has not been entered as its own package runtime.
+Imported modules keep stamped `packageStorage()` and stamp-aligned secret
+authority: A's export may use secrets locked to A (or A's `kody.secretMounts`)
+without granting those secrets to the execute entry. The execute entry cannot
+select A's id on `kody.packageSecretGet` / `Has`; only A's stamped
+`packageSecrets` binding carries that authority. Unstamped execute entry code
+can still use **your** user secrets through `{{secret:...}}` placeholders; it
+cannot use A's mounts. In the execute entry itself, `packageContext` stays
+`null`.
 
 When you need to edit saved source, prefer the repo-backed workflow in
 [Repo-backed editing sessions](./repo-sessions.md). Open by package identity
@@ -409,10 +418,15 @@ read include. `warning` is a string once the statement examines at least
 after 1,000,000,000 rows examined, with `storage.sql read stopped…`. Narrow with
 `LIMIT` or `WHERE`. The 1,000-row cap limits the response, not the scan.
 
+Pass bindings as one array: `sql(query, [a, b])` binds `a` to the first slot and
+`b` to the second, and `sql(query, [])` binds nothing. A non-array second
+argument binds nothing, so `sql(query, a, b)` does not bind `a` or `b`.
+
 Several `;`-separated statements run in order in one call. Only the last one may
 take bindings, and the result describes the last statement. Bindings are
 positional (named `:name` slots bind in order) and accept strings, numbers,
-booleans (stored as `1` / `0`), and `null`.
+booleans (stored as `1` / `0`), and `null`. An array or object element throws;
+`JSON.stringify` it first to store it as text.
 
 Under `kody execute --target mock` and `kody dev`, `sql(...)` runs on a local
 SQLite file and returns the same fields, row cap, `truncated`, warning, and
@@ -561,37 +575,23 @@ from ad hoc execute (hosted, `--local`, or Open API with a run), not from
 package code; a package that holds a refresh token uses a
 [login credential](../guides/credentials.md#login).
 
-See [Secrets and host approval](./secrets-and-values.md) for placeholders, host
-approval, and **`kody.secretList`** / **`secretSet`**.
-
-`fetch` fills `{{secret:name}}` in the body as well as in headers. A body that
-forwards text you did not write (a user message, an issue body) can then fail
-with `Secret "name" was not found`, or send a saved secret to a host that
-credential allows. Set `x-kody-secret-resolution: headers-only` on that fetch.
-Headers still resolve; the URL and body are sent as written. `off` skips
-resolution entirely, including headers.
+For new calls, open a scoped client with `credential(key)`. Use a declared need
+from an imported package, or declare a
+[run-scoped need and pick its credential by ID](../guides/credentials.md). The
+credential controls where its value is sent, independently of any user-supplied
+text in the request.
 
 ```ts
-await fetch('https://api.github.com/repos/acme/widgets/issues', {
+const github = await credential('github')
+await github.fetch('https://api.github.com/repos/acme/widgets/issues', {
 	method: 'POST',
-	headers: {
-		Authorization: 'Bearer {{secret:github}}',
-		'content-type': 'application/json',
-		'x-kody-secret-resolution': 'headers-only',
-	},
+	headers: { 'content-type': 'application/json' },
 	body: JSON.stringify({ title: 'Widget broke', body: userReport }),
 })
 ```
 
-To mention the syntax in prose, write the inert form `{{secret:<name>}}`. Treat
-a resolvable `{{secret:name}}` as wiring, not as text you show to users or send
-onward. `kody dev check` and publish warn for clear cases only: a literal fetch
-init with a non-literal body when `x-kody-secret-resolution` is omitted or set
-to the literal `on`. Helpers that build headers in a variable and header spreads
-still warn (the scanner cannot see `headers-only` there). Variable whole-`init`
-values (`fetch(url, init)`) are skipped. Use `headers-only` or `off` to opt out.
-Each credential also has a fill placement that intersects with that header; see
-[Credentials](../guides/credentials.md#keys-and-placeholders).
+For existing placeholder calls, see
+[legacy fetch compatibility](./secrets-and-values.md#placeholders-in-fetch).
 
 ## Named state
 

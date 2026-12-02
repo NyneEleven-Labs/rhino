@@ -21,7 +21,9 @@ import {
 } from './repo-shared.ts'
 import { rebuildPublishedPackageArtifactsViaRepoSession } from './package-artifact-rebuild.ts'
 import { settleFailedPublishRebuild } from './settle-failed-publish-rebuild.ts'
+import { assertPackagePublishCurrent } from './assert-package-publish-current.ts'
 import { reportCapabilityProgress } from '#mcp/progress.ts'
+import { loadHeldForApprovalPublishStatus } from '#mcp/capabilities/packages/held-for-approval-publish-status.ts'
 import {
 	buildPackagePublishApprovalUrl,
 	createPackagePublishLockedMessage,
@@ -42,6 +44,11 @@ import {
 	isPublishComputeLimitMessage,
 	publishComputeLimitMessage,
 } from '#worker/repo/isolated-runner-limit-message.ts'
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
+import {
+	outboundTimeoutMs,
+	withDeadline,
+} from '@kody-internal/shared/with-deadline.ts'
 
 /**
  * A publish step that exceeded the compute limit is deterministic for this
@@ -64,10 +71,11 @@ export const repoPublishSessionCapability = defineDomainCapability(
 	capabilityDomainNames.repo,
 	{
 		name: 'repoPublishSession',
+		walletGuard: 'publish',
 		contextRuns: 'deny',
 		orgPermission: 'package:write',
 		description:
-			'Publish an active repo session back to the source repo after checks pass on the current tree and the base commit is still current. Visibility is a repo setting (`packageUpdate` / `repoUpdate`), not package.json#private. When publishing a community fork after absorbing origin updates, pass absorbed_upstream_commit. Retrying is safe: a publish whose push did not land fails with publish_not_applied (nothing moved), and an interrupted publish resumes; check repoGetSession last_publish for status.',
+			'Publish an active repo session back to the source repo after checks pass on the current tree and the base commit is still current. Visibility is a repo setting (`packageUpdate` / `repoUpdate`), not package.json#private. When publishing a community fork after absorbing origin updates, pass absorbed_upstream_commit. Status held_for_approval means the commit was pushed and built but is not live: an internet-visible app asked for more capabilities than its approved version, so everyone stays on serving_commit until the owner approves held_commit at approval_url. Retrying is safe: a publish whose push did not land fails with publish_not_applied (nothing moved), and an interrupted publish resumes; check repoGetSession last_publish for status.',
 		keywords: ['repo', 'publish', 'session', 'checks', 'artifact'],
 		readOnly: false,
 		idempotent: false,
@@ -86,10 +94,17 @@ export const repoPublishSessionCapability = defineDomainCapability(
 				sessionId: args.session_id,
 			})
 			const session = repoSessionRpc(ctx.env, args.session_id)
-			const sessionInfo = await session.getSessionInfo({
-				sessionId: args.session_id,
-				userId: owner.ownerUserId,
-			})
+			const sessionInfo = await withDeadline(
+				{
+					label: 'session.get_session_info',
+					timeoutMs: outboundTimeoutMs.durableObject,
+				},
+				() =>
+					session.getSessionInfo({
+						sessionId: args.session_id,
+						userId: owner.ownerUserId,
+					}),
+			)
 			const isPackageSession = sessionInfo.entity_type === 'package'
 			const progressTotal = isPackageSession ? 3 : 2
 			await reportCapabilityProgress(ctx.reportProgress, {
@@ -98,20 +113,27 @@ export const repoPublishSessionCapability = defineDomainCapability(
 				message:
 					'Running publish checks on the session tree — lint, typecheck, the works…',
 			})
-			const result = await session
-				.publishSession({
-					sessionId: args.session_id,
-					userId: owner.ownerUserId,
-					requestedByUserId: ctx.callerContext.user?.userId ?? null,
-					publisherRequest: ctx.callerContext.request ?? null,
-					rebuildPackageArtifacts: false,
-					expectedPackageScope: isPackageSession ? owner.ownerScope : undefined,
-					privateVisibilityChangeConfirmed:
-						args.confirm_private_visibility_change,
-				})
-				.catch((error: unknown) => {
-					throw toPublishComputeLimitCallerError(error)
-				})
+			const result = await withDeadline(
+				{
+					label: 'session.publish_session',
+					timeoutMs: outboundTimeoutMs.durableObjectLongWork,
+				},
+				() =>
+					session.publishSession({
+						sessionId: args.session_id,
+						userId: owner.ownerUserId,
+						requestedByUserId: ctx.callerContext.user?.userId ?? null,
+						publisherRequest: ctx.callerContext.request ?? null,
+						rebuildPackageArtifacts: false,
+						expectedPackageScope: isPackageSession
+							? owner.ownerScope
+							: undefined,
+						privateVisibilityChangeConfirmed:
+							args.confirm_private_visibility_change,
+					}),
+			).catch((error: unknown) => {
+				throw toPublishComputeLimitCallerError(error)
+			})
 			if (result.status === 'ok') {
 				if (isPackageSession) {
 					await reportCapabilityProgress(ctx.reportProgress, {
@@ -136,7 +158,6 @@ export const repoPublishSessionCapability = defineDomainCapability(
 								ownerUserId: owner.ownerUserId,
 								sourceId: sessionInfo.source_id,
 								failedCommit: result.publishedCommit,
-								sessionBaseCommit: sessionInfo.base_commit,
 								error,
 							}),
 						)
@@ -149,11 +170,33 @@ export const repoPublishSessionCapability = defineDomainCapability(
 								originCommit: args.absorbed_upstream_commit,
 							})
 						: null
+					const held = await loadHeldForApprovalStatusForSource({
+						env: ctx.env,
+						baseUrl: ctx.callerContext.baseUrl,
+						ownerUserId: owner.ownerUserId,
+						ownerScope: owner.ownerScope,
+						sourceId: sessionInfo.source_id,
+					})
 					await reportCapabilityProgress(ctx.reportProgress, {
 						progress: 3,
 						total: progressTotal,
-						message: 'Repo session published. Ship it.',
+						message: 'Confirming the published commit.',
 					})
+					await assertPackagePublishCurrent({
+						env: ctx.env,
+						sourceId: sessionInfo.source_id,
+						userId: owner.ownerUserId,
+						commit: result.publishedCommit,
+					})
+					if (held) {
+						return {
+							status: 'held_for_approval' as const,
+							session_id: result.sessionId,
+							published_commit: null,
+							...held,
+							...(absorbNotice ? { notice: absorbNotice } : {}),
+						}
+					}
 					return {
 						status: 'ok' as const,
 						session_id: result.sessionId,
@@ -295,18 +338,13 @@ export const repoPublishSessionCapability = defineDomainCapability(
 	},
 )
 
-/**
- * The session base is the commit that served before this publish (also when
- * resuming one an interrupted attempt already promoted), so a failed rebuild
- * restores it. Returns the error to throw, naming where the pointer landed.
- */
+/** Returns the rebuild error with the current rollback outcome. */
 async function settleFailedSessionRebuild(input: {
 	env: Env
 	baseUrl: string
 	ownerUserId: OwnerId
 	sourceId: string
 	failedCommit: string
-	sessionBaseCommit: string
 	error: unknown
 }) {
 	const source = await getEntitySourceByIdForUser(input.env.APP_DB, {
@@ -323,17 +361,17 @@ async function settleFailedSessionRebuild(input: {
 			packageId: source.entity_id,
 			sourceId: input.sourceId,
 			failedCommit: input.failedCommit,
-			restoreCommit: input.sessionBaseCommit || null,
 			sentryScope: 'repoPublishSession.restore-after-rebuild-failure',
 		})
-	} catch {
+	} catch (error) {
+		reportHandledError('settle-failed-session-rebuild', error)
 		// The settle reported its own failure; the caller needs the rebuild's.
 		return input.error
 	}
 	const notice =
-		settled === 'restored'
-			? `This publish did not land: published_commit was rolled back to "${input.sessionBaseCommit}", which keeps serving. Commit "${input.failedCommit}" stays on the source branch; publish it again with packagePublishExternalPush.`
-			: settled === 'superseded'
+		settled.status === 'restored'
+			? `This publish did not land. published_commit points to the built commit "${settled.commit}". Commit "${input.failedCommit}" stays on the source branch. Publish it again with packagePublishExternalPush.`
+			: settled.status === 'superseded'
 				? 'This publish did not land; a newer publish already owns published_commit.'
 				: null
 	if (!notice) return input.error
@@ -376,6 +414,34 @@ async function absorbForkUpstreamAfterPublish(input: {
 		) {
 			return null
 		}
+		reportHandledError('absorb-fork-upstream-after-publish', error)
 		return `Published, but the behind-upstream banner did not clear: ${getErrorMessage(error)}. Retry repoPublishSession with absorbed_upstream_commit.`
 	}
+}
+
+async function loadHeldForApprovalStatusForSource(input: {
+	env: Env
+	baseUrl: string
+	ownerUserId: OwnerId
+	ownerScope: string
+	sourceId: string
+}) {
+	const source = await getEntitySourceByIdForUser(input.env.APP_DB, {
+		id: input.sourceId,
+		userId: input.ownerUserId,
+	})
+	if (!source || source.entity_kind !== 'package') return null
+	const savedPackage = await getSavedPackageById(input.env.APP_DB, {
+		userId: input.ownerUserId,
+		packageId: source.entity_id,
+	})
+	if (!savedPackage) return null
+	return await loadHeldForApprovalPublishStatus({
+		env: input.env,
+		baseUrl: input.baseUrl,
+		ownerUserId: input.ownerUserId,
+		ownerScope: input.ownerScope,
+		packageId: savedPackage.id,
+		kodyId: savedPackage.kodyId,
+	})
 }

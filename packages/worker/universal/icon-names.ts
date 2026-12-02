@@ -1,4 +1,4 @@
-export const iconNames = [
+const iconNames = [
 	'home',
 	'clock',
 	'link',
@@ -16,6 +16,7 @@ export const iconNames = [
 	'key',
 	'plug',
 	'server',
+	'monitor',
 	'book',
 	'mail',
 	'users',
@@ -49,6 +50,9 @@ export const iconNames = [
 	'lock',
 	'lock-unlocked',
 	'menu',
+	'sidebar-collapse',
+	'sidebar-expand',
+	'sidebar-auto',
 	'copy',
 	'dots-horizontal',
 	'target',

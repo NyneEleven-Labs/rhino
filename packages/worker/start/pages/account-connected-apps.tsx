@@ -1,9 +1,11 @@
 /** @jsxImportSource @emotion/react */
+import { Button } from '../components/button.tsx'
 import type { CSSObject } from '@emotion/react'
 import { useMutation } from '@tanstack/react-query'
 import { useState } from 'react'
 import { toast } from '#client/toast.ts'
 import {
+	removeConnectedAppRunApproval,
 	revokeConnectedApp,
 	revokeConnectedAppAgent,
 	revokeConnectedAppScope,
@@ -14,7 +16,6 @@ import type {
 	AccountConnectedAppView,
 } from '#universal/loader-data.ts'
 import {
-	getDangerPillCss,
 	getLogoWellCss,
 	getSwapLabelCss,
 } from '#universal/styles/style-primitives.ts'
@@ -80,6 +81,13 @@ export function AccountConnectedAppsPage({
 			scope: string
 			disconnectCredentialIds: Array<string>
 		}) => revokeConnectedAppScope({ data: input }),
+		onMutate: () => invalidate,
+		onSettled: (_result, _error, _input, reconcile) => reconcile?.(),
+	})
+	const runApprovalMutation = useMutation({
+		gcTime: 0,
+		mutationFn: (packageId: string) =>
+			removeConnectedAppRunApproval({ data: { packageId } }),
 		onMutate: () => invalidate,
 		onSettled: (_result, _error, _input, reconcile) => reconcile?.(),
 	})
@@ -167,13 +175,68 @@ export function AccountConnectedAppsPage({
 			)
 	}
 
+	function removeRunApproval(
+		app: AccountConnectedAppsLoaderData['runApprovals'][number],
+	) {
+		const isCurrent = capture()
+		void runApprovalMutation.mutateAsync(app.packageId).then(
+			() => {
+				if (isCurrent())
+					toast.success(`${app.appName} will ask before it runs as you again.`)
+			},
+			(error: unknown) => {
+				if (isCurrent())
+					toast.error(
+						error instanceof Error
+							? error.message
+							: 'Unable to remove approval.',
+					)
+			},
+		)
+	}
+
 	return (
 		<AccountManagementShell layout="form" currentHref={currentHref}>
 			<AccountPageHeader
 				title="Connected apps"
-				description="Apps you signed in to with Kody, and agents you connected. Revoke one to stop it from using your Kody account."
+				description="Manage apps and agents you connected to your Kody account."
 				currentHref={currentHref}
 			/>
+			<AccountManagementPanel
+				title="Apps allowed to run as you"
+				description="Remove an approval to make that app ask the next time you open it."
+				ariaLabel="Apps allowed to run as you"
+			>
+				{payload.runApprovals.length > 0 ? (
+					<ul css={listCss}>
+						{payload.runApprovals.map((app) => (
+							<li key={app.packageId} css={rowCss}>
+								<AppMark iconUrl={null} />
+								<div css={rowBodyCss}>
+									<span css={rowTitleCss}>{app.appName}</span>
+									<span css={mutedCss}>
+										By {app.publisherName} (@{app.publisher})
+									</span>
+								</div>
+								<Button
+									type="button"
+									variant="secondary"
+									aria-label={`Remove approval for ${app.appName}`}
+									disabled={
+										runApprovalMutation.isPending &&
+										runApprovalMutation.variables === app.packageId
+									}
+									onClick={() => removeRunApproval(app)}
+								>
+									Remove
+								</Button>
+							</li>
+						))}
+					</ul>
+				) : (
+					<p css={emptyCss}>You have no approvals to run apps as you.</p>
+				)}
+			</AccountManagementPanel>
 			<AccountManagementPanel
 				title="Apps you signed in to"
 				description="Package apps that know who you are through Sign in with Kody. An app runs with its publisher's credentials; it uses your own data or credentials only where you allowed it."
@@ -319,11 +382,12 @@ function RevokeButton(props: {
 	)
 	return (
 		<div css={revokeActionsCss}>
-			<button
+			<Button
 				type="button"
 				aria-label={
 					props.armed ? `Confirm revoke ${props.name}` : `Revoke ${props.name}`
 				}
+				variant="danger"
 				css={dangerButtonCss}
 				onClick={() => {
 					if (props.armed) props.onConfirm([...selectedIds])
@@ -347,7 +411,7 @@ function RevokeButton(props: {
 				>
 					Confirm revoke
 				</span>
-			</button>
+			</Button>
 			{props.armed ? (
 				<>
 					<AccountConnectedAppDisconnectOptions
@@ -355,13 +419,9 @@ function RevokeButton(props: {
 						selectedIds={selectedIds}
 						onChange={(ids) => setSelectedIds(ids)}
 					/>
-					<button
-						type="button"
-						css={secondaryButtonCss}
-						onClick={props.onDisarm}
-					>
+					<Button type="button" variant="secondary" onClick={props.onDisarm}>
 						Cancel
-					</button>
+					</Button>
 				</>
 			) : null}
 		</div>
@@ -386,22 +446,24 @@ function ScopeRevokeButton(props: {
 				selectedIds={selectedIds}
 				onChange={(ids) => setSelectedIds(ids)}
 			/>
-			<button
+			<Button
 				type="button"
 				aria-label={`Confirm revoke ${props.label}`}
+				variant="danger"
 				css={dangerButtonCss}
 				onClick={() => props.onConfirm([...selectedIds])}
 			>
 				Confirm revoke
-			</button>
-			<button type="button" css={secondaryButtonCss} onClick={props.onDisarm}>
+			</Button>
+			<Button type="button" variant="secondary" onClick={props.onDisarm}>
 				Cancel
-			</button>
+			</Button>
 		</div>
 	) : (
-		<button
+		<Button
 			type="button"
 			aria-label={`Revoke ${props.label}`}
+			variant="danger"
 			css={dangerButtonCss}
 			onClick={() => {
 				setSelectedIds(new Set())
@@ -409,7 +471,7 @@ function ScopeRevokeButton(props: {
 			}}
 		>
 			Revoke
-		</button>
+		</Button>
 	)
 }
 
@@ -487,7 +549,7 @@ const allowsCss: CSSObject = {
 	color: colors.text,
 	fontSize: typography.fontSize.sm,
 	display: 'grid',
-	gap: '0.15rem',
+	gap: spacing.xs,
 }
 
 const scopeRowCss: CSSObject = {
@@ -509,16 +571,6 @@ const scopeRevokeActionsCss: CSSObject = {
 	gap: spacing.xs,
 }
 
-const secondaryButtonCss: CSSObject = {
-	border: `1px solid ${colors.border}`,
-	borderRadius: radius.sm,
-	padding: `${spacing.xs} ${spacing.sm}`,
-	background: colors.surface,
-	color: colors.text,
-	font: 'inherit',
-	cursor: 'pointer',
-}
-
 const emptyCss: CSSObject = { color: colors.textMuted, margin: 0 }
 
 const markImageCss: CSSObject = {
@@ -528,4 +580,4 @@ const markImageCss: CSSObject = {
 	objectFit: 'contain',
 }
 
-const dangerButtonCss = [getDangerPillCss({ size: 'sm' }), getSwapLabelCss()]
+const dangerButtonCss = getSwapLabelCss()

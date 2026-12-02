@@ -112,12 +112,12 @@ type Scan = CredentialReferenceHandlers & {
 	constants: ReadonlyMap<string, string>
 }
 /**
- * A literal scope word, or a text-fallback computed suffix (`${` / quote +
- * `+`). The bare end-of-piece `|scope=` / `|scope=pack` form is only counted
+ * A literal package or session scope word, or a text-fallback computed
+ * suffix (`${` / quote + `+`). `|scope=user` names the caller's own secret,
+ * the same one an unscoped placeholder fills, so it is no bucket read. The bare end-of-piece `|scope=` / `|scope=pack` form is only counted
  * when {@link hasComputedScopeContinuation} proves a following expression.
  */
-const scopeSuffixPattern =
-	/\|scope=(?:(?:session|package|user)\b|\$\{|['"`]\s*\+)/
+const scopeSuffixPattern = /\|scope=(?:(?:session|package)\b|\$\{|['"`]\s*\+)/
 /** `|scope=` or a partial scope word at the end of a template/concat piece. */
 const computedScopePieceEndPattern = /\|scope=[a-z]*$/
 const textKodyMcpPattern =
@@ -324,7 +324,12 @@ function classifyNamedFields(
 		const key = getNodeName(property.key)
 		if (key == null) continue
 		if (spec.scopeFields.includes(key)) {
-			scan.add('|scope=')
+			// `scope: 'user'` is the caller's own secret, as without a scope.
+			const scope = resolveStringExpression(
+				property.value as AstNode,
+				constantsWithoutShadows(scan.constants, ancestors),
+			)
+			if (scope !== 'user') scan.add('|scope=')
 			continue
 		}
 		if (spec.fields.includes(key)) {
@@ -629,11 +634,11 @@ function readDeclaredSlotKinds(manifestSource: string | undefined) {
  * Scan every runtime-reachable module for credential references, in path
  * order. Unparseable modules fall back to a weaker text scan.
  */
-export function scanModuleCredentialReferences(
+export async function scanModuleCredentialReferences(
 	files: Record<string, string>,
 	handlersFor: (path: string, parsed: boolean) => CredentialReferenceHandlers,
 ) {
-	forEachScannableModule(files, (path, parsed, constants) => {
+	await forEachScannableModule(files, (path, parsed, constants) => {
 		const handlers = handlersFor(path, parsed != null)
 		if (parsed) {
 			detectInParsedModule(parsed, { ...handlers, constants })
@@ -646,9 +651,9 @@ export function scanModuleCredentialReferences(
 	})
 }
 
-function detectLegacyCredentialPatterns(
+async function detectLegacyCredentialPatterns(
 	files: Record<string, string>,
-): Array<PackageCodemodFinding> {
+): Promise<Array<PackageCodemodFinding>> {
 	const findings: Array<PackageCodemodFinding> = []
 	const manifestSource = Object.hasOwn(files, packageManifestPath)
 		? files[packageManifestPath]
@@ -667,7 +672,7 @@ function detectLegacyCredentialPatterns(
 		const patterns = patternsFor(packageManifestPath)
 		detectInManifest(manifestSource, (pattern) => patterns.add(pattern))
 	}
-	scanModuleCredentialReferences(files, (path) => {
+	await scanModuleCredentialReferences(files, (path) => {
 		const patterns = patternsFor(path)
 		const add = (pattern: LegacyCredentialPattern) => patterns.add(pattern)
 		return {
@@ -704,14 +709,14 @@ function detectLegacyCredentialPatterns(
 	)
 }
 
-function transformLegacyCredentialPatterns(
+async function transformLegacyCredentialPatterns(
 	files: Record<string, string>,
-): PackageCodemodTransformResult {
+): Promise<PackageCodemodTransformResult> {
 	return {
 		files,
 		changed: false,
 		changedPaths: [],
-		needsManual: detectLegacyCredentialPatterns(files),
+		needsManual: await detectLegacyCredentialPatterns(files),
 	}
 }
 

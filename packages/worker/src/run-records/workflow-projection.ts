@@ -69,6 +69,35 @@ export type WorkflowProjectionRecord = {
 	/** Package workflows: published commit resolved at enqueue (null before v14). */
 	enqueuedCommit: string | null
 	sourceRevision: WorkflowSourceRevisionPolicy | null
+	/** Latest phase a running built-in run reported; null when it reports none. */
+	progress: WorkflowProjectionProgress | null
+}
+
+/** Where a running workflow is: a phase and, when it is chunked, how far. */
+export type WorkflowProjectionProgress = {
+	phase: string
+	message: string
+	done?: number
+	total?: number
+}
+
+export function parseWorkflowProjectionProgress(
+	value: unknown,
+): WorkflowProjectionProgress | null {
+	if (typeof value !== 'string' || !value) return null
+	try {
+		const parsed = JSON.parse(value) as Partial<WorkflowProjectionProgress>
+		if (typeof parsed.phase !== 'string' || typeof parsed.message !== 'string')
+			return null
+		return {
+			phase: parsed.phase,
+			message: parsed.message,
+			...(typeof parsed.done === 'number' ? { done: parsed.done } : {}),
+			...(typeof parsed.total === 'number' ? { total: parsed.total } : {}),
+		}
+	} catch {
+		return null
+	}
 }
 
 export type WorkflowProjectionUpsertInput = {
@@ -174,9 +203,8 @@ const publishWorkflowName = 'packagePublishExternalPush'
 /**
  * Read-only recovery of package id and target commit from a durable publish
  * idempotency key, for backfilling rows queued before provenance columns were
- * filled. Keys are `<owner>:packagePublishExternalPush:[v2:]<canonical JSON>`;
- * released keys (`released:<id>`) carry nothing and return null. This never
- * builds or matches keys.
+ * filled. The optional version prefix is v2 or v3. Released keys
+ * (`released:<id>`) carry nothing and return null.
  */
 export function publishProvenanceFromIdempotencyKey(
 	key: string,
@@ -184,8 +212,7 @@ export function publishProvenanceFromIdempotencyKey(
 	const marker = `:${publishWorkflowName}:`
 	const markerIndex = key.indexOf(marker)
 	if (markerIndex <= 0) return null
-	let rest = key.slice(markerIndex + marker.length)
-	if (rest.startsWith('v2:')) rest = rest.slice('v2:'.length)
+	const rest = key.slice(markerIndex + marker.length).replace(/^v[23]:/, '')
 	try {
 		const parsed = JSON.parse(rest) as unknown
 		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {

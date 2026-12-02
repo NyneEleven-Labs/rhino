@@ -1,3 +1,4 @@
+import { seedPackageAppPublisherProfile } from '#worker/test-support/package-app-publisher-profile.ts'
 import {
 	mintPersonId,
 	ownerIdFromStored,
@@ -85,7 +86,6 @@ async function ensureSchema() {
 		entry_point TEXT NOT NULL,
 		kv_key TEXT NOT NULL,
 		dependencies_json TEXT NOT NULL DEFAULT '[]',
-		total_bytes INTEGER,
 		built_in TEXT,
 		built_context_name TEXT,
 		bundle_sha256 TEXT,
@@ -182,6 +182,12 @@ export async function setupServedPackageApp(input: {
 		now,
 		now,
 	)
+	await seedPackageAppPublisherProfile({
+		db: env.APP_DB,
+		orgId: appOwnerId,
+		packageId: savedPackage.id,
+		publisherId: ownerId,
+	})
 	await runSql(
 		`INSERT INTO entity_sources (
 			id, user_id, entity_kind, entity_id, repo_id, published_commit,

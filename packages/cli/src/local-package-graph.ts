@@ -1,3 +1,4 @@
+import { bundledWasmModulePath } from '@kody-internal/shared/wasm-bundle-plugin.ts'
 import {
 	init as initEsModuleLexer,
 	parse as parseEsModule,
@@ -7,7 +8,10 @@ import {
 	capabilityProxyUrl,
 	type CapabilityProxyClientInput,
 } from './capability-proxy.js'
-import { localWorkerModuleNames } from './local-runtime-source.js'
+import {
+	localWorkerModuleNames,
+	type WorkerdPackageModuleFile,
+} from './local-runtime-source.js'
 import {
 	capabilityProxyForbiddenMessage,
 	currentStoredTokenLifetimeAlias,
@@ -26,6 +30,10 @@ import {
 	type RequestSentStatus,
 } from './network-error.js'
 import { readPackageVersion } from './package-info.js'
+import {
+	loadPackageGraphWasm,
+	type PackageGraphWasmRef,
+} from './local-package-graph-wasm.js'
 
 /** Eager WASM init for es-module-lexer (shared across import scans). */
 const esModuleLexerReady = initEsModuleLexer()
@@ -36,6 +44,14 @@ const esModuleLexerReady = initEsModuleLexer()
  *
  * Platform tracking: https://github.com/kody-hq/kody/issues/2808
  */
+/**
+ * Module kinds this CLI can embed from a package graph. Origin refuses to
+ * send a module kind the client did not list (a CLI without `wasm-modules`
+ * never receives Wasm), so add a kind only once local execute can load it.
+ */
+export const packageGraphClientCapabilitiesHeader = 'x-kody-client-capabilities'
+export const packageGraphClientCapabilities = 'esm-modules, wasm-modules'
+
 export const localPackageGraphPath = 'v1/local-execute/package-graph'
 
 /** Linked from user-facing errors when the package-graph API is missing or blocked. */
@@ -66,11 +82,36 @@ export function synthesizePackageGraphEntry(
 	return `${lines.join('\n')}\nexport default async function main() {}\n`
 }
 
-export type LocalPackageModule = {
-	/** Exact workerd / Worker Loader module name (often a `kody:@…` specifier). */
-	name: string
-	/** ESM source embedded in the local workerd config. */
-	esModule: string
+export type LocalPackageModule =
+	| {
+			/** Exact workerd / Worker Loader module name (often a `kody:@…` specifier). */
+			name: string
+			/** ESM source embedded in the local workerd config. */
+			esModule: string
+			wasm?: never
+	  }
+	| {
+			name: string
+			/** WebAssembly bytes, embedded as a `wasm` module (a `WebAssembly.Module` default export). */
+			wasm: Uint8Array
+			esModule?: never
+	  }
+
+/**
+ * Workerd modules for the `.wasm` files a bundle imports. The bundle imports
+ * `./.__kody_wasm__/<sha256>.wasm`, so each module sits beside its importer,
+ * the same layout the server bundle uses.
+ */
+export function bundledWasmPackageModules(
+	importerName: string,
+	wasmModules: ReadonlyArray<{ sha256: string; bytes: Uint8Array }>,
+): Array<LocalPackageModule> {
+	const slash = importerName.lastIndexOf('/')
+	const dir = slash === -1 ? '' : importerName.slice(0, slash + 1)
+	return wasmModules.map((module) => ({
+		name: `${dir}${bundledWasmModulePath(module.sha256)}`,
+		wasm: module.bytes,
+	}))
 }
 
 export type LocalPackageGraph = {
@@ -183,7 +224,7 @@ export async function rewriteLocalModulesToPackageFacades(
 	const flatAliasAbsolute = `/${flatAlias}`
 	const modules: Array<LocalPackageModule> = []
 	for (const module of graph.modules) {
-		if (!module.name.startsWith('kody:@')) {
+		if (!module.name.startsWith('kody:@') || module.wasm !== undefined) {
 			modules.push(module)
 			continue
 		}
@@ -522,11 +563,20 @@ export function hasVisitorCredential(request, key) {
 export async function writePackageModuleFiles(
 	workDir: string,
 	graph: LocalPackageGraph,
-	writeFile: (path: string, data: string) => Promise<void>,
+	writeFile: (path: string, data: string | Uint8Array) => Promise<void>,
 	joinPath: (...parts: string[]) => string,
-): Promise<Array<{ name: string; file: string }>> {
-	const written: Array<{ name: string; file: string }> = []
+): Promise<Array<WorkerdPackageModuleFile>> {
+	const written: Array<WorkerdPackageModuleFile> = []
+	const names = new Set<string>()
 	for (const [index, module] of graph.modules.entries()) {
+		if (names.has(module.name)) continue
+		names.add(module.name)
+		if (module.wasm !== undefined) {
+			const file = `pkg-${index}.wasm`
+			await writeFile(joinPath(workDir, file), module.wasm)
+			written.push({ name: module.name, file, wasm: true })
+			continue
+		}
 		const file = `pkg-${index}.js`
 		const source =
 			module.name === localExecuteGatewayFetchShimModuleName
@@ -818,7 +868,12 @@ export function embedMergedBindingsInPrimaryShim(
 	const packageBindings = graph.packageBindings ?? {}
 	if (Object.keys(packageBindings).length === 0) return graph
 	const modules = graph.modules.map((module) => {
-		if (!isLocalExecuteGatewayFetchShimModuleName(module.name)) return module
+		if (
+			!isLocalExecuteGatewayFetchShimModuleName(module.name) ||
+			module.wasm !== undefined
+		) {
+			return module
+		}
 		const rewritten = rewritePackageBindingsLiteral(
 			module.esModule,
 			packageBindings,
@@ -866,6 +921,14 @@ function rewritePackageBindingsLiteral(
 
 function isPackageGraphResolutionError(error: unknown): boolean {
 	if (!(error instanceof LocalPackageGraphError)) return false
+	// The export is published but its graph cannot be served: say so instead
+	// of running without its bindings.
+	if (
+		error.code === 'package_graph_too_large' ||
+		error.code === 'package_graph_resource_limit'
+	) {
+		return false
+	}
 	return (
 		error.code === 'package_import_unresolved' ||
 		error.code === 'package_import_unpublished' ||
@@ -924,6 +987,7 @@ export async function fetchLocalPackageGraph(
 				'content-type': 'application/json',
 				authorization: `Bearer ${input.token}`,
 				'user-agent': `${cliName}/${readPackageVersion()}`,
+				[packageGraphClientCapabilitiesHeader]: packageGraphClientCapabilities,
 			},
 			body: JSON.stringify({
 				code: requestCode,
@@ -951,7 +1015,24 @@ export async function fetchLocalPackageGraph(
 		)
 	}
 
-	const graph = parsePackageGraphBody(body, required)
+	const { graph, wasmRefs } = parsePackageGraphBody(body, required)
+	if (wasmRefs.length > 0) {
+		try {
+			graph.modules.push(
+				...(await loadPackageGraphWasm({
+					refs: wasmRefs,
+					apiUrl: input.apiUrl,
+					fetchFn,
+					...(input.signal ? { signal: input.signal } : {}),
+				})),
+			)
+		} catch (error) {
+			throw new LocalPackageGraphError(
+				error instanceof Error ? error.message : String(error),
+				{ code: 'invalid_package_graph' },
+			)
+		}
+	}
 	const missing = required.filter(
 		(specifier) => !graph.modules.some((module) => module.name === specifier),
 	)
@@ -971,7 +1052,7 @@ export async function fetchLocalPackageGraph(
 function parsePackageGraphBody(
 	body: unknown,
 	imports: Array<string>,
-): LocalPackageGraph {
+): { graph: LocalPackageGraph; wasmRefs: Array<PackageGraphWasmRef> } {
 	if (!isRecord(body) || !Array.isArray(body.modules)) {
 		throw new LocalPackageGraphError(
 			`Kody package-graph response was missing a modules array. ${localPackageGraphPlatformIssueUrl}`,
@@ -979,6 +1060,7 @@ function parsePackageGraphBody(
 		)
 	}
 	const modules: Array<LocalPackageModule> = []
+	const wasmRefs: Array<PackageGraphWasmRef> = []
 	for (const entry of body.modules) {
 		if (
 			!isRecord(entry) ||
@@ -989,6 +1071,30 @@ function parsePackageGraphBody(
 				`Kody package-graph response included a module without a name. ${localPackageGraphPlatformIssueUrl}`,
 				{ code: 'invalid_package_graph' },
 			)
+		}
+		if (entry.wasm !== undefined) {
+			const wasm = entry.wasm
+			if (
+				!isRecord(wasm) ||
+				typeof wasm.sha256 !== 'string' ||
+				!/^[0-9a-f]{64}$/.test(wasm.sha256) ||
+				typeof wasm.byteSize !== 'number' ||
+				(wasm.base64 !== undefined && typeof wasm.base64 !== 'string') ||
+				(wasm.grant !== undefined && typeof wasm.grant !== 'string')
+			) {
+				throw new LocalPackageGraphError(
+					`Kody package-graph module ${JSON.stringify(entry.name)} has a malformed wasm entry. ${localPackageGraphPlatformIssueUrl}`,
+					{ code: 'invalid_package_graph' },
+				)
+			}
+			wasmRefs.push({
+				name: entry.name,
+				sha256: wasm.sha256,
+				byteSize: wasm.byteSize,
+				...(typeof wasm.base64 === 'string' ? { base64: wasm.base64 } : {}),
+				...(typeof wasm.grant === 'string' ? { grant: wasm.grant } : {}),
+			})
+			continue
 		}
 		const esModule =
 			typeof entry.esModule === 'string'
@@ -1012,10 +1118,13 @@ function parsePackageGraphBody(
 	const packageBindings = parseStringRecord(body.packageBindings)
 	const packageIdsByImport = parseStringRecord(body.packageIdsByImport)
 	return {
-		modules,
-		imports: reportedImports,
-		packageBindings,
-		packageIdsByImport,
+		graph: {
+			modules,
+			imports: reportedImports,
+			packageBindings,
+			packageIdsByImport,
+		},
+		wasmRefs,
 	}
 }
 
@@ -1098,7 +1207,7 @@ function describePackageGraphFailure(
 		return new LocalPackageGraphError(
 			failure?.message ??
 				`Could not resolve saved package import(s) for local bundling (${importList}).${detail}`,
-			{ status, code },
+			{ status, code, details: failure?.details ?? null },
 		)
 	}
 	return new LocalPackageGraphError(
@@ -1118,9 +1227,11 @@ async function readJson(response: Response): Promise<unknown> {
 	}
 }
 
-function readErrorBody(
-	body: unknown,
-): { code: string | null; message: string } | null {
+function readErrorBody(body: unknown): {
+	code: string | null
+	message: string
+	details?: Record<string, unknown>
+} | null {
 	if (!isRecord(body) || body.error == null) return null
 	const { error } = body
 	if (typeof error === 'string') return { code: null, message: error }
@@ -1133,6 +1244,7 @@ function readErrorBody(
 		return {
 			code,
 			message: preferActionableInvalidParametersMessage(error, message),
+			...(isRecord(error.details) ? { details: error.details } : {}),
 		}
 	}
 	return { code: null, message: String(error) }

@@ -38,6 +38,10 @@ import {
 	type AccountActivityTriageFilter,
 	type AccountActivityViewFilter,
 } from '#universal/account-activity-filters.ts'
+import {
+	outboundTimeoutMs,
+	withDeadline,
+} from '@kody-internal/shared/with-deadline.ts'
 
 export {
 	readAccountActivityFilters,
@@ -142,10 +146,17 @@ async function loadPackageAppPerformance(input: {
 }): Promise<PackageAppCpuSummary | null> {
 	if (input.cursor) return null
 	try {
-		return await runLogRpc({
-			env: input.env,
-			userId: input.userId,
-		}).packageAppCpuSummary()
+		return await withDeadline(
+			{
+				label: 'run_log.package_app_cpu_summary',
+				timeoutMs: outboundTimeoutMs.durableObject,
+			},
+			() =>
+				runLogRpc({
+					env: input.env,
+					userId: input.userId,
+				}).packageAppCpuSummary(),
+		)
 	} catch (error) {
 		console.warn('activity-package-app-performance-failed', {
 			error: error instanceof Error ? error.message : String(error),
@@ -218,7 +229,9 @@ function readMetadataString(
 	return typeof value === 'string' && value.trim() ? value : null
 }
 
-function toListItem(run: RunRecord): AccountActivityRunListItem {
+export function toActivityRunListItem(
+	run: RunRecord,
+): AccountActivityRunListItem {
 	return {
 		id: run.id,
 		surface: run.surface,
@@ -247,7 +260,7 @@ async function toDetail(
 	serverTiming?: Array<ServerTimingEntry>,
 ): Promise<AccountActivityRunDetail> {
 	return {
-		...toListItem(run),
+		...toActivityRunListItem(run),
 		kodyId: run.kodyId,
 		sourceId: run.sourceId,
 		publishedCommit: run.publishedCommit,
@@ -275,7 +288,7 @@ async function toDetail(
 	}
 }
 
-function summarySince(now: Date) {
+export function activitySummarySince(now: Date) {
 	return new Date(now.getTime() - accountActivitySummaryWindowMs).toISOString()
 }
 
@@ -304,7 +317,7 @@ export async function loadAccountActivityData(input: {
 		triageFilter,
 		cursor,
 	} = input
-	const since = summarySince(now)
+	const since = activitySummarySince(now)
 
 	const [summary, page, selectedRecord, toggleChanges, packageAppPerformance] =
 		await Promise.all([
@@ -326,11 +339,18 @@ export async function loadAccountActivityData(input: {
 				cursor,
 			}),
 			selectedRunId
-				? getRunRecord({
-						env: input.env,
-						userId,
-						runId: selectedRunId,
-					})
+				? withDeadline(
+						{
+							label: 'run_log.get_run',
+							timeoutMs: outboundTimeoutMs.durableObject,
+						},
+						() =>
+							getRunRecord({
+								env: input.env,
+								userId,
+								runId: selectedRunId,
+							}),
+					)
 				: Promise.resolve(null),
 			loadToggleChanges({
 				env: input.env,
@@ -356,7 +376,7 @@ export async function loadAccountActivityData(input: {
 			resolved: summary.resolved,
 			running: summary.running,
 		},
-		runs: page.runs.map(toListItem),
+		runs: page.runs.map(toActivityRunListItem),
 		nextCursor: page.nextCursor,
 		selectedRun: selectedRecord
 			? await toDetail(

@@ -1,4 +1,12 @@
 import * as Sentry from '@sentry/cloudflare'
+import {
+	beginD1ReplicaReads,
+	installD1ReplicaReads,
+	renderWithReplicaReads,
+} from '#worker/d1-replica-reads.ts'
+import { runWithDeferredWork } from '#worker/deferred-work.ts'
+import { runWithRequestContext } from '#worker/request-context.ts'
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
 import { OAuthProvider } from '@cloudflare/workers-oauth-provider'
 import { getWorkerSentryOptions } from './sentry-options.ts'
 import { handleRequest } from '../start/http-entry.ts'
@@ -22,6 +30,7 @@ import {
 	createMcpBrowserLandingResponse,
 	createMcpMissingCredentialResponse,
 	handleMcpRequest,
+	handleOriginProtectedResourceMetadataRequest,
 	hasMcpBearerCredential,
 	isBrowserMcpNavigation,
 	mcpCorsHeadersForRequest,
@@ -79,7 +88,9 @@ import { handleQueueBatch } from '#worker/queue-handler.ts'
 import { handleDrRestoreRequest } from '#worker/dr/dr-restore.ts'
 import { handleDrExportRequest } from '#worker/dr/dr-export-maintenance.ts'
 import {
+	d1PacedForceFullBasePath,
 	d1PacedStatusPath,
+	handleD1PacedForceFullBaseRequest,
 	handleD1PacedStatusRequest,
 } from '#worker/dr/d1-paced-status.ts'
 import { handleDoPitrRequest } from '#worker/dr/do-pitr-maintenance.ts'
@@ -106,32 +117,28 @@ import { handleOidcLogoutRequest } from '#worker/oidc/logout.ts'
 import { enrichOAuthTokenResponse } from '#worker/oidc/token-enrichment.ts'
 import { handleMcpOAuthTokenRequest } from '#worker/oauth-refresh-family.ts'
 import { runWithDynamicWorkerEvaluationBudget } from '#worker/dynamic-worker-evaluation-budget.ts'
+import { mediaType } from '@kody-internal/shared/media-type.ts'
+import { isolateMemo } from '#worker/isolate-memo.ts'
 
 // Immutable caching is only safe when asset URLs are versioned by a real
 // commit sha. In local dev the build id falls back to a constant ('dev'), so
 // an immutable header would pin browsers to a stale bundle across rebuilds.
 type LegacyMcpFetch = Parameters<typeof handleMcpRequest>[0]['fetchMcp']
-let legacyMcpFetchMemo: Promise<LegacyMcpFetch> | null = null
 
 /**
  * The legacy MCP lane routes through the `MCP` Durable Object stub via the
  * agents SDK. Loading `./mcp/index.ts` statically would evaluate the agents
  * and MCP server SDKs during Worker startup; the first legacy request pays
  * for it instead and the served fetch is cached for the isolate.
+ * Remove when: MCP protocol metrics show no 2025-era lane traffic.
  */
-function loadLegacyMcpFetch(): Promise<LegacyMcpFetch> {
-	legacyMcpFetchMemo ??= import('./mcp/index.ts')
-		.then(
-			({ MCP }) =>
-				MCP.serve(mcpResourcePath, { binding: 'MCP_OBJECT' })
-					.fetch as LegacyMcpFetch,
-		)
-		.catch((error: unknown) => {
-			legacyMcpFetchMemo = null
-			throw error
-		})
-	return legacyMcpFetchMemo
-}
+const loadLegacyMcpFetch: () => Promise<LegacyMcpFetch> = isolateMemo(() =>
+	import('./mcp/index.ts').then(
+		({ MCP }) =>
+			MCP.serve(mcpResourcePath, { binding: 'MCP_OBJECT' })
+				.fetch as LegacyMcpFetch,
+	),
+)
 
 function shouldApplyLongLivedAssetCaching(pathname: string, env: Env) {
 	if (
@@ -142,11 +149,7 @@ function shouldApplyLongLivedAssetCaching(pathname: string, env: Env) {
 		return true
 	const commitSha = (env as { APP_COMMIT_SHA?: string }).APP_COMMIT_SHA?.trim()
 	if (!commitSha) return false
-	return (
-		pathname === '/client-entry.js' ||
-		pathname === '/styles.css' ||
-		pathname.startsWith('/assets/')
-	)
+	return pathname === '/client-entry.js' || pathname === '/styles.css'
 }
 
 // Credential-accepting POST endpoints share one per-IP auth rate-limit bucket
@@ -166,6 +169,7 @@ const authDocumentFormPaths = new Set(['/login', '/verify'])
 // Sign-in documents a limited browser is sent to without the app bundle.
 const plainDocumentPaths = new Set([
 	...authDocumentFormPaths,
+	'/restore-account',
 	packageAppOauthPaths.authorize,
 ])
 
@@ -229,11 +233,25 @@ const appHandler = withCors({
 			})
 		}
 
-		if (request.method === 'POST' && rateLimitedAuthPaths.has(url.pathname)) {
+		if (
+			request.method === 'POST' &&
+			(rateLimitedAuthPaths.has(url.pathname) ||
+				url.pathname.startsWith('/claim/'))
+		) {
 			const ip = getRequestIp(request) ?? 'unknown'
 			const rateLimitKey = `auth:ip:${ip}`
 			const result = await checkAuthRateLimit(env, rateLimitKey)
 			if (!result.allowed) {
+				if (url.pathname.startsWith('/claim/')) {
+					await discardUnreadRequestBody(request)
+					return new Response(null, {
+						status: 303,
+						headers: {
+							Location: `${url.pathname}?error=rate_limited`,
+							'Retry-After': String(result.retryAfterSeconds ?? 60),
+						},
+					})
+				}
 				// A non-JSON social-login start is a document navigation, so a
 				// JSON 429 body would render as raw text; bounce back to the
 				// login page instead. 303 forces a GET. (The first-party UI
@@ -297,7 +315,10 @@ const appHandler = withCors({
 			const body = (await request
 				.clone()
 				.json()
-				.catch(() => ({}))) as Record<string, unknown>
+				.catch((error: unknown) => {
+					reportHandledError('verify-public-form-protection-body-json', error)
+					return {}
+				})) as Record<string, unknown>
 			const protection = await verifyPublicFormProtection({
 				env,
 				request,
@@ -352,6 +373,10 @@ const appHandler = withCors({
 
 		if (url.pathname === d1PacedStatusPath) {
 			return handleD1PacedStatusRequest(request, env)
+		}
+
+		if (url.pathname === d1PacedForceFullBasePath) {
+			return handleD1PacedForceFullBaseRequest(request, env)
 		}
 
 		if (url.pathname === '/__maintenance/do-pitr') {
@@ -456,15 +481,25 @@ const oauthProvidersByResource = new Map<string, OAuthProvider>()
 
 const mcpApiHandler = {
 	async fetch(request: Request, env: Env, ctx: ExecutionContext) {
-		return handleMcpRequest({
-			request,
-			env,
-			ctx,
-			fetchMcp: (mcpRequest, mcpEnv, mcpContext) =>
-				loadLegacyMcpFetch().then((fetchLegacy) =>
-					fetchLegacy(mcpRequest, mcpEnv, mcpContext),
-				),
-		})
+		installD1ReplicaReads(env)
+		return runWithDeferredWork(
+			(promise) => ctx.waitUntil(promise),
+			() =>
+				runWithRequestContext(request, () => {
+					beginD1ReplicaReads(request, env, 'mcp')
+					return renderWithReplicaReads(request, (attempt) =>
+						handleMcpRequest({
+							request: attempt,
+							env,
+							ctx,
+							fetchMcp: (mcpRequest, mcpEnv, mcpContext) =>
+								loadLegacyMcpFetch().then((fetchLegacy) =>
+									fetchLegacy(mcpRequest, mcpEnv, mcpContext),
+								),
+						}),
+					)
+				}),
+		)
 	},
 } satisfies ExportedHandler<Env>
 
@@ -554,12 +589,15 @@ const internalTokenGrantTypes = new Set([
  * RFC 8628 device grant or the auth.md claim grant (ADR 0091).
  */
 async function readInternalTokenGrantForm(request: Request) {
-	const contentType = request.headers.get('Content-Type') ?? ''
-	if (!contentType.includes('application/x-www-form-urlencoded')) return null
+	const contentType = mediaType(request.headers.get('Content-Type'))
+	if (contentType !== 'application/x-www-form-urlencoded') return null
 	const form = await request
 		.clone()
 		.formData()
-		.catch(() => null)
+		.catch((error: unknown) => {
+			reportHandledError('read-internal-token-grant-form', error)
+			return null
+		})
 	const grantType = form?.get('grant_type')
 	return form &&
 		typeof grantType === 'string' &&
@@ -659,6 +697,7 @@ async function readRequestTextUpTo(
 	let timedOut = false
 	const timeoutId = setTimeout(() => {
 		timedOut = true
+		// oxlint-disable-next-line kody-custom/no-floating-promise -- Timeout cleanup must not wait for cancellation of the original request body.
 		void reader.cancel()
 	}, deadlineMs)
 	try {
@@ -672,6 +711,7 @@ async function readRequestTextUpTo(
 				// Do not await cancel: tee-branch cancellation can stay pending
 				// until the sibling branch is consumed, which would stall
 				// oauthProvider.fetch on the original request.
+				// oxlint-disable-next-line kody-custom/no-floating-promise -- Tee-branch cancellation can wait for the sibling request body.
 				void reader.cancel()
 				return null
 			}
@@ -747,7 +787,8 @@ async function peekMcpJsonRpcRequestIds(
 			peek: classifyParsedMcpJsonRpcBody(JSON.parse(text)),
 			cloned: true,
 		}
-	} catch {
+	} catch (error) {
+		reportHandledError('peek-mcp-json-rpc-request-ids', error)
 		return { peek: { kind: 'unknown' }, cloned: true }
 	}
 }
@@ -991,13 +1032,10 @@ async function handleOriginAppFetch(
 	// hosts. Runs after the API-shaped surfaces (package apps, webhooks) so
 	// those keep serving on every attached host, and skips MCP/OAuth/auth/
 	// health paths itself. No-op unless APP_LEGACY_REDIRECT is enabled.
+	// Permanent: saved MCP client configs keep pointing at legacy app hosts, so those hosts keep serving.
 	const legacyHostRedirect = getLegacyHostRedirectResponse({ request, env })
 	if (legacyHostRedirect) return legacyHostRedirect
 
-	// OAuthProvider serves this URL first and defaults `resource` to the origin only.
-	// MCP clients must use `<origin>/mcp` as the resource (RFC 8707) to match our
-	// token audience; otherwise authorize stores origin but the token request sends
-	// `/mcp` → invalid_target. Serve the same document as the `/mcp` metadata path.
 	const clientIdMetadataResponse =
 		handleMcpClientIdMetadataRequest(request) ??
 		handleCliClientIdMetadataRequest(request)
@@ -1046,9 +1084,9 @@ async function handleOriginAppFetch(
 	}
 
 	// RFC 9728 PRM for `/mcp` is served by OAuthProvider once
-	// `resourceMetadata.resource` is set (path-aware URL only:
+	// `resourceMetadata.resource` is set (path-aware URL:
 	// `/.well-known/oauth-protected-resource/mcp`). Do not serve a second
-	// custom document here — it would diverge from the library's audience.
+	// `/mcp` document here: it would diverge from the library's audience.
 
 	// OAuthProvider v1 rejects a non-loopback `http:` resource URI, and the
 	// resource is derived from the request origin. Upgrade plain-HTTP requests
@@ -1056,6 +1094,15 @@ async function handleOriginAppFetch(
 	const appOrigin = getAppBaseUrl({ env, requestUrl: request.url })
 	const insecureRedirect = getInsecureOriginRedirect(appOrigin, url)
 	if (insecureRedirect) return insecureRedirect
+
+	// The provider only knows the `/mcp` resource, so the origin's own PRM (a
+	// different resource identifier, not an alias) is answered here.
+	if (url.pathname === protectedResourceMetadataPath) {
+		return addOAuthDiscoveryCorsHeaders(
+			handleOriginProtectedResourceMetadataRequest(request, appOrigin),
+			request,
+		)
+	}
 
 	const meHandleRedirect = await handleMeHandleRedirect(request, env, url)
 	if (meHandleRedirect) return meHandleRedirect

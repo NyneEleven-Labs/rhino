@@ -83,7 +83,7 @@ function isMarketingDocsPath(path: string) {
 	return slug ? isPublicDocSlug(slug) : false
 }
 
-/** Legacy `/guides` URLs follow the same public-vs-admin split as `/docs`. */
+/** Permanent: Legacy `/guides` URLs follow the same public-vs-admin split as `/docs`. */
 function isMarketingGuidesPath(path: string) {
 	if (path === '/guides' || path === '/guides.md' || path === '/guides.json') {
 		return true

@@ -3,10 +3,12 @@ import type { WorkerLoaderModules } from '#worker/worker-loader-types.ts'
 import type { EntitySourceRow } from '#worker/repo/types.ts'
 import { repoRelativeSourceFiles } from '#worker/repo/published-source-files.ts'
 import {
-	createBundleArtifactManifest,
-	parseStoredBundleArtifactManifest,
-	type BundleArtifactManifest,
-} from './bundle-artifact-manifest.ts'
+	hydrateWasmModuleRecords,
+	wasmModuleRecordsForTemplate,
+	writeWasmModuleRecord,
+	type SerializedWasmModuleRef,
+	type WasmModuleRecords,
+} from './package-wasm-modules.ts'
 import {
 	restoreLinkedArtifactGroups,
 	storeLinkedArtifactGroups,
@@ -14,6 +16,7 @@ import {
 import { repairInlinedFacadeBindingsInArtifact } from './inlined-facade-binding-repair.ts'
 import {
 	isRepairableArtifactKind,
+	repairGlobalObjectFetchReadsInArtifact,
 	repairPreBindingPublishedArtifact,
 } from './pre-binding-artifact-repair.ts'
 
@@ -106,6 +109,7 @@ type SerializedWorkerLoaderModule =
 			text?: string
 			dataBase64?: string
 			json?: object
+			wasm?: SerializedWasmModuleRef
 	  }
 
 export type PublishedSourceSnapshot = {
@@ -171,12 +175,6 @@ export type PublishedBundleArtifact = {
 	 * See `pre-binding-artifact-repair.ts`.
 	 */
 	packageBindingRewrite?: number
-	/**
-	 * Role and size of each stored module, written with the artifact. Absent
-	 * on artifacts stored before the manifest existed, and on an artifact that
-	 * was changed in memory after it was read.
-	 */
-	manifest?: BundleArtifactManifest
 }
 
 type StoredPublishedBundleArtifact = Omit<
@@ -184,6 +182,8 @@ type StoredPublishedBundleArtifact = Omit<
 	'modules'
 > & {
 	modules: Record<string, SerializedWorkerLoaderModule>
+	/** Bytes or pointers for every `{ wasm: { sha256 } }` module entry. */
+	wasmModules?: WasmModuleRecords
 	/**
 	 * Present on platform-injection-built artifacts from before decision
 	 * 0057. Readers reject those payloads so Remix-injected modules stop
@@ -221,35 +221,77 @@ function getBundleArtifactsKv(env: Env) {
 	return kv
 }
 
-function serializeWorkerLoaderModules(
-	modules: WorkerLoaderModules,
-): Record<string, SerializedWorkerLoaderModule> {
-	return Object.fromEntries(
-		Object.entries(modules).map(([path, module]) => {
-			if (typeof module === 'string') {
-				return [path, module]
-			}
-			return [
-				path,
-				{
-					...(module.js !== undefined ? { js: module.js } : {}),
-					...(module.cjs !== undefined ? { cjs: module.cjs } : {}),
-					...(module.text !== undefined ? { text: module.text } : {}),
-					...(module.data !== undefined
-						? { dataBase64: bytesToBase64(new Uint8Array(module.data)) }
-						: {}),
-					...(module.json !== undefined ? { json: module.json } : {}),
-				} satisfies SerializedWorkerLoaderModule,
-			]
-		}),
-	)
+async function serializeWorkerLoaderModules(input: {
+	env: Env
+	modules: WorkerLoaderModules
+}): Promise<{
+	modules: Record<string, SerializedWorkerLoaderModule>
+	wasmModules: WasmModuleRecords
+}> {
+	const wasmModules: WasmModuleRecords = {}
+	const entries: Array<[string, SerializedWorkerLoaderModule]> = []
+	for (const [path, module] of Object.entries(input.modules)) {
+		if (typeof module === 'string') {
+			entries.push([path, module])
+			continue
+		}
+		let wasm: SerializedWasmModuleRef | undefined
+		if (module.wasm !== undefined) {
+			wasm = await writeWasmModuleRecord({
+				env: input.env,
+				bytes: module.wasm,
+				records: wasmModules,
+			})
+		}
+		entries.push([
+			path,
+			{
+				...(module.js !== undefined ? { js: module.js } : {}),
+				...(module.cjs !== undefined ? { cjs: module.cjs } : {}),
+				...(module.text !== undefined ? { text: module.text } : {}),
+				...(module.data !== undefined
+					? { dataBase64: bytesToBase64(new Uint8Array(module.data)) }
+					: {}),
+				...(module.json !== undefined ? { json: module.json } : {}),
+				...(wasm ? { wasm } : {}),
+			} satisfies SerializedWorkerLoaderModule,
+		])
+	}
+	return { modules: Object.fromEntries(entries), wasmModules }
 }
 
-function deserializeWorkerLoaderModules(
-	modules: Record<string, SerializedWorkerLoaderModule>,
-): WorkerLoaderModules {
+async function deserializeWorkerLoaderModules(input: {
+	env: Env
+	modules: Record<string, SerializedWorkerLoaderModule>
+	wasmModules: WasmModuleRecords | undefined
+}): Promise<WorkerLoaderModules> {
+	const wasmShas = Object.values(input.modules).flatMap((module) =>
+		typeof module !== 'string' && module.wasm ? [module.wasm.sha256] : [],
+	)
+	const artifactRecordReads = new Map<
+		string,
+		Promise<WasmModuleRecords | null>
+	>()
+	const wasmBytes =
+		wasmShas.length > 0
+			? await hydrateWasmModuleRecords({
+					env: input.env,
+					records: input.wasmModules,
+					shas: wasmShas,
+					readArtifactRecords: (kvKey) => {
+						let read = artifactRecordReads.get(kvKey)
+						if (!read) {
+							read = getBundleArtifactsKv(input.env)
+								.get<{ wasmModules?: WasmModuleRecords }>(kvKey, 'json')
+								.then((stored) => stored?.wasmModules ?? null)
+							artifactRecordReads.set(kvKey, read)
+						}
+						return read
+					},
+				})
+			: null
 	return Object.fromEntries(
-		Object.entries(modules).map(([path, module]) => {
+		Object.entries(input.modules).map(([path, module]) => {
 			if (typeof module === 'string') {
 				return [path, module]
 			}
@@ -263,6 +305,9 @@ function deserializeWorkerLoaderModules(
 						? { data: base64ToBytes(module.dataBase64).buffer }
 						: {}),
 					...(module.json !== undefined ? { json: module.json } : {}),
+					...(module.wasm !== undefined
+						? { wasm: wasmBytes!.get(module.wasm.sha256)! }
+						: {}),
 				},
 			]
 		}),
@@ -752,25 +797,41 @@ export async function writePublishedBundleArtifact(input: {
 			entryPoint: input.artifact.entryPoint,
 		})
 	const kv = getBundleArtifactsKv(input.env)
+	const serializedModules = await serializeWorkerLoaderModules({
+		env: input.env,
+		modules: input.artifact.modules,
+	})
 	const { modules, linkedArtifacts } = await storeLinkedArtifactGroups({
 		kv,
 		sourceId: input.artifact.sourceId,
 		publishedCommit: input.artifact.publishedCommit,
-		modules: serializeWorkerLoaderModules(input.artifact.modules),
+		modules: serializedModules.modules,
 	})
-	const serialized = JSON.stringify({
+	const hasWasmModules = Object.keys(serializedModules.wasmModules).length > 0
+	const stored = {
 		...input.artifact,
 		modules,
 		...(linkedArtifacts.length > 0 ? { linkedArtifacts } : {}),
-		// Always derived from the modules being written, never carried over.
-		manifest: createBundleArtifactManifest(input.artifact),
-	})
+	}
+	const serialized = JSON.stringify(
+		hasWasmModules
+			? { ...stored, wasmModules: serializedModules.wasmModules }
+			: stored,
+	)
 	await Promise.all([
 		kv.put(kvKey, serialized),
 		writePackageAppWorkerTemplatePart({
 			kv,
 			artifact: input.artifact,
-			serialized,
+			serialized: hasWasmModules
+				? JSON.stringify({
+						...stored,
+						wasmModules: wasmModuleRecordsForTemplate({
+							records: serializedModules.wasmModules,
+							artifactKvKey: kvKey,
+						}),
+					})
+				: serialized,
 		}),
 	])
 	return kvKey
@@ -874,7 +935,7 @@ export async function readPackageAppWorkerTemplate(input: {
 			? kv.get(buildPackageAppClientPointerKvKey(identity), 'json')
 			: null,
 	])
-	const app = parseStoredPublishedBundleArtifact(storedApp)
+	const app = await parseStoredPublishedBundleArtifact(input.env, storedApp)
 	const appMatches =
 		app?.kind === 'app' &&
 		app.sourceId === input.sourceId &&
@@ -902,7 +963,8 @@ export async function readPublishedBundleArtifact(input: {
 	kvKey: string
 }) {
 	const kv = getBundleArtifactsKv(input.env)
-	return parseStoredPublishedBundleArtifact(
+	return await parseStoredPublishedBundleArtifact(
+		input.env,
 		await restoreLinkedArtifactGroups({
 			kv,
 			stored: await kv.get(input.kvKey, 'json'),
@@ -910,35 +972,16 @@ export async function readPublishedBundleArtifact(input: {
 	)
 }
 
-function parseStoredPublishedBundleArtifact(
+async function parseStoredPublishedBundleArtifact(
+	env: Env,
 	stored: unknown,
-): PublishedBundleArtifact | null {
-	const loaded = parseStoredPublishedBundleArtifactAsStored(stored)
-	// Browser bundles (`app-client`) are served byte-identical: the pre-binding
-	// repair imports the shared runtime module, which only resolves inside a
-	// Worker isolate. Only isolate-loaded kinds get the read-time repair.
-	if (!loaded || !isRepairableArtifactKind(loaded.kind)) return loaded
-	const { manifest, ...unrepaired } = loaded
-	const repaired = repairInlinedFacadeBindingsInArtifact(
-		repairPreBindingPublishedArtifact(unrepaired),
-	)
-	// A read-time repair rewrites module source, so the stored sizes no longer
-	// describe what is served.
-	return manifest && repaired.modules === loaded.modules
-		? { ...repaired, manifest }
-		: repaired
-}
-
-/** The artifact exactly as stored, before any read-time repair. */
-function parseStoredPublishedBundleArtifactAsStored(
-	stored: unknown,
-): PublishedBundleArtifact | null {
+): Promise<PublishedBundleArtifact | null> {
 	if (!stored || typeof stored !== 'object') return null
 	const artifact = stored as StoredPublishedBundleArtifact
 	if (!isUsableStoredPublishedBundleArtifact(artifact)) {
 		return null
 	}
-	const loaded = {
+	const loaded: PublishedBundleArtifact = {
 		version: artifact.version,
 		kind: artifact.kind,
 		artifactName: artifact.artifactName,
@@ -954,100 +997,25 @@ function parseStoredPublishedBundleArtifactAsStored(
 					sourceId: artifact.packageContext.sourceId ?? artifact.sourceId,
 				}
 			: null,
-		modules: deserializeWorkerLoaderModules(artifact.modules),
+		modules: await deserializeWorkerLoaderModules({
+			env,
+			modules: artifact.modules,
+			wasmModules: artifact.wasmModules,
+		}),
 		createdAt: artifact.createdAt,
 		...(artifact.packageBindingRewrite === undefined
 			? {}
 			: { packageBindingRewrite: artifact.packageBindingRewrite }),
-	} satisfies PublishedBundleArtifact
-	const manifest = parseStoredBundleArtifactManifest(
-		(stored as { manifest?: unknown }).manifest,
-		Object.keys(loaded.modules),
+	}
+	// Browser bundles (`app-client`) are served byte-identical: the pre-binding
+	// repair imports the shared runtime module, which only resolves inside a
+	// Worker isolate. Only isolate-loaded kinds get the read-time repair.
+	if (!isRepairableArtifactKind(loaded.kind)) return loaded
+	return repairInlinedFacadeBindingsInArtifact(
+		await repairGlobalObjectFetchReadsInArtifact(
+			await repairPreBindingPublishedArtifact(loaded),
+		),
 	)
-	return manifest ? { ...loaded, manifest } : loaded
-}
-
-export type StoredBundleArtifactManifestBackfill =
-	| { status: 'written' | 'would_write' | 'already'; totalBytes: number }
-	| { status: 'missing' | 'unusable' | 'read_failed' }
-
-/**
- * Adds a manifest to a stored artifact written before manifests existed.
- * Only the manifest is added: the stored modules are written back as read,
- * with no read-time repair. A package app's template copy gets the same
- * manifest.
- */
-export async function backfillStoredBundleArtifactManifest(input: {
-	env: Env
-	kvKey: string
-	dryRun: boolean
-}): Promise<StoredBundleArtifactManifestBackfill> {
-	const kv = getBundleArtifactsKv(input.env)
-	const result = await backfillManifestAtKey({ ...input, kv })
-	if (result.status !== 'written') return result
-	const { artifact } = result
-	if (artifact.kind === 'app' && artifact.artifactName === null) {
-		await backfillManifestAtKey({
-			kv,
-			kvKey: buildPackageAppWorkerTemplateKvKey(artifact),
-			dryRun: false,
-		})
-	}
-	return { status: 'written', totalBytes: result.totalBytes }
-}
-
-function parseJsonOrUndefined(text: string): unknown {
-	try {
-		return JSON.parse(text)
-	} catch {
-		return undefined
-	}
-}
-
-async function backfillManifestAtKey(input: {
-	kv: KVNamespace
-	kvKey: string
-	dryRun: boolean
-}): Promise<
-	| { status: 'would_write' | 'already'; totalBytes: number }
-	| { status: 'written'; totalBytes: number; artifact: PublishedBundleArtifact }
-	| { status: 'missing' | 'unusable' | 'read_failed' }
-> {
-	// A KV read that throws says nothing about the artifact: report it apart
-	// from an artifact that was read and cannot be used.
-	let text: string | null
-	let stored: unknown
-	let restored: unknown
-	try {
-		text = await input.kv.get(input.kvKey, 'text')
-		if (text === null) return { status: 'missing' }
-		stored = parseJsonOrUndefined(text)
-		if (stored === undefined) return { status: 'unusable' }
-		restored = await restoreLinkedArtifactGroups({ kv: input.kv, stored })
-	} catch {
-		return { status: 'read_failed' }
-	}
-	let artifact: PublishedBundleArtifact | null
-	let manifest: BundleArtifactManifest
-	// A module entry that is not a module throws.
-	try {
-		artifact = parseStoredPublishedBundleArtifactAsStored(restored)
-		if (!artifact) return { status: 'unusable' }
-		if (artifact.manifest) {
-			return { status: 'already', totalBytes: artifact.manifest.totalBytes }
-		}
-		manifest = createBundleArtifactManifest(artifact)
-	} catch {
-		return { status: 'unusable' }
-	}
-	if (input.dryRun) {
-		return { status: 'would_write', totalBytes: manifest.totalBytes }
-	}
-	await input.kv.put(
-		input.kvKey,
-		JSON.stringify({ ...(stored as object), manifest }),
-	)
-	return { status: 'written', totalBytes: manifest.totalBytes, artifact }
 }
 
 export async function deletePublishedBundleArtifact(input: {

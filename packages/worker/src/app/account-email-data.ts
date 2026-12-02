@@ -1,5 +1,6 @@
 import type { OwnerId } from '@kody-internal/shared/owner-person-ids.ts'
 import { authorize } from '#worker/authorization/authorize.ts'
+import { loadReadableEmailInboxIds } from '#worker/email/authorize-email-message.ts'
 import { isPersonalOrg } from '#worker/orgs/is-personal-org.ts'
 import {
 	entitlementEmailForOwner,
@@ -39,6 +40,7 @@ import type {
 import { readEmailMessageViewParam } from '#universal/email-message-view.ts'
 import { orgResourcePath } from '#universal/org-pages.ts'
 import { resolveEntitlementLimit, type PlanName } from '#universal/plans.ts'
+import { listNarrowableEmailCatchAlls } from '#worker/enablements/repo.ts'
 import { andLiveDeletedAtSql } from '#worker/soft-delete/live-sql.ts'
 import {
 	getUserEntitlement,
@@ -93,6 +95,11 @@ export type AccountEmailSenderClassification =
 	| 'member'
 	| 'authenticated'
 	| 'unverified'
+
+export type AccountEmailNarrowCatchAll = {
+	kody_id: string
+	enablement_id: string
+}
 
 export type AccountEmailEnableSender = {
 	sender: { kind: 'member' | 'address'; value: string }
@@ -166,6 +173,12 @@ export type AccountEmailMessageDetail = AccountEmailMessageListItem & {
 	delivery_events: Array<AccountEmailDeliveryEvent>
 	/** Package approval for this sender. Null when the sender cannot be enabled. */
 	enable_sender: AccountEmailEnableSender | null
+	/**
+	 * The viewer's own packages that still run this kind of mail for any
+	 * authenticated sender (carried over by ADR 0074) and can be limited to
+	 * this message's sender.
+	 */
+	narrow_catch_alls: Array<AccountEmailNarrowCatchAll>
 }
 
 /**
@@ -434,8 +447,12 @@ async function listOrgPackageKodyIds(db: D1Database, orgId: OwnerId) {
 async function loadSelectedMessage(input: {
 	env: Env
 	stableUserId: OwnerId
+	/** The signed-in person; their own catch-all rules are offered for narrowing. */
+	viewerUserId: string
 	orgSlug: string | null
 	messageId: string
+	/** Inboxes the viewer can read; null when they can read the whole mailbox. */
+	readableInboxIds: ReadonlyArray<string> | null
 }): Promise<AccountEmailMessageDetail | null> {
 	const message = await getOwnerEmailMessageById({
 		env: input.env,
@@ -443,6 +460,12 @@ async function loadSelectedMessage(input: {
 		messageId: input.messageId,
 	})
 	if (!message) return null
+	if (
+		input.readableInboxIds &&
+		(!message.inboxId || !input.readableInboxIds.includes(message.inboxId))
+	) {
+		return null
+	}
 	const [attachments, deliveryEvents] = await Promise.all([
 		listOwnerEmailAttachmentsForMessage({
 			env: input.env,
@@ -483,6 +506,14 @@ async function loadSelectedMessage(input: {
 					),
 				}
 			: null
+	const narrow_catch_alls = enable_sender
+		? await listNarrowableEmailCatchAlls({
+				db: input.env.APP_DB,
+				orgId: input.stableUserId,
+				enablerUserId: input.viewerUserId,
+				topic,
+			})
+		: []
 	return {
 		...detail,
 		classification: message.classification,
@@ -490,6 +521,7 @@ async function loadSelectedMessage(input: {
 		sender_classification: sender.sender_classification,
 		sender_classification_reason: sender.sender_classification_reason,
 		enable_sender,
+		narrow_catch_alls,
 		delivery_events: deliveryEvents.map((event) => ({
 			id: event.id,
 			event_type: event.eventType,
@@ -597,8 +629,13 @@ export async function loadAccountEmailDetail(input: {
 	return loadSelectedMessage({
 		env: input.env,
 		stableUserId: ownerId,
+		viewerUserId: String(input.user.mcpUser.userId),
 		orgSlug: orgSlugFor(input.user),
 		messageId: input.messageId,
+		readableInboxIds: await loadReadableEmailInboxIds({
+			env: input.env,
+			request: input.user.request,
+		}),
 	})
 }
 
@@ -678,6 +715,10 @@ export async function readAccountEmailData(input: {
 
 	const selectedMessageId = input.selectedMessageId?.trim() || null
 	const orgSlug = orgSlugFor(input.user)
+	const readableInboxIds = await loadReadableEmailInboxIds({
+		env: input.env,
+		request: input.user.request,
+	})
 	const [listResult, inboxes, usage, selectedMessage, deliveryPause] =
 		await Promise.all([
 			listOwnerEmailMessagesPage({
@@ -685,10 +726,15 @@ export async function readAccountEmailData(input: {
 				ownerId: userId,
 				query,
 				view,
+				inboxIds: readableInboxIds,
 				pageSize,
 				offset,
 			}),
-			loadInboxes({ db: input.env.APP_DB, userId }),
+			loadInboxes({ db: input.env.APP_DB, userId }).then((all) =>
+				readableInboxIds
+					? all.filter((inbox) => readableInboxIds.includes(inbox.id))
+					: all,
+			),
 			loadUsage({
 				db: input.env.APP_DB,
 				env: input.env,
@@ -699,8 +745,10 @@ export async function readAccountEmailData(input: {
 				? loadSelectedMessage({
 						env: input.env,
 						stableUserId: userId,
+						viewerUserId: String(input.user.mcpUser.userId),
 						orgSlug,
 						messageId: selectedMessageId,
+						readableInboxIds,
 					})
 				: Promise.resolve(null),
 			loadOutboundDeliveryPause({

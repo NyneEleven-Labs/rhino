@@ -47,6 +47,7 @@ function createRetentionDb() {
 			entity_id TEXT NOT NULL,
 			repo_id TEXT NOT NULL,
 			published_commit TEXT,
+			serving_commit TEXT,
 			deleted_at TEXT,
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
@@ -61,7 +62,6 @@ function createRetentionDb() {
 			entry_point TEXT NOT NULL,
 			kv_key TEXT NOT NULL,
 			dependencies_json TEXT NOT NULL DEFAULT '[]',
-			total_bytes INTEGER,
 			built_in TEXT,
 			built_context_name TEXT,
 			bundle_sha256 TEXT,
@@ -123,6 +123,11 @@ function createRetentionDb() {
 			credential_id TEXT NOT NULL,
 			created_at TEXT NOT NULL
 		);
+		CREATE TABLE credential_attribution_log (day TEXT NOT NULL);
+		CREATE TABLE usage_attribution_daily (day TEXT NOT NULL);
+		CREATE TABLE durable_object_duration_daily (day TEXT NOT NULL);
+		CREATE TABLE durable_object_duration_coverage_daily (day TEXT NOT NULL);
+		CREATE TABLE package_app_visitor_attribution_daily (day TEXT NOT NULL);
 		CREATE TABLE platform_feedback (
 			id TEXT PRIMARY KEY NOT NULL,
 			submitter_user_id TEXT NOT NULL,
@@ -609,6 +614,7 @@ test('published bundle artifact retention deletes stale rows, KV blobs, and sour
 		deletedSnapshotKvKeys: 4,
 		kvDeleteErrors: 0,
 		hasMore: false,
+		cursor: { createdAt: '2026-06-06T00:00:00.000Z', id: 'artifact-session' },
 	})
 	expect(kvDelete).toHaveBeenCalledWith('kv:artifact-delete')
 	expect(kvDelete).toHaveBeenCalledWith(
@@ -712,6 +718,60 @@ test('published bundle retention keeps artifacts while entity_sources are soft-d
 	])
 })
 
+test('published bundle retention keeps the serving commit while a newer publish is unfinished', async () => {
+	const { sqlite, db } = createRetentionDb()
+	const kvDelete = vi.fn(async () => undefined)
+	const env = {
+		APP_DB: db,
+		BUNDLE_ARTIFACTS_KV: { delete: kvDelete },
+		REPO_SESSION_INDEX:
+			createInMemoryRepoSessionIndexEnv(db).REPO_SESSION_INDEX,
+	} as unknown as Pick<Env, 'APP_DB' | 'BUNDLE_ARTIFACTS_KV'>
+	// published_commit moved to commit-new, its finalize died before any
+	// target was built, and everyone still runs commit-serving.
+	insertRows(sqlite, 'entity_sources', entitySourceColumns, [
+		entitySourceRow('source-unfinished', 'commit-new'),
+	])
+	sqlite
+		.prepare(
+			`UPDATE entity_sources SET serving_commit = 'commit-serving' WHERE id = 'source-unfinished'`,
+		)
+		.run()
+	const stale = publishedBundleArtifactRetentionDays + 1
+	insertRows(sqlite, 'published_bundle_artifacts', artifactColumns, [
+		artifactRow(
+			'artifact-serving',
+			'source-unfinished',
+			'commit-serving',
+			stale,
+		),
+		artifactRow('artifact-old', 'source-unfinished', 'commit-old', stale),
+	])
+
+	expect(
+		await prunePublishedBundleArtifactsForRetention({
+			env,
+			now,
+			batchSize: 10,
+		}),
+	).toEqual({
+		deletedRows: 1,
+		deletedKvKeys: 1,
+		deletedSnapshotKvKeys: 4,
+		kvDeleteErrors: 0,
+		hasMore: false,
+		cursor: { createdAt: '2026-06-06T00:00:00.000Z', id: 'artifact-old' },
+	})
+	expect(kvDelete).toHaveBeenCalledWith('kv:artifact-old')
+	expect(kvDelete).not.toHaveBeenCalledWith('kv:artifact-serving')
+	expect(kvDelete).not.toHaveBeenCalledWith(
+		'source-snapshot:v1:source-unfinished:commit-serving',
+	)
+	expect(selectColumn(sqlite, 'published_bundle_artifacts', 'id')).toEqual([
+		'artifact-serving',
+	])
+})
+
 test('published bundle retention keeps the commit an active community listing pins', async () => {
 	const { sqlite, db } = createRetentionDb()
 	const kvDelete = vi.fn(async () => undefined)
@@ -753,6 +813,7 @@ test('published bundle retention keeps the commit an active community listing pi
 		deletedSnapshotKvKeys: 8,
 		kvDeleteErrors: 0,
 		hasMore: false,
+		cursor: { createdAt: '2026-06-06T00:00:00.000Z', id: 'artifact-unpinned' },
 	})
 	expect(kvDelete).not.toHaveBeenCalledWith('kv:artifact-pinned')
 	expect(kvDelete).not.toHaveBeenCalledWith(
@@ -817,6 +878,7 @@ test('published bundle artifact retention rechecks staleness before deleting sel
 		deletedSnapshotKvKeys: 0,
 		kvDeleteErrors: 0,
 		hasMore: false,
+		cursor: { createdAt: '2026-06-06T00:00:00.000Z', id: 'artifact-race' },
 	})
 	expect(refreshedBeforeDelete).toBe(true)
 	expect(kvDelete).not.toHaveBeenCalled()

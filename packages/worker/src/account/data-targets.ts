@@ -228,6 +228,12 @@ export const accountUserDataTargets: ReadonlyArray<UserScopedDataTarget> = [
 		columns: ['actor_user_id'],
 	},
 	{ kind: 'user_id', table: 'usage_attribution_daily' },
+	{ kind: 'user_id', table: 'recap_monthly_rollups' },
+	{
+		kind: 'user_columns',
+		table: 'package_app_run_consents',
+		columns: ['person_id'],
+	},
 	{
 		kind: 'bucket_parent',
 		table: 'package_app_grant_credential_mappings',
@@ -254,6 +260,26 @@ export const accountUserDataTargets: ReadonlyArray<UserScopedDataTarget> = [
 		columns: ['actor_user_id'],
 	},
 	{ kind: 'user_id', table: 'usage_connection_daily' },
+	// Session analytics rows carry the person who ran the session in
+	// `user_id`, in whichever organization they ran it.
+	{
+		kind: 'user_id',
+		table: 'session_analytics_links',
+		includeInExport: false,
+		surface: 'session_analytics_open_state',
+		reason:
+			'Short-lived state for a session still in progress. It holds ids and counters only and is folded into session_analytics_counts when the session closes.',
+	},
+	{
+		kind: 'user_id',
+		table: 'session_analytics_open_sessions',
+		includeInExport: false,
+		surface: 'session_analytics_open_state',
+		reason:
+			'Short-lived state for a session still in progress. It holds ids and counters only and is folded into session_analytics_counts when the session closes.',
+	},
+	{ kind: 'user_id', table: 'session_analytics_counts' },
+	{ kind: 'user_id', table: 'session_analytics_package_counts' },
 	{
 		kind: 'user_columns',
 		table: 'usage_connection_daily',
@@ -294,7 +320,7 @@ export const accountUserDataTargets: ReadonlyArray<UserScopedDataTarget> = [
 	{
 		kind: 'user_columns',
 		table: 'referrals',
-		columns: ['referrer_stable_user_id', 'referee_stable_user_id'],
+		columns: ['referrer_org_id', 'referee_stable_user_id'],
 	},
 	{ kind: 'user_id', table: 'feature_flag_exposure_rollups' },
 	{ kind: 'user_id', table: 'agent_package_conversation_uses' },
@@ -372,6 +398,12 @@ export const accountUserDataTargets: ReadonlyArray<UserScopedDataTarget> = [
 		matchColumn: 'paused_by_user_id',
 		nullColumns: ['paused_by_user_id'],
 	},
+	// What a machine the person operates offers (machine access).
+	{
+		kind: 'user_columns',
+		table: 'machine_capabilities',
+		columns: ['operator_user_id'],
+	},
 	{ kind: 'user_id', table: 'execution_context_opt_ins' },
 	// Excess-access notices about a person (ADR 0096).
 	{
@@ -381,6 +413,16 @@ export const accountUserDataTargets: ReadonlyArray<UserScopedDataTarget> = [
 	},
 	// Publish builds (publish-offload): short-lived upload jobs for a package
 	// the person owns or published. Their R2 chunks expire with the build.
+	...(['owner_user_id', 'requester_user_id'] as const).map(
+		(parentUserColumn) =>
+			({
+				kind: 'bucket_parent',
+				table: 'publish_build_chunks',
+				parentTable: 'publish_builds',
+				childParentColumn: 'build_id',
+				parentUserColumn,
+			}) as const,
+	),
 	{
 		kind: 'user_columns',
 		table: 'publish_builds',
@@ -1077,6 +1119,7 @@ export function resolveUserScopedTargetTable(
  * Distinct personal orgs (#3053) store some rows under the person id and some
  * under the org id; matching both cleans both without moving legacy equal-id
  * rows.
+ * Remove when: no org still has the legacy equal-id shape (`orgs.id` equals the person's stable user id, #3053).
  */
 function storageAndPersonIds(input: {
 	mcpUserId: string
@@ -1110,6 +1153,7 @@ export function buildUserScopedTargetMatch(input: {
 	 * Person id when it may differ from {@link mcpUserId} (storage / personal
 	 * org). Omitted or equal keeps single-id matching for legacy equal-id
 	 * accounts and team-org purge.
+	 * Remove when: no org still has the legacy equal-id shape (`orgs.id` equals the person's stable user id, #3053).
 	 */
 	personUserId?: string
 }): UserScopedTargetMatch {
@@ -1410,7 +1454,11 @@ export const accountExportForeignUserIdColumnsByTable: Readonly<
 	community_activity_events: ['actor_user_id'],
 	durable_object_duration_daily: ['actor_user_id'],
 	usage_attribution_daily: ['actor_user_id'],
-	package_app_visitor_attribution_daily: ['visitor_user_id', 'billed_org_id'],
+	package_app_visitor_attribution_daily: [
+		'visitor_user_id',
+		'visitor_profile_id',
+		'billed_org_id',
+	],
 	usage_connection_daily: ['holder_user_id'],
 	usage_rollups: ['actor_user_id'],
 	community_reports: ['listing_owner_user_id', 'resolved_by_user_id'],
@@ -1430,7 +1478,7 @@ export const accountExportForeignUserIdColumnsByTable: Readonly<
 	user_integrations: ['connected_by_user_id'],
 	webhook_endpoints: ['created_by_user_id'],
 	package_app_custom_hostnames: ['created_by_user_id'],
-	referrals: ['referrer_stable_user_id', 'referee_stable_user_id'],
+	referrals: ['referrer_org_id', 'referee_stable_user_id'],
 }
 
 export const accountExportRedactedForeignUserId = '[redacted]'

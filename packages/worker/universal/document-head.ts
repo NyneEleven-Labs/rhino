@@ -261,6 +261,7 @@ const routeDocumentHeads = {
 	accountData: titleOnly('Data & deletion'),
 	accountOrganizations: titleOnly('Organizations'),
 	orgBilling: titleOnly('Billing'),
+	orgBillingCheckout: titleOnly('Check out Pro'),
 	orgBillingMovePlan: titleOnly('Move your plan'),
 	orgBillingSuccess: titleOnly("You're in"),
 	orgUsage: titleOnly('Usage'),
@@ -288,6 +289,9 @@ const routeDocumentHeads = {
 	adminUserDetail: titleOnly('Admin users'),
 	adminAccountDeletion: titleOnly('Delete account'),
 	adminReservedUsernames: titleOnly('Admin reserved usernames'),
+	adminStarterTemplates: titleOnly('Starter templates'),
+	adminStarterTemplateNew: titleOnly('Starter templates'),
+	adminStarterTemplateDetail: titleOnly('Starter templates'),
 	adminFeatureFlags: titleOnly('Admin feature flags'),
 	adminPlatformIntegrations: titleOnly('Admin platform integrations'),
 	adminPlatformIntegrationNew: titleOnly('Admin platform integrations'),
@@ -297,6 +301,7 @@ const routeDocumentHeads = {
 	adminRoles: titleOnly('Admin roles'),
 	adminCommunityReports: titleOnly('Community reports'),
 	adminInsights: titleOnly('Admin insights'),
+	adminSessionInsights: titleOnly('Admin session insights'),
 	adminPlatformFeedback: titleOnly('Admin platform feedback'),
 	adminSystemEmail: titleOnly('Admin system email'),
 	blog: publicPageHead('blog', 'Blog', {
@@ -334,7 +339,7 @@ const routeDocumentHeads = {
 	blogCategory: ({ loaderData, pathname }) => {
 		const category = loaderData?.blogCategory
 		if (!category?.ok) return titleOnly('Blog')
-		const title = `${category.label} — Kody Blog`
+		const title = `${category.label} — Rhino Blog`
 		return {
 			title,
 			canonicalPath: pathname,
@@ -347,7 +352,7 @@ const routeDocumentHeads = {
 				{
 					rel: 'alternate',
 					type: 'application/rss+xml',
-					title: `Kody Blog RSS: ${category.label}`,
+					title: `Rhino Blog RSS: ${category.label}`,
 					hrefPath: `${pathname}/rss.xml`,
 				},
 			],
@@ -356,7 +361,7 @@ const routeDocumentHeads = {
 	blogSeries: ({ loaderData, pathname }) => {
 		const series = loaderData?.blogSeries
 		if (!series?.ok) return titleOnly('Blog')
-		const title = `${series.title} — Kody Blog`
+		const title = `${series.title} — Rhino Blog`
 		return {
 			title,
 			canonicalPath: pathname,
@@ -521,6 +526,26 @@ const routeDocumentHeads = {
 		'Package apps for your AI agents | Rhino',
 		'apps',
 	),
+	featureSkills: featurePageHead(
+		'feature-skills',
+		'Agent Skills for your AI agents | Kody',
+	),
+	featureAgentProfiles: featurePageHead(
+		'feature-agent-profiles',
+		'Agent profiles: scoped identities for AI agents | Kody',
+	),
+	featureContext: featurePageHead(
+		'feature-context',
+		'Execution contexts: run agent work on your machine | Kody',
+	),
+	featureEmail: featurePageHead(
+		'feature-email',
+		'Email for your AI agents | Kody',
+	),
+	featureFiles: featurePageHead(
+		'feature-files',
+		'Workspace files for you and your AI agents | Kody',
+	),
 	business: publicPageHead(
 		'business',
 		'AI Agent Cloud for Business and Agencies | Rhino',
@@ -543,6 +568,8 @@ const routeDocumentHeads = {
 	withAgent: withAgentHead,
 	support: publicPageHead('support', 'Support'),
 	about: publicPageHead('about', 'About Rhino'),
+	newsletter: publicPageHead('newsletter', "What's New in Rhino newsletter"),
+	newsletterConfirm: titleOnly('Confirm your subscription'),
 	brandGuide: publicPageHead('brand-guide', 'Brand guide'),
 	contact: publicPageHead('contact', 'Contact Rhino'),
 	privacy: publicPageHead('privacy', 'Privacy'),
@@ -570,8 +597,8 @@ const routeDocumentHeads = {
 	device: titleOnly('Sign in on a device'),
 	agentClaim: titleOnly('Connect an agent'),
 	packageAppOauthAuthorize: titleOnly('Allow package app'),
-	packageAppDeviceSignIn: titleOnly('Sign in on another device'),
-	accountDeviceSignIn: titleOnly('Sign in on another device'),
+	packageAppDeviceSignIn: titleOnly('Sign in with another device'),
+	accountDeviceSignIn: titleOnly('Sign in with another device'),
 	oauthCallback: titleOnly('OAuth callback'),
 } as const satisfies Record<string, DocumentHeadResolver>
 
@@ -655,20 +682,20 @@ export function resolveDocumentHead(
  */
 const OG_IMAGE_VERSION = '4'
 
+const relativeBase = 'https://kody.local'
+
 function withOgImageVersion(path: string): string {
-	if (path.startsWith('http://') || path.startsWith('https://')) return path
-	return `${path}${path.includes('?') ? '&' : '?'}v=${OG_IMAGE_VERSION}`
+	const url = new URL(path, relativeBase)
+	if (url.origin !== relativeBase) return path
+	url.searchParams.set('v', OG_IMAGE_VERSION)
+	return `${url.pathname}${url.search}${url.hash}`
 }
 
 export function absolutizeDocumentHead(
 	descriptor: DocumentHeadDescriptor,
 	origin: string,
 ): ResolvedDocumentHead {
-	const normalizedOrigin = origin.replace(/\/$/, '')
-	const toAbsolute = (path: string) =>
-		path.startsWith('http://') || path.startsWith('https://')
-			? path
-			: `${normalizedOrigin}${path.startsWith('/') ? path : `/${path}`}`
+	const toAbsolute = (path: string) => new URL(path, origin).href
 
 	return {
 		title: descriptor.title,

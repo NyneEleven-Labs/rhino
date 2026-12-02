@@ -69,6 +69,10 @@ import {
 import { isMcpCallerError, McpCallerError } from '#mcp/caller-error.ts'
 import { isDurableObjectIsolateResourceLimitResetMessage } from '#worker/sentry-options.ts'
 import { publishOutsideCloudAdvice } from '#worker/repo/isolated-runner-limit-message.ts'
+import {
+	outboundTimeoutMs,
+	withDeadline,
+} from '@kody-internal/shared/with-deadline.ts'
 
 export async function resolveSavedPackage(input: {
 	db: D1Database
@@ -193,7 +197,7 @@ export async function ensureModuleArtifact(input: {
 			manifest: packageManifest.manifest,
 			selector: input.selector,
 		})
-	return await loadModuleArtifactWithCommitCache({
+	const moduleArtifact = await loadModuleArtifactWithCommitCache({
 		userId: input.userId,
 		sourceId: input.savedPackage.sourceId,
 		publishedCommit: packageManifest.source.published_commit,
@@ -210,6 +214,7 @@ export async function ensureModuleArtifact(input: {
 				userId: input.userId,
 			}),
 	})
+	return moduleArtifact
 }
 
 async function ensureModuleArtifactUncached(input: {
@@ -241,7 +246,8 @@ async function ensureModuleArtifactUncached(input: {
 	// A pre-fix bundle that inlines other packages may need one rebuild so
 	// each package's fetch acts as that package (GHSA-5fv3-qv7j-rqf5).
 	const mayNeedBindingRebuild =
-		currentArtifact != null && isUnrepairablePreBindingArtifact(currentArtifact)
+		currentArtifact != null &&
+		(await isUnrepairablePreBindingArtifact(currentArtifact))
 	if (currentArtifact && !mayNeedBindingRebuild) {
 		return {
 			artifact: currentArtifact,
@@ -380,7 +386,13 @@ async function rebuildModuleArtifactInIsolate(
 	) as unknown as IsolatedModuleArtifactRebuildStub
 	let outcome: IsolatedModuleArtifactRebuildOutcome
 	try {
-		outcome = await stub.rebuildIsolatedModuleArtifact(request)
+		outcome = await withDeadline(
+			{
+				label: 'stub.rebuild_isolated_module_artifact',
+				timeoutMs: outboundTimeoutMs.durableObjectLongWork,
+			},
+			() => stub.rebuildIsolatedModuleArtifact(request),
+		)
 	} catch (error) {
 		if (
 			errorCauseChainIncludes(
@@ -456,10 +468,10 @@ async function rebuildModuleArtifact(
 	})
 	if (
 		currentArtifact &&
-		!publishedArtifactNeedsPackageBindingRebuild({
+		!(await publishedArtifactNeedsPackageBindingRebuild({
 			artifact: currentArtifact,
 			sourceFiles: packageSource.files,
-		})
+		}))
 	) {
 		return { serve: 'current', artifact: currentArtifact }
 	}
@@ -502,7 +514,7 @@ async function rebuildModuleArtifact(
 	}
 	// Invocation trusts what publish accepted: no typecheck here, only the
 	// structural preconditions execution needs anyway.
-	const entrypointCheck = checkPublishedEntrypointsForRebuild({
+	const entrypointCheck = await checkPublishedEntrypointsForRebuild({
 		sourceFiles: packageSource.files,
 		entryPoints: [{ path: freshResolution.entryPoint }],
 	})

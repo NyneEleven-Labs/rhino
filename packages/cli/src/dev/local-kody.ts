@@ -7,25 +7,55 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createWriteStream, existsSync } from 'node:fs'
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { windowsFileLaunch } from '../execution-context/windows-command.js'
-import { npmInstallEnv } from '../mock/ensure-msw.js'
+import { npmInstallEnv } from '../cached-npm-install.js'
 import {
 	resolveMockFetchGateway,
 	type MockFetchGateway,
 } from '../mock/mock-fetch-gateway.js'
+import { lexableModuleSource } from '../fetch-body-package-scan.js'
+import { listSavedPackageImports } from '../local-package-graph.js'
+import {
+	listMappedLocalDeps,
+	localDepsRelativePath,
+} from '../mock-local-deps.js'
 import { collectPackageCheckFiles } from '../package-check-files.js'
 import type { KodyPackageManifest } from '../package-manifest.js'
 import { readPackageVersion } from '../package-info.js'
 import { StructuredCliError } from '../structured-error.js'
 import { userCacheDir } from '../workerd-binary.js'
 import type { LocalKodyUpstream } from '../package-app-dev.js'
+import {
+	buildPackageAppOpenPath,
+	packageAppHostEntryQueryParam,
+} from '@kody-internal/shared/public-urls.ts'
+import { localUsernameFor } from './dev-app-origin.js'
+import { parseLocalKodyLogLine, type DevEvent } from './dev-events.js'
+import { devWorkDirPrefix, startProcessReaper } from './process-reaper.js'
 
 const devRuntimePackageName = '@kodycodes/dev-runtime'
+
+/** Overrides {@link localKodyStateDir} so a second stack (`kody app check`) never shares ports with `kody dev`. */
+export const localKodyStateDirEnvVar = 'KODY_DEV_STATE_DIR'
+
+export function localKodyStateDir(
+	root: string,
+	env: NodeJS.ProcessEnv = process.env,
+): string {
+	const override = env[localKodyStateDirEnvVar]
+	if (override) return resolve(override)
+	return join(
+		userCacheDir(env),
+		'dev-state',
+		createHash('sha256').update(root).digest('hex').slice(0, 16),
+	)
+}
 
 /** Structural type of `@kodycodes/dev-runtime` so the CLI never imports it statically. */
 export type DevRuntimeModule = {
@@ -33,11 +63,15 @@ export type DevRuntimeModule = {
 		stateDir: string
 		port?: number
 		username: string
+		packageAppPort?: number
 		simulation?: {
 			storageLatencyMs?: number
 			coldIsolates?: boolean
 			clockOffsetMs?: number
 		}
+		onSpawn?: (pid: number) => void
+		onExit?: (pid: number) => void
+		onStatus?: (message: string) => void
 		onLog?: (line: {
 			source: string
 			stream: 'stdout' | 'stderr'
@@ -117,12 +151,33 @@ async function ensureDevRuntime(
 		await rename(staging, root)
 	} catch (error) {
 		await rm(staging, { recursive: true, force: true }).catch(() => {})
+		const npmOutput = String((error as { npmOutput?: unknown }).npmOutput ?? '')
+		const [scope, name] = devRuntimePackageName.slice(1).split('/')
+		const runtimeNotFound = new RegExp(
+			`(No matching version found for|404 Not Found - GET \\S*|404\\s+'?)\\s*@${scope}(/|%2f)${name}\\b`,
+			'i',
+		)
+		const registry = runtimeNotFound.test(npmOutput)
+			? 'missing'
+			: /\b(ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/.test(
+						npmOutput,
+				  )
+				? 'unreachable'
+				: 'error'
 		throw new StructuredCliError({
 			code: 'bundle_failed',
-			message: `Could not install ${spec} for kody dev (${error instanceof Error ? error.message : String(error)}).`,
+			message:
+				registry === 'missing'
+					? `${spec} is not on npm yet (release still propagating).`
+					: `Could not install ${spec} for kody dev (${error instanceof Error ? error.message : String(error)}).`,
 			target: 'mock',
 			where: root,
-			fix: `Connect to the network and retry so the CLI can install ${spec} into the Kody cache (${dirname(root)}).`,
+			fix:
+				registry === 'missing'
+					? 'Retry in a few minutes or pin the previous CLI version.'
+					: registry === 'unreachable'
+						? `Connect to the network and retry so the CLI can install ${spec} into the Kody cache (${dirname(root)}).`
+						: `Check the npm install error above and retry installing ${spec} into the Kody cache (${dirname(root)}).`,
 			details: { package: spec, cacheDir: root },
 		})
 	}
@@ -178,25 +233,28 @@ async function npmInstall(
 			if (code === 0) done()
 			else
 				fail(
-					new Error(stderr.trim().split('\n').at(-1) ?? `npm exited ${code}`),
+					Object.assign(
+						new Error(stderr.trim().split('\n').at(-1) ?? `npm exited ${code}`),
+						{ npmOutput: stderr },
+					),
 				)
 		})
 	})
 }
 
-/** Local account username: the package scope when there is one. */
-export function localUsernameFor(manifest: Pick<KodyPackageManifest, 'name'>) {
-	const scope = /^@([a-z0-9][a-z0-9-]*)\//i.exec(manifest.name)?.[1]
-	return (scope ?? 'dev').toLowerCase()
-}
+export { localUsernameFor }
 
 export async function startLocalKody(input: {
 	manifest: KodyPackageManifest
+	/** Port package apps are reached on (the `kody dev` proxy port). */
+	packageAppPort: number
 	env?: NodeJS.ProcessEnv
 	simulation?: Parameters<DevRuntimeModule['startDevRuntime']>[0]['simulation']
 	passthroughHosts?: ReadonlyArray<string>
 	allowPrivateNetwork?: boolean
 	onStatus?: (message: string) => void
+	/** Worker `console.error` lines as dev log events (also kept in `runtime.log`). */
+	onEvent?: (event: DevEvent) => void
 }): Promise<LocalKody> {
 	const entry = await ensureDevRuntime({
 		env: input.env,
@@ -207,11 +265,7 @@ export async function startLocalKody(input: {
 	})
 	const runtime = (await import(pathToFileURL(entry).href)) as DevRuntimeModule
 	// Outside the package root so local state never lands in the saved tree.
-	const stateDir = join(
-		userCacheDir(input.env ?? process.env),
-		'dev-state',
-		createHash('sha256').update(input.manifest.root).digest('hex').slice(0, 16),
-	)
+	const stateDir = localKodyStateDir(input.manifest.root, input.env)
 	await mkdir(stateDir, { recursive: true })
 	const log = createWriteStream(join(stateDir, 'runtime.log'), { flags: 'a' })
 	input.onStatus?.(
@@ -223,23 +277,42 @@ export async function startLocalKody(input: {
 		passthroughHosts: input.passthroughHosts,
 		allowPrivateNetwork: input.allowPrivateNetwork,
 	})
-	const outbound = gateway ? await startOutboundGateway(gateway) : null
+	// Kills the wrangler groups if this process dies before close() runs.
+	const reaper =
+		process.platform === 'win32'
+			? null
+			: await startProcessReaper({
+					workDir: await mkdtemp(join(tmpdir(), devWorkDirPrefix)),
+				})
+	let outbound: Awaited<ReturnType<typeof startOutboundGateway>> | null = null
 	try {
+		outbound = gateway ? await startOutboundGateway(gateway) : null
 		const kody = await runtime.startDevRuntime({
 			stateDir,
 			username: localUsernameFor(input.manifest),
+			packageAppPort: input.packageAppPort,
 			...(input.simulation ? { simulation: input.simulation } : {}),
 			...(outbound ? { outboundUrl: outbound.url } : {}),
-			onLog: (line) => log.write(`[${line.source}] ${line.line}\n`),
+			onStatus: input.onStatus,
+			onLog: (line) => {
+				log.write(`[${line.source}] ${line.line}\n`)
+				if (line.source !== 'wrangler' || !input.onEvent) return
+				const event = parseLocalKodyLogLine(line.line)
+				if (event) input.onEvent(event)
+			},
+			onSpawn: (pid) => reaper?.trackGroup(pid),
+			onExit: (pid) => reaper?.untrackGroup(pid),
 		})
 		return {
 			...kody,
 			close: async () => {
 				await kody.close()
+				reaper?.close()
 				await outbound?.close()
 			},
 		}
 	} catch (error) {
+		reaper?.close()
 		await outbound?.close()
 		throw error
 	}
@@ -284,6 +357,29 @@ async function startOutboundGateway(gateway: MockFetchGateway) {
 	}
 }
 
+/**
+ * `name=value` of each cookie local Kody sets for `host`. node:http because
+ * fetch cannot send a Host other than the address it connects to.
+ */
+function readSetCookies(input: { origin: string; host: string; path: string }) {
+	return new Promise<Array<string>>((resolve, reject) => {
+		const request = httpRequest(
+			new URL(input.path, input.origin),
+			{ headers: { host: input.host } },
+			(response) => {
+				response.resume()
+				resolve(
+					(response.headers['set-cookie'] ?? [])
+						.map((cookie) => cookie.split(';')[0]!.trim())
+						.filter((pair) => !pair.endsWith('=')),
+				)
+			},
+		)
+		request.on('error', reject)
+		request.end()
+	})
+}
+
 /** Saves the working tree into local Kody through the real packageSave route. */
 export function createLocalKodyUpstream(input: {
 	kody: LocalKody
@@ -294,6 +390,9 @@ export function createLocalKodyUpstream(input: {
 }): LocalKodyUpstream {
 	const fetchFn = input.fetchFn ?? fetch
 	let packageId: string | null = null
+	const savedIds = new Map<string, string>()
+	const savedHashes = new Map<string, string>()
+	let watchPaths: ReadonlyArray<string> = []
 	// The same capability proxy `kody execute --local` uses, so each call runs
 	// the real capability handler on the local stack.
 	const call = async (operation: string, args: unknown) => {
@@ -340,51 +439,268 @@ export function createLocalKodyUpstream(input: {
 			})
 		}
 	}
+	const save = async (request: {
+		files: Array<{ path: string; content: string }>
+		packageId: string | undefined
+		what: string
+	}) => {
+		const response = await fetchFn(`${input.kody.origin}/v1/packages`, {
+			method: 'POST',
+			headers: {
+				authorization: `Bearer ${input.kody.apiToken}`,
+				'content-type': 'application/json',
+			},
+			// The local copy is owned by kody dev and mirrors the working tree, so
+			// replacing it on each build is the intent, not a destructive edit.
+			body: JSON.stringify({
+				...(request.packageId ? { package_id: request.packageId } : {}),
+				confirm_destructive_overwrite: true,
+				files: request.files,
+			}),
+		})
+		const body = (await response.json().catch(() => null)) as Record<
+			string,
+			unknown
+		> | null
+		if (!response.ok) {
+			throw new Error(
+				`Saving ${request.what} into local Kody failed (HTTP ${response.status}): ${JSON.stringify(body).slice(0, 500)}`,
+			)
+		}
+		const saved = (body?.package ?? body) as Record<string, unknown> | null
+		const id = saved?.package_id ?? saved?.id
+		return typeof id === 'string' ? id : null
+	}
 	return {
 		origin: input.kody.origin,
-		appPath: `/@${input.kody.username}/packages/${input.manifest.kodyId}`,
-		cookie: input.kody.sessionCookie,
+		username: input.kody.username,
+		appSessionCookie: async ({ rootMounted }) => {
+			// The sign-in a browser does: Kody hands its session off to the app's
+			// host, which answers with that host's own session cookie.
+			const open = new URL(
+				buildPackageAppOpenPath({
+					username: input.kody.username,
+					kodyId: input.manifest.kodyId,
+				}),
+				input.kody.origin,
+			)
+			if (rootMounted) open.searchParams.set(packageAppHostEntryQueryParam, '1')
+			const handoff = await fetchFn(open, {
+				redirect: 'manual',
+				headers: { cookie: input.kody.sessionCookie },
+			})
+			const location = handoff.headers.get('location')
+			const target = location ? new URL(location, open) : null
+			const cookies = target
+				? await readSetCookies({
+						origin: input.kody.origin,
+						host: target.host,
+						path: `${target.pathname}${target.search}`,
+					})
+				: []
+			if (cookies.length === 0) {
+				throw new Error(
+					`Local Kody did not sign in to the app${target ? ` at ${target.origin}` : ''} (HTTP ${handoff.status}).`,
+				)
+			}
+			return cookies.join('; ')
+		},
 		listOutbox: () => input.kody.listOutbox(),
 		packageId: () => packageId,
 		call,
 		sync: async () => {
-			const tree = await collectPackageCheckFiles(input.manifest.root)
-			const files = Object.entries(tree.files).map(([path, content]) => ({
-				path,
-				content,
-			}))
-			const response = await fetchFn(`${input.kody.origin}/v1/packages`, {
-				method: 'POST',
-				headers: {
-					authorization: `Bearer ${input.kody.apiToken}`,
-					'content-type': 'application/json',
-				},
-				// The local copy is owned by kody dev and mirrors the working tree, so
-				// replacing it on each build is the intent, not a destructive edit.
-				body: JSON.stringify({
-					...(packageId ? { package_id: packageId } : {}),
-					confirm_destructive_overwrite: true,
-					files,
-				}),
-			})
-			const body = (await response.json().catch(() => null)) as Record<
+			const trees = new Map<
 				string,
-				unknown
-			> | null
-			if (!response.ok) {
-				throw new Error(
-					`Saving the working tree into local Kody failed (HTTP ${response.status}): ${JSON.stringify(body).slice(0, 500)}`,
+				Awaited<ReturnType<typeof collectPackageCheckFiles>>
+			>()
+			const readTree = async (root: string) => {
+				let tree = trees.get(root)
+				if (!tree) {
+					tree = await collectPackageCheckFiles(root, {
+						includeBinaryContents: false,
+					})
+					trees.set(root, tree)
+				}
+				return tree
+			}
+			// The same dep map `kody execute --local` binds from: each mapped dep
+			// is saved under its mapped name before anything that imports it.
+			const deps = await listMappedLocalDeps({
+				selfManifest: input.manifest,
+				listImports: async (root) =>
+					listTreeImports((await readTree(root)).files),
+			})
+			const packages = [
+				...deps.map((dep) => ({
+					name: dep.name,
+					root: dep.manifest.root,
+					rename: dep.manifest.name !== dep.name,
+					assetsDir: dep.manifest.app?.assets ?? null,
+				})),
+				{
+					name: input.manifest.name,
+					root: input.manifest.root,
+					rename: false,
+					assetsDir: input.manifest.app?.assets ?? null,
+				},
+			]
+			// Watched before saving, so fixing a dep that failed to save rebuilds.
+			// The root's dep map sits under `.kody/`, which the root watch skips.
+			const depFiles = [join(input.manifest.root, localDepsRelativePath)]
+			for (const dep of deps) {
+				const tree = await readTree(dep.manifest.root)
+				depFiles.push(
+					...Object.keys(tree.files).map((path) =>
+						join(dep.manifest.root, path),
+					),
 				)
 			}
-			const saved = (body?.package ?? body) as Record<string, unknown> | null
-			const id = saved?.package_id ?? saved?.id
-			if (typeof id === 'string') packageId = id
+			watchPaths = depFiles
+			// Checked after watching, so fixing the mapping rebuilds.
+			assertDepsInAppScope(input.manifest, deps)
+			let changed = false
+			for (const pkg of packages) {
+				const tree = await readTree(pkg.root)
+				// `kody dev` serves kody.app.assets directly from disk; local Kody's
+				// /v1/packages accepts UTF-8 text files only. When the assets directory
+				// contains only binary files (e.g. MP4s/images), omit `kody.app.assets`
+				// from the manifest sent to local Kody so the text-only save accepts it
+				// while still rejecting a truly empty or invalid assets directory.
+				const normalizedAssets = normalizeAssetsDir(pkg.assetsDir)
+				const omitAssets =
+					normalizedAssets !== null &&
+					!Object.keys(tree.files).some((path) =>
+						path.startsWith(`${normalizedAssets}/`),
+					) &&
+					Object.keys(tree.binaryFiles).some((path) =>
+						path.startsWith(`${normalizedAssets}/`),
+					)
+				const files = Object.entries(tree.files).map(([path, content]) => ({
+					path,
+					content:
+						path === 'package.json' && (pkg.rename || omitAssets)
+							? prepareLocalPackageJson(content, {
+									renameTo: pkg.rename ? pkg.name : null,
+									omitAssets,
+								})
+							: content,
+				}))
+				const hash = createHash('sha256')
+					.update(JSON.stringify(files))
+					.digest('hex')
+				// Unchanged deps are not re-saved. Once one changes, everything
+				// after it (its dependents) is, so none keeps a stale copy.
+				const isRoot = pkg.root === input.manifest.root
+				if (!isRoot && !changed && savedHashes.get(pkg.name) === hash) continue
+				changed = true
+				// Forgotten until the save lands, so a failed package and its
+				// dependents all re-save on the next sync.
+				savedHashes.delete(pkg.name)
+				const id = await save({
+					files,
+					packageId: savedIds.get(pkg.name),
+					what: isRoot
+						? 'the working tree'
+						: `mapped local dep ${pkg.name} (${pkg.root})`,
+				})
+				if (id) savedIds.set(pkg.name, id)
+				savedHashes.set(pkg.name, hash)
+			}
+			packageId = savedIds.get(input.manifest.name) ?? packageId
 			// Saving re-syncs package jobs onto the real local scheduler. They only
 			// fire on schedule with --run-jobs; otherwise `kody dev job` runs them.
 			if (!input.runJobs) await pauseJobs()
 			if (packageId) await enableSubscriptions(packageId)
 		},
+		watchPaths: () => watchPaths,
 	}
+}
+
+/**
+ * Local Kody saves into the app's own account, and like hosted Kody that only
+ * accepts packages in its scope, so a mapped dep from another scope stops the
+ * sync before anything is saved.
+ */
+function assertDepsInAppScope(
+	manifest: KodyPackageManifest,
+	deps: ReadonlyArray<{ name: string; manifest: KodyPackageManifest }>,
+) {
+	const scope = localUsernameFor(manifest)
+	const foreign = deps.filter((dep) => localUsernameFor(dep) !== scope)
+	if (foreign.length === 0) return
+	const lines = foreign.map((dep) => {
+		const leaf = dep.name.split('/').at(-1)
+		return `- ${dep.name} (mapped to ${dep.manifest.root}): fork it into @${scope}, for example as @${scope}/${leaf}, then import and map that copy.`
+	})
+	throw new Error(
+		[
+			`Mapped local deps must be in the app's own scope (@${scope}). Local Kody can only save deps in the app's scope, like hosted Kody, where imports resolve only within the caller's org.`,
+			...lines,
+		].join('\n'),
+	)
+}
+
+const sourceModulePattern = /\.[cm]?[jt]sx?$/
+
+/** `kody:@` specifiers the source modules in a package tree import. */
+async function listTreeImports(files: Record<string, string>) {
+	const found = new Set<string>()
+	for (const [path, source] of Object.entries(files)) {
+		if (!sourceModulePattern.test(path) || /\.d\.[cm]?ts$/.test(path)) continue
+		const code = await lexableModuleSource(path, source).catch(() => null)
+		if (code === null) continue
+		for (const specifier of await listSavedPackageImports(code)) {
+			found.add(specifier)
+		}
+	}
+	return [...found]
+}
+
+/**
+ * Adjusts `package.json` for local Kody's text-only `/v1/packages` save:
+ * renames mapped deps to the name importers use (with matching `kody.id`), and
+ * omits `kody.app.assets` when the directory holds only binary files served
+ * directly from disk by `kody dev`.
+ */
+function prepareLocalPackageJson(
+	content: string,
+	options: { renameTo: string | null; omitAssets: boolean },
+) {
+	try {
+		const pkg = JSON.parse(content) as Record<string, unknown>
+		const next: Record<string, unknown> = { ...pkg }
+		let kody =
+			pkg.kody && typeof pkg.kody === 'object'
+				? { ...(pkg.kody as Record<string, unknown>) }
+				: null
+		if (options.renameTo) {
+			next.name = options.renameTo
+			if (kody && 'id' in kody) {
+				kody.id = options.renameTo.split('/').at(-1)
+			}
+		}
+		if (options.omitAssets && kody?.app && typeof kody.app === 'object') {
+			const { assets: _omitted, ...restApp } = kody.app as Record<
+				string,
+				unknown
+			>
+			kody = { ...kody, app: restApp }
+		}
+		if (kody) next.kody = kody
+		return `${JSON.stringify(next, null, '\t')}\n`
+	} catch {
+		return content
+	}
+}
+
+function normalizeAssetsDir(assetsDir: string | null): string | null {
+	if (!assetsDir) return null
+	const normalized = assetsDir
+		.replace(/\\/g, '/')
+		.replace(/^\.\/+/, '')
+		.replace(/^\/+/, '')
+		.replace(/\/+$/, '')
+	return normalized.length > 0 ? normalized : null
 }
 
 /** Default added latency for a bare `--simulate-latency`, in ms. */

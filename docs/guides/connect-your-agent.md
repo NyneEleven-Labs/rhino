@@ -75,8 +75,8 @@ OpenCode, Devin, OpenClaw, Hermes Agent, Muse — because those hosts edit files
 and iterate on code easily. Either kind can be first; the home is the same.
 
 Coding agents with a shell should install the Kody CLI and prefer
-`npx -y @kodycodes/cli@latest execute --local` (Node 22+) so fresh one-off code
-does not spend Worker compute days. After MCP is connected, call `api` with
+`npx -y @kodycodes/cli@latest execute --local` (Node 22.19+) so fresh one-off
+code does not spend Worker compute days. After MCP is connected, call `api` with
 `cliCredentialBootstrap` and run the returned `cli_command`, or run
 `npx -y @kodycodes/cli@latest skill install` and follow the hosted `kody-cli`
 skill. Web-only hosts keep using MCP `execute`. Details:
@@ -116,7 +116,12 @@ memory or package you just made — in a different product, with no setup
 repeated. Watch:
 [Build in Cursor, then run it from Claude Code or ChatGPT](https://www.youtube.com/watch?v=iGMkgjXc8Ho).
 
-Connecting that second agent gives Pro free for two weeks, once per account.
+Claude Code and Claude Desktop are both Claude, so connecting both counts as one
+ecosystem. Pick a host from another group to finish Step 3.
+
+Connecting that second agent gives Pro free for two weeks, once per account. If
+you already pay for Pro, Kody credits 2 weeks of your plan to your Stripe
+balance instead, so your next invoice is lower by that amount.
 
 ## Where to go next
 

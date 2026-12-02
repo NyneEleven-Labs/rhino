@@ -1,4 +1,7 @@
 /** @jsxImportSource @emotion/react */
+import { Button } from '../components/button.tsx'
+import { Stack } from '../components/layout.tsx'
+import { TextLink } from '../components/text-link.tsx'
 import { useDesktopMachine } from '../components/desktop-execution.tsx'
 import { DesktopMachinePanel } from '../components/desktop-machine-panel.tsx'
 import { css } from '@emotion/react'
@@ -19,9 +22,7 @@ import { orgResourcePath } from '#universal/org-pages.ts'
 import { colors, radius, spacing } from '#universal/styles/tokens.ts'
 import { CopyTextButton } from '../components/copy-text-button.tsx'
 import { ExperimentOptIn } from '../components/experiment-opt-in.tsx'
-import { SiteLink } from '../components/site-link.tsx'
 import { routes } from '#universal/routes.ts'
-import { primaryLinkCss } from '#universal/styles/style-primitives.ts'
 import { useMatchedPageScope } from '../use-matched-page-scope.ts'
 import {
 	AccountManagementMessage,
@@ -103,7 +104,8 @@ export function ExecutionContextsRoute(props: {
 				<DesktopMachinePanel />
 				{!desktop ? (
 					<AccountManagementPanel>
-						<div
+						<Stack
+							gap="sm"
 							data-testid="execution-contexts-flag-off"
 							data-flag="execution-contexts"
 						>
@@ -115,27 +117,23 @@ export function ExecutionContextsRoute(props: {
 								cloud and never reach the machine. When the machine is offline
 								or busy, runs fall back to Kody cloud.
 							</p>
-							<p css={{ margin: '0.5rem 0 0', color: colors.textMuted }}>
+							<p css={{ margin: 0, color: colors.textMuted }}>
 								Read the{' '}
-								<SiteLink
+								<TextLink
 									href={routes.docDetail.href({ slug: 'execution-contexts' })}
-									css={primaryLinkCss}
 								>
 									execution contexts guide
-								</SiteLink>
+								</TextLink>
 								, or manage every experiment on{' '}
-								<SiteLink
-									href={routes.accountExperiments.href()}
-									css={primaryLinkCss}
-								>
+								<TextLink href={routes.accountExperiments.href()}>
 									Experiments
-								</SiteLink>
+								</TextLink>
 								.
 							</p>
 							<ExperimentOptIn experiment="execution-contexts">
 								Try execution contexts
 							</ExperimentOptIn>
-						</div>
+						</Stack>
 					</AccountManagementPanel>
 				) : null}
 			</AccountManagementShell>
@@ -162,6 +160,7 @@ function EnabledPage(props: {
 	const status =
 		typeof searchParams.status === 'string' ? searchParams.status : ''
 	const contexts = payload.contexts
+	const chainPanelContexts = [...payload.contexts, ...payload.chainContexts]
 	const filtered = contexts.filter((context) => {
 		if (
 			q &&
@@ -185,6 +184,14 @@ function EnabledPage(props: {
 			? [selected, ...filtered]
 			: filtered
 	const note = unutilizedNote(payload.unutilized)
+	const listPath = orgResourcePath(payload.orgSlug, 'execution-contexts')
+	function pageHref(cursor: string | null) {
+		const params = new URLSearchParams(search)
+		if (cursor) params.set('cursor', cursor)
+		else params.delete('cursor')
+		const query = params.toString()
+		return query ? `${listPath}?${query}` : listPath
+	}
 	const register = registerCopy({
 		orgSlug: payload.personalOrg ? null : payload.orgSlug,
 	})
@@ -223,7 +230,7 @@ function EnabledPage(props: {
 				<ExecutionChainPanel
 					orgSlug={payload.orgSlug}
 					chain={payload.chain}
-					contexts={payload.contexts}
+					contexts={chainPanelContexts}
 				/>
 			</AccountManagementPanel>
 			{props.selectedId && !selected ? (
@@ -242,7 +249,7 @@ function EnabledPage(props: {
 							orgSlug={payload.orgSlug}
 							context={selected}
 							chain={payload.chain}
-							contexts={payload.contexts}
+							contexts={chainPanelContexts}
 						/>
 					) : undefined
 				}
@@ -278,10 +285,10 @@ function EnabledPage(props: {
 				columns={[
 					{ key: 'name', label: 'Name', primary: true },
 					{ key: 'status', label: 'Status' },
-					{ key: 'operator', label: 'Operator', drop: 2 },
-					{ key: 'access', label: 'Your access', drop: 1 },
-					{ key: 'chains', label: 'Chains', drop: 2 },
-					{ key: 'exposes', label: 'Exposes', drop: 3 },
+					{ key: 'operator', label: 'Operator' },
+					{ key: 'access', label: 'Your access' },
+					{ key: 'chains', label: 'Chains' },
+					{ key: 'exposes', label: 'Exposes' },
 				]}
 				rows={shown.map((context) => ({
 					id: context.id,
@@ -301,6 +308,28 @@ function EnabledPage(props: {
 					},
 				}))}
 			/>
+			{payload.cursor || payload.nextCursor ? (
+				<nav
+					aria-label="Execution context pages"
+					data-testid="execution-contexts-pagination"
+					css={{ display: 'flex', gap: spacing.sm, justifyContent: 'flex-end' }}
+				>
+					{payload.cursor ? (
+						<Button href={pageHref(null)} variant="secondary" size="sm">
+							First page
+						</Button>
+					) : null}
+					{payload.nextCursor ? (
+						<Button
+							href={pageHref(payload.nextCursor)}
+							variant="secondary"
+							size="sm"
+						>
+							Next page
+						</Button>
+					) : null}
+				</nav>
+			) : null}
 			{!desktop ? (
 				<AccountManagementPanel
 					title="Register a machine"

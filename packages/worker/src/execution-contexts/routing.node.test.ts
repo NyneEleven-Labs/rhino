@@ -10,9 +10,12 @@ import {
 	grantRefusal,
 	markQueuedAttemptExpired,
 	markQueuedAttemptRan,
+	lostRunCanMoveOn,
 	planTargets,
+	publishBuildSupported,
 	withRunTiming,
 	sharedRunHostRefusal,
+	typeScriptSourceRefusal,
 } from './routing.ts'
 import type { ExecutionContextRow } from './store.ts'
 
@@ -162,8 +165,13 @@ test('a run chain follows the default chain shape rules', () => {
 	expect(runChainShapeError(['laptop'])).toBeNull()
 	expect(runChainShapeError(['cloud', 'laptop'])?.code).toBe('invalid_request')
 	expect(runChainShapeError(['a', 'a'])?.code).toBe('invalid_request')
-	expect(runChainShapeError(['a', 'b', 'c', 'd'])?.code).toBe('chain_too_long')
-	expect(runChainShapeError(['a', 'b', 'c', 'cloud'])).toBeNull()
+	const names = (n: number) => Array.from({ length: n }, (_, i) => `ctx-${i}`)
+	expect(runChainShapeError(names(9))?.code).toBe('chain_too_long')
+	expect(runChainShapeError(names(9))?.message).toBe(
+		'A chain holds at most 8 contexts plus Kody cloud. Remove one from this chain, then try again.',
+	)
+	expect(runChainShapeError(names(8))).toBeNull()
+	expect(runChainShapeError([...names(8), 'cloud'])).toBeNull()
 	expect(runChainShapeError([])?.code).toBe('invalid_request')
 })
 
@@ -511,4 +519,95 @@ test('a paused context is described as paused, not offline', () => {
 			{ target: 'ec_b', name: 'desk', outcome: 'offline' },
 		]),
 	).toContain('laptop: paused')
+})
+
+test('TypeScript skips a daemon too old to run it, with a please update reason', async () => {
+	const typed = 'export default (params: { n: number }) => params.n * 2'
+	const plain = 'export default async (params) => { await 0; return params?.n }'
+	await expect(typeScriptSourceRefusal(typed, {})).resolves.toBe(
+		'typescript_daemon_outdated',
+	)
+	await expect(typeScriptSourceRefusal(plain, {})).resolves.toBeNull()
+	await expect(
+		typeScriptSourceRefusal(typed, {
+			features: ['typescript-source'],
+		}),
+	).resolves.toBeNull()
+	const text = describeAttempts([
+		{
+			target: 'ec_old',
+			name: 'old-box',
+			outcome: 'skipped',
+			reason: 'typescript_daemon_outdated',
+		},
+	])
+	expect(text).toContain('old-box')
+	expect(text).toContain('kody daemon update')
+})
+
+test('publish builds skip a context whose daemon did not report git, and say how to fix it', () => {
+	expect(publishBuildSupported({})).toBe(false)
+	expect(publishBuildSupported({ features: ['typescript-source'] })).toBe(false)
+	expect(publishBuildSupported({ features: ['publish-build'] })).toBe(true)
+	const text = describeAttempts([
+		{
+			target: 'ec_nas',
+			name: 'family-vault',
+			outcome: 'skipped',
+			reason: 'publish_build_unsupported',
+		},
+	])
+	expect(text).toContain('family-vault')
+	expect(text).toContain('git')
+	expect(text).toContain('--context cloud')
+})
+
+test('a run its context never started moves on only when routing left a later target', () => {
+	const chain = planTargets({
+		named: null,
+		fallback: undefined,
+		chain: [{ kind: 'context', id: 'ec_a' }, { kind: 'cloud' }],
+		strict: false,
+		requires: [],
+	})
+	expect(
+		lostRunCanMoveOn({ mayHaveStarted: false, laterTargets: chain.slice(1) }),
+	).toBe(true)
+	// A run that may have started is never run a second time.
+	expect(
+		lostRunCanMoveOn({ mayHaveStarted: true, laterTargets: chain.slice(1) }),
+	).toBe(false)
+	// A named context without fallback: "chain" has nowhere else to go.
+	const named = planTargets({
+		named: { id: 'ec_a' } as never,
+		fallback: undefined,
+		chain: [{ kind: 'context', id: 'ec_a' }, { kind: 'cloud' }],
+		strict: false,
+		requires: [],
+	})
+	expect(
+		lostRunCanMoveOn({ mayHaveStarted: false, laterTargets: named.slice(1) }),
+	).toBe(false)
+	// requires: fs removes cloud, so the lost run stays lost.
+	const needsFs = planTargets({
+		named: null,
+		fallback: undefined,
+		chain: [{ kind: 'context', id: 'ec_a' }, { kind: 'cloud' }],
+		strict: false,
+		requires: ['fs'],
+	})
+	expect(
+		lostRunCanMoveOn({ mayHaveStarted: false, laterTargets: needsFs.slice(1) }),
+	).toBe(false)
+})
+
+test('a cloud fallback after a lost run says the context dropped before it started the run', () => {
+	expect(
+		describeCloudFallback({
+			id: 'ec_box',
+			name: 'build-box',
+			fellBackToCloud: true,
+			attempts: [{ target: 'ec_box', name: 'build-box', outcome: 'lost' }],
+		}),
+	).toBe('Ran on Kody cloud after build-box dropped before it started the run.')
 })

@@ -52,6 +52,12 @@ Add new steering records to the steering list, not a catch-all numbered dump.
 
 ## Steering list
 
+- [0105: Promise + required helpers + lint, not Effect](./0105-promise-helpers-lint-not-effect.md)
+
+- [0104: Package apps act as a hidden publisher profile](./0104-package-apps-act-as-a-publisher-profile.md)
+
+- [0103: One general marketing opt-in](./0103-marketing-opt-in.md)
+
 - [0102: Newsletter consent and a dedicated sender](./0102-whats-new-email.md)
 
 - [0101: Model operations, not arbitrary status-pair graphs](./0101-xstate-lifecycles.md)
@@ -148,9 +154,10 @@ Open these before proposing a new primitive, surface, or storage home.
   — do not vendor, mount, inject, sniff, or rewrite package bundles for Remix,
   TanStack, Preact, or any other framework; packages bring frameworks themselves
 - [0058 — Skills over MCP ship as a flagged progressive enhancement](./0058-skills-over-mcp-progressive-enhancement.md)
-  — `mcp-skills-extension` (default off, `experiments_opt_in`), modern lane
-  only; packages stay the source of truth at `skills/<name>/SKILL.md`; no
-  `kody.skills` manifest key; tools stay search/execute/api; supersedes 0015
+  — flag removed after promotion; activates only when the client declares the
+  extension; modern lane only; packages stay the source of truth at
+  `skills/<name>/SKILL.md`; no `kody.skills` manifest key; tools stay
+  search/execute/api; supersedes 0015
 - [0059 — MCP Events extension (webhook profile) behind a flag](./0059-mcp-events-extension-behind-flag.md)
   — `kody.emits` topics with `mcp: true` reach ChatGPT-style webhook subscribers
   through the existing package events consumer; flag plus client capability
@@ -277,7 +284,7 @@ Open these before proposing a new primitive, surface, or storage home.
   refresh; anonymous stays behind a flag that is off
 - [0092: Profiles are scoped agent identities, capped by their parent chain](./0092-profiles-are-scoped-agent-identities.md)
   Person-owned profiles with snapshot grants, capped at run time by the acting
-  person and every parent; no epoch bump; behind the `profiles` flag
+  person and every parent; no epoch bump; on for everyone
 - [0093: Execution-context runs can run host commands after a local opt-in](./0093-execution-context-host-commands.md)
   Off by default; only the machine turns it on, anyone with access turns it off;
   `execution_context:command` (operator by default, shares only when granted);

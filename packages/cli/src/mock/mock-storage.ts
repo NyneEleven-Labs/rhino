@@ -32,7 +32,7 @@ import {
 import {
 	isStorageSqlReturningMutation,
 	isStorageSqlWrite,
-	maskSqlLiteralsAndComments,
+	sqlBindParameterTokens,
 	maxStorageSqlQueryRows,
 	normalizeSqlParams,
 } from '@kody-internal/shared/storage-sql-statement.ts'
@@ -156,7 +156,28 @@ async function persistMockSession(
 	// Write then rename so a reader in another process never sees half a file.
 	const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
 	await writeFile(temp, `${JSON.stringify(state, null, 2)}\n`)
-	await rename(temp, path)
+	await retryWhileFileBusy(() => rename(temp, path))
+}
+
+/**
+ * Windows refuses to replace, read, or create a file another process holds
+ * open or is still deleting (EPERM, EACCES, EBUSY); such a moment passes.
+ */
+const fileBusyCodes = new Set(['EPERM', 'EACCES', 'EBUSY'])
+
+function isFileBusyError(error: unknown) {
+	return fileBusyCodes.has((error as NodeJS.ErrnoException)?.code ?? '')
+}
+
+async function retryWhileFileBusy<T>(fn: () => Promise<T>): Promise<T> {
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await fn()
+		} catch (error) {
+			if (!isFileBusyError(error) || attempt >= 20) throw error
+			await sleep(10 * attempt)
+		}
+	}
 }
 
 /**
@@ -178,7 +199,7 @@ async function readMockStateFile(
 	for (let attempt = 0; ; attempt++) {
 		let text: string
 		try {
-			text = await readFile(path, 'utf8')
+			text = await retryWhileFileBusy(() => readFile(path, 'utf8'))
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
 			throw error
@@ -219,14 +240,16 @@ async function withMockStoreLock<T>(
 			await (await open(lockPath, 'wx')).close()
 			break
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+			// Windows answers EPERM while the last holder's lock is still deleting.
+			const code = (error as NodeJS.ErrnoException).code
+			if (code !== 'EEXIST' && !isFileBusyError(error)) throw error
 			const heldMs = await stat(lockPath).then(
 				(info) => Date.now() - info.mtimeMs,
 				() => 0,
 			)
 			// A process that died mid-write leaves its lock behind.
 			if (heldMs > mockStoreStaleLockMs) {
-				await rm(lockPath, { force: true })
+				await retryWhileFileBusy(() => rm(lockPath, { force: true }))
 				continue
 			}
 			if (Date.now() > deadline) {
@@ -240,7 +263,7 @@ async function withMockStoreLock<T>(
 	try {
 		return await fn()
 	} finally {
-		await rm(lockPath, { force: true })
+		await retryWhileFileBusy(() => rm(lockPath, { force: true }))
 	}
 }
 
@@ -445,7 +468,10 @@ const mockSqlMaxBoundParameters = 100
 
 function prepareMockSqlStatement(db: DatabaseSync, sql: string) {
 	try {
-		return db.prepare(sql)
+		const stmt = db.prepare(sql)
+		// SQLite treats `$a`, `:a`, and `$a(x)` as distinct names, so bind by full token.
+		stmt.setAllowBareNamedParameters(false)
+		return stmt
 	} catch (error) {
 		// Match the workerd message for empty SQL or a trailing comment.
 		if (
@@ -473,18 +499,16 @@ type SqlParameterSlot = { index: number; name: string | null }
  * positional values where workerd throws, so the mock counts them itself.
  */
 export function sqlParameterSlots(sql: string): Array<SqlParameterSlot> {
-	const masked = maskSqlLiteralsAndComments(sql)
 	const slots = new Map<number, SqlParameterSlot>()
 	const named = new Map<string, number>()
 	let maxIndex = 0
-	const pattern = /\?(\d*)|[:@$]([A-Za-z_][A-Za-z0-9_]*)/g
-	for (const match of masked.matchAll(pattern)) {
-		const [, numbered, name] = match
-		if (name !== undefined) {
-			if (named.has(name)) continue
+	for (const token of sqlBindParameterTokens(sql)) {
+		const numbered = /^\?(\d*)$/.exec(token)?.[1]
+		if (numbered === undefined) {
+			if (named.has(token)) continue
 			maxIndex += 1
-			named.set(name, maxIndex)
-			slots.set(maxIndex, { index: maxIndex, name })
+			named.set(token, maxIndex)
+			slots.set(maxIndex, { index: maxIndex, name: token })
 			continue
 		}
 		const index = numbered ? Number(numbered) : maxIndex + 1

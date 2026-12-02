@@ -11,6 +11,10 @@ import {
 } from './artifacts-git-retry.ts'
 import type { EntityKind } from './types.ts'
 import { loadIsomorphicGit } from './isomorphic-git-lazy.ts'
+import {
+	outboundTimeoutMs,
+	withDeadline,
+} from '@kody-internal/shared/with-deadline.ts'
 
 export type ArtifactToken = {
 	id: string
@@ -148,7 +152,7 @@ export function getArtifactsBinding(
 
 export function hasArtifactsAccess(env: Env) {
 	try {
-		void getArtifactsBinding(env)
+		getArtifactsBinding(env)
 		return true
 	} catch {
 		return false
@@ -289,7 +293,10 @@ function adaptNativeRepoHandle(
 			}
 			// workerd exposes repo metadata from info(), not as properties on
 			// the capability stub.
-			return await repo.info()
+			return await withDeadline(
+				{ label: 'artifacts.info', timeoutMs: outboundTimeoutMs.artifacts },
+				() => repo.info(),
+			)
 		},
 		createToken: async (scope = 'write', ttl = 3600) => {
 			// Native createToken still throws `undefined.split` across JSRPC
@@ -299,7 +306,13 @@ function adaptNativeRepoHandle(
 				return restRepo.createToken(scope, ttl)
 			}
 			try {
-				const token = await repo.createToken(scope, ttl)
+				const token = await withDeadline(
+					{
+						label: 'artifacts.create_token',
+						timeoutMs: outboundTimeoutMs.artifacts,
+					},
+					() => repo.createToken(scope, ttl),
+				)
 				const plaintext = readArtifactTokenPlaintext(token)
 				return {
 					id: token.id,
@@ -319,7 +332,13 @@ function adaptNativeRepoHandle(
 			}
 		},
 		listTokens: async () => {
-			const listed = await repo.listTokens()
+			const listed = await withDeadline(
+				{
+					label: 'artifacts.list_tokens',
+					timeoutMs: outboundTimeoutMs.artifacts,
+				},
+				() => repo.listTokens(),
+			)
 			return listed.tokens.map((token) => ({
 				id: token.id,
 				scope: token.scope,
@@ -328,7 +347,13 @@ function adaptNativeRepoHandle(
 			}))
 		},
 		revokeToken: async (idOrPlaintext) => {
-			await repo.revokeToken(idOrPlaintext)
+			await withDeadline(
+				{
+					label: 'artifacts.revoke_token',
+					timeoutMs: outboundTimeoutMs.artifacts,
+				},
+				() => repo.revokeToken(idOrPlaintext),
+			)
 		},
 	}
 }
@@ -732,14 +757,6 @@ export async function requestArtifactsEnvelope<T>(
 			query: input.query,
 			body: input.body,
 		})
-		if (response.cfRay) {
-			console.info('artifacts-rest', {
-				method: input.method,
-				path: redactArtifactsRestPath(input.path),
-				status: response.status,
-				cfRay: response.cfRay,
-			})
-		}
 		const envelope = response.body as ArtifactApiEnvelope<T> | null
 		if (!envelope?.success) {
 			const primaryError = envelope?.errors?.[0]
@@ -754,6 +771,13 @@ export async function requestArtifactsEnvelope<T>(
 					messages: [],
 				} satisfies ArtifactApiEnvelope<T>
 			}
+			// CF-Ray lets Cloudflare support trace a failed Artifacts call.
+			console.warn('artifacts-rest', {
+				method: input.method,
+				path: redactArtifactsRestPath(input.path),
+				status: response.status,
+				cfRay: response.cfRay,
+			})
 			throw new Error(
 				message,
 				primaryError ? { cause: primaryError } : undefined,
@@ -945,10 +969,21 @@ export async function resolveArtifactDefaultBranchHead(input: {
 	info?: ArtifactRepoInfo | null
 }) {
 	const [info, tokenPlaintext] = await Promise.all([
-		input.info === undefined ? input.repo.info() : Promise.resolve(input.info),
+		input.info === undefined
+			? withDeadline(
+					{ label: 'artifacts.info', timeoutMs: outboundTimeoutMs.artifacts },
+					() => input.repo.info(),
+				)
+			: Promise.resolve(input.info),
 		input.token !== undefined
 			? Promise.resolve(input.token)
-			: input.repo.createToken('read', 300).then((token) => token.plaintext),
+			: withDeadline(
+					{
+						label: 'artifacts.create_token',
+						timeoutMs: outboundTimeoutMs.artifacts,
+					},
+					() => input.repo.createToken('read', 300),
+				).then((token) => token.plaintext),
 	])
 	if (!info?.remote) {
 		throw new Error('Artifact repo remote URL is unavailable.')
@@ -991,10 +1026,25 @@ export function isLoopbackHostname(hostname: string) {
 	)
 }
 
-export function isLoopbackArtifactsRemote(remote: string) {
+/**
+ * Local dev without a git backend: the Cloudflare API stand-in hands out
+ * remotes on its own origin, which serves no git, so these repos only hold
+ * mock source snapshots. A loopback remote on any other origin is real git
+ * (`tools/mock-artifacts-git-server.ts`) and takes the production lanes.
+ */
+export function isSnapshotOnlyArtifactsRemote(
+	env: Pick<Env, 'CLOUDFLARE_API_BASE_URL'>,
+	remote: string,
+) {
+	const apiBaseUrl = env.CLOUDFLARE_API_BASE_URL?.trim()
+	if (!apiBaseUrl) return false
 	try {
 		const url = new URL(remote)
-		return url.protocol === 'http:' && isLoopbackHostname(url.hostname)
+		return (
+			url.protocol === 'http:' &&
+			isLoopbackHostname(url.hostname) &&
+			url.origin === new URL(apiBaseUrl).origin
+		)
 	} catch {
 		return false
 	}
@@ -1153,6 +1203,54 @@ export async function resolveExistingArtifactSourceRepo(
 	throw new Error(
 		`Artifacts repo "${repoId}" is ${result.status}. Retry after ${result.retryAfter}s.`,
 	)
+}
+
+/**
+ * Durable non-default ref that keeps published-only codemod commits fetchable
+ * without moving the Artifacts default-branch tip (owner unpublished work).
+ * Prior published OIDs stay ancestors when this tip advances by fast-forward.
+ */
+export const kodyPublishedBranchName = 'kody-published'
+export const kodyPublishedRef = `refs/heads/${kodyPublishedBranchName}`
+
+/** Tip of {@link kodyPublishedRef}, or null when the repo or ref is missing. */
+export async function resolveArtifactSourceKodyPublishedTip(
+	env: Env,
+	repoId: string,
+) {
+	const repo = await resolveExistingArtifactSourceRepo(env, repoId)
+	if (!repo) return null
+	const [info, token] = await Promise.all([
+		withDeadline(
+			{ label: 'artifacts.info', timeoutMs: outboundTimeoutMs.artifacts },
+			() => repo.info(),
+		),
+		withDeadline(
+			{
+				label: 'artifacts.create_token',
+				timeoutMs: outboundTimeoutMs.artifacts,
+			},
+			() => repo.createToken('read', 300),
+		),
+	])
+	if (!info?.remote) {
+		throw new Error('Artifact repo remote URL is unavailable.')
+	}
+	let refs: Awaited<ReturnType<typeof listArtifactServerRefs>>
+	try {
+		refs = await listArtifactServerRefs({
+			remote: info.remote,
+			token: token.plaintext,
+			prefix: kodyPublishedRef,
+		})
+	} catch (error) {
+		throw wrapArtifactsGitHttpError({
+			operation: 'listServerRefs',
+			remote: info.remote,
+			error,
+		})
+	}
+	return refs.find((ref) => ref.ref === kodyPublishedRef)?.oid ?? null
 }
 
 export async function resolveArtifactSourceHead(env: Env, repoId: string) {

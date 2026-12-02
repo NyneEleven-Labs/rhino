@@ -8,6 +8,7 @@
  */
 import type { RequestContext } from '@kody-internal/shared/request-context.ts'
 import {
+	isNarrowableEmailCatchAll,
 	listDeclaredTriggers,
 	type DeclaredTrigger,
 } from '#worker/enablements/service.ts'
@@ -280,7 +281,7 @@ function storedView(
 	}
 }
 
-function effectiveMapping(
+export function effectiveMapping(
 	scope: PackageMappingScope,
 	need: SavedCredentialNeed,
 	input: { trigger: CredentialMappingRow | null; createUrl: string },
@@ -579,6 +580,15 @@ export async function buildPackageCredentialsView(
 							id: row.id,
 							state: row.state,
 							enabledByYou: true,
+							...(emailTopic && row.senderKind
+								? {
+										emailSender: {
+											kind: row.senderKind,
+											value: row.senderValue,
+											narrowable: isNarrowableEmailCatchAll(row),
+										},
+									}
+								: {}),
 						},
 						canEdit: canEditPrimary,
 						endpointId: primary.kind === 'webhook' ? row.instanceId : null,

@@ -287,8 +287,7 @@ A command started in `packages/worker` exits with
 `Projects definition references a non-existing file or a directory` and a path
 ending in `vitest.node.config.ts` under that package. The configs live at the
 repo root, and the Nx targets run from there. Filename suffixes, `mcp-e2e`, and
-the full error are in
-[Running one file](./testing-principles.md#running-one-file).
+the full error are in [Running one file](./test-runners.md#running-one-file).
 
 ## Quick commands
 
@@ -359,7 +358,7 @@ commented Cloudflare always-pass test values in `.env.example` are enough.
 
 ## Local Kody execute (CLI)
 
-When this VM has Node ≥22 (Cloud Agents use Node 26) and `@kodycodes/cli`,
+When this VM has Node ≥22.19 (Cloud Agents use Node 26) and `@kodycodes/cli`,
 prefer `npx @kodycodes/cli execute --local` over hosted MCP `execute` for
 one-off modules and smoke tests — including modules with static `kody:@…`
 imports (CLI downloads stamped modules via
@@ -475,7 +474,8 @@ seed write D1 under `.wrangler/state`, the directory Vite persists.
   automation). Mock repo remotes are real git: `cli.ts` serves them from bare
   repos under `.wrangler/state/mock-artifacts-git`
   (`tools/mock-artifacts-git-server.ts`), so plain repos (`repoCreate`, push
-  through `repoGetGitRemote`, then `repoOpenSession`) exercise RepoSession
-  locally. Saved packages still use mock source snapshots, so a package repo
-  session needs a preview. Production and preview keep the real binding; use a
-  PR preview only when you need that remote Artifacts namespace.
+  through `repoGetGitRemote`, then `repoOpenSession`) and saved packages
+  (`packageSave`, publish, then `repoOpenSession` with a package target)
+  exercise RepoSession locally. Only MCP E2E, which starts no git server, keeps
+  the mock source-snapshot lane. Production and preview keep the real binding;
+  use a PR preview only when you need that remote Artifacts namespace.

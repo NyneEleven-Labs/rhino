@@ -12,6 +12,7 @@ import {
 	type EcpPublishedKey,
 	type EcpCryptoKey,
 } from '@kody-internal/shared/execution-context-protocol/index.ts'
+import type { AdvertisedMachineCapability } from './machine-capabilities.js'
 import {
 	formatUnreachableApiMessage,
 	requestSentStatus,
@@ -305,6 +306,52 @@ export async function setContextCommands(input: {
 }
 
 /**
+ * Machine access: reports the named commands and local network destinations
+ * this machine defines, signed with the context key so only this machine can
+ * add or widen one. Omit `capabilities` to read what Kody has.
+ */
+export async function syncContextCapabilities(input: {
+	apiUrl: string
+	ecid: string
+	privateKey: EcpCryptoKey
+	capabilities?: ReadonlyArray<AdvertisedMachineCapability>
+	fetchFn?: typeof fetch
+	signal?: AbortSignal
+}) {
+	const response = await signedFetch({
+		apiUrl: input.apiUrl,
+		ecid: input.ecid,
+		privateKey: input.privateKey,
+		...(input.fetchFn ? { fetchFn: input.fetchFn } : {}),
+		...(input.signal ? { signal: input.signal } : {}),
+		method: 'POST',
+		pathAndQuery: `${executionContextsPath}/capabilities`,
+		body: JSON.stringify(
+			input.capabilities === undefined
+				? {}
+				: { capabilities: input.capabilities },
+		),
+		headers: { 'content-type': 'application/json' },
+	})
+	if (!response.ok) throw await readError(response)
+	return (await response.json()) as {
+		id: string
+		name: string
+		capabilities: Array<{
+			id: string
+			kind: 'command' | 'lan'
+			name: string
+			description: string
+		}>
+		changes?: {
+			added: Array<string>
+			changed: Array<string>
+			removed: Array<string>
+		}
+	}
+}
+
+/**
  * Login check (ADR 0096): tells Kody which login (person or agent profile)
  * this machine runs as, signed with the context key plus that login's token.
  */
@@ -387,6 +434,28 @@ export async function fetchServerKeys(input: {
 	}
 	const now = input.now ?? Date.now()
 	return set.keys.filter((key) => key.notAfter > now)
+}
+
+/** Every execution context the caller can see, following list pages. */
+export async function listAllExecutionContexts(
+	input: Omit<Parameters<typeof apiJson>[0], 'method' | 'path' | 'body'>,
+) {
+	const contexts: Array<unknown> = []
+	let cursor: string | null = null
+	let body: Record<string, unknown> = {}
+	do {
+		const query = new URLSearchParams({ limit: '100' })
+		if (cursor) query.set('cursor', cursor)
+		body = await apiJson({
+			...input,
+			method: 'GET',
+			path: `/v1/execution-contexts?${query}`,
+		})
+		if (Array.isArray(body.contexts)) contexts.push(...body.contexts)
+		cursor = typeof body.nextCursor === 'string' ? body.nextCursor : null
+	} while (cursor)
+	const { nextCursor: _nextCursor, ...rest } = body
+	return { ...rest, contexts }
 }
 
 export async function apiJson(input: {

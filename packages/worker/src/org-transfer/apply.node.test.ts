@@ -22,6 +22,10 @@ import {
 	userWebhookHmacSecretContext,
 	userWebhookUrlSecretContext,
 } from '#mcp/secrets/crypto.ts'
+import {
+	readVaultItemConfig,
+	vaultItemRefContext,
+} from '#mcp/secrets/vault-item-config.ts'
 import { isPersonalOrg } from '#worker/orgs/is-personal-org.ts'
 import {
 	orgAuditOutboxInsertStatement,
@@ -635,6 +639,23 @@ test('apply refuses orphans unless skipOrphans', async () => {
 
 test('apply moves everything, re-seals credentials, and cleans up orphans', async () => {
 	const { sqlite, db } = await seed()
+	const vaultRef = 'i/test-item/password'
+	const bindingId = 'test-binding'
+	const encryptedRef = await encryptSecretValue(
+		env,
+		vaultRef,
+		vaultItemRefContext(src, bindingId),
+	)
+	sqlite
+		.prepare("UPDATE secret_entries SET config_json = ? WHERE name = 'API_KEY'")
+		.run(
+			JSON.stringify({
+				kind: 'vault-item',
+				bindingId,
+				providerId: '@test/vault',
+				encryptedRef,
+			}),
+		)
 	sqlite
 		.prepare(
 			`INSERT INTO user_repos (id, user_id, name, created_at, updated_at)
@@ -747,11 +768,32 @@ test('apply moves everything, re-seals credentials, and cleans up orphans', asyn
 
 	const secretRows = sqlite
 		.prepare(
-			`SELECT e.name, e.encrypted_value, b.user_id FROM secret_entries e
+			`SELECT e.name, e.encrypted_value, e.config_json, b.user_id FROM secret_entries e
 			 JOIN secret_buckets b ON b.id = e.bucket_id ORDER BY e.name`,
 		)
-		.all() as Array<{ name: string; encrypted_value: string; user_id: string }>
+		.all() as Array<{
+		name: string
+		encrypted_value: string
+		config_json: string | null
+		user_id: string
+	}>
 	expect(secretRows.map((row) => row.user_id)).toEqual([dst, dst])
+	const vault = readVaultItemConfig(secretRows[0]!.config_json)!
+	expect(vault).toMatchObject({ bindingId, providerId: '@test/vault' })
+	expect(
+		await decryptSecretValue(
+			env,
+			vault.encryptedRef,
+			vaultItemRefContext(dst, bindingId),
+		),
+	).toBe(vaultRef)
+	await expect(
+		decryptSecretValue(
+			env,
+			vault.encryptedRef,
+			vaultItemRefContext(src, bindingId),
+		),
+	).rejects.toThrow('Unable to decrypt secret value.')
 	for (const [row, plaintext] of [
 		[secretRows[0]!, plaintexts.userSecret],
 		[secretRows[1]!, plaintexts.packageSecret],
@@ -1105,6 +1147,38 @@ test('a failure before commit undoes side copies and leaves APP_DB unchanged', a
 		`deleteLogo:user-oauth-app-logos/${dst}/myapp.png`,
 	])
 	expectNoSecretMaterial(JSON.stringify(result), sqlite)
+})
+
+test('a pinned-wipe statement failure rolls back the org transfer batch', async () => {
+	const { sqlite, db } = await seed()
+	const before = dumpOwnedRows(sqlite)
+	const result = await runOrgResourceTransfer({
+		db,
+		effects: createEffects({
+			db,
+			calls: [],
+			backups: [],
+			overrides: {
+				planPinnedMemberWipes: async () => ({
+					statements: [db.prepare('INSERT INTO no_such_table VALUES (1)')],
+					afterCommit: async () => [],
+				}),
+			},
+		}),
+		actorUserId: 'person-admin',
+		fromOrgId: src,
+		toOrgId: dst,
+		mode: 'apply',
+		skipOrphans: true,
+	})
+
+	expect(result.outcome).toBe('failed')
+	expect(result.failure).toMatchObject({
+		committed: false,
+		failed_step: 'commit',
+		message: expect.stringContaining('no_such_table'),
+	})
+	expect(dumpOwnedRows(sqlite)).toEqual(before)
 })
 
 test('a failed backup write still names the backup key it tried', async () => {
@@ -1703,5 +1777,49 @@ test('profile grants are dropped on moved resources and kept on ones that stay',
 	expect(rows).toEqual([
 		{ id: 'grant-profile-memory', org_id: src, deleted: 0 },
 		{ id: 'grant-profile-package', org_id: src, deleted: 1 },
+	])
+})
+
+test('a package app whose host label would exceed 63 characters blocks the transfer', async () => {
+	const { sqlite, db } = await seed()
+	const longLeaf = 'a'.repeat(55)
+	for (const [id, hasApp] of [
+		['pkg-long-app', 1],
+		['pkg-long-library', 0],
+	] as const) {
+		sqlite
+			.prepare(
+				`INSERT INTO saved_packages (id, user_id, name, kody_id, description, source_id, has_app)
+				 VALUES (?, ?, ?, ?, 'desc', ?, ?)`,
+			)
+			.run(
+				id,
+				src,
+				`@bradhave/${longLeaf}${hasApp}`,
+				`${longLeaf}${hasApp}`,
+				`src-${id}`,
+				hasApp,
+			)
+	}
+	const result = await runOrgResourceTransfer({
+		db,
+		effects: createEffects({ db, calls: [], backups: [] }),
+		actorUserId: 'person-admin',
+		fromOrgId: src,
+		toOrgId: dst,
+		mode: 'dry-run',
+		skipOrphans: true,
+	})
+	expect(
+		result.summary.blockers.filter(
+			(blocker) => blocker.code === 'package_app_host_label_too_long',
+		),
+	).toEqual([
+		{
+			code: 'package_app_host_label_too_long',
+			message: `Package app host "${longLeaf}1--haveman" is 65 characters, over the 63 character limit for a hostname label. For @haveman, a package with an app needs a name leaf of at most 54 characters.`,
+			table: 'saved_packages',
+			subject: `${longLeaf}1`,
+		},
 	])
 })

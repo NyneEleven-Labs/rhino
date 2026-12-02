@@ -30,6 +30,7 @@ import { testStableUserIdFromEmail } from '#worker/test-support/stable-user-id.t
 import { createInMemoryUserMeterEnv } from '#worker/test-support/user-meter.ts'
 import { openCredentialClient } from './credential-client.ts'
 import {
+	findDeclaredNeed,
 	isCredentialReferenceDeclared,
 	type CredentialNeedReference,
 } from './credential-need-enforcement.ts'
@@ -747,6 +748,98 @@ test('a declared slot counts only when its kind can fill the use', () => {
 	}
 })
 
+test('a prefix slot covers its key and key-purpose names, and nothing wider', () => {
+	const google = need('google', { prefix: true })
+	const cases: Array<
+		[CredentialNeedReference, Array<CredentialNeed>, boolean]
+	> = [
+		[{ use: 'integration', name: 'google' }, [google], true],
+		[{ use: 'integration', name: 'google-work' }, [google], true],
+		[{ use: 'secret', name: 'google-work.v2', scope: null }, [google], true],
+		[{ use: 'secret', name: 'google-work', scope: 'user' }, [google], true],
+		// Not the key, a hyphen, then a purpose.
+		[{ use: 'integration', name: 'googlework' }, [google], false],
+		[{ use: 'integration', name: 'google-' }, [google], false],
+		[{ use: 'integration', name: 'google--work' }, [google], false],
+		[{ use: 'integration', name: 'google_work' }, [google], false],
+		[{ use: 'integration', name: 'Google-work' }, [google], false],
+		[{ use: 'integration', name: 'github' }, [google], false],
+		[{ use: 'integration', name: 'my-google-work' }, [google], false],
+		[{ use: 'integration', name: 'google-work/x' }, [google], false],
+		[{ use: 'integration', name: `google-${'a'.repeat(60)}` }, [google], false],
+		// Without prefix the slot is its exact key.
+		[{ use: 'integration', name: 'google-work' }, [need('google')], false],
+		// The slot kind still decides which use it fills.
+		[
+			{ use: 'integration', name: 'google-work' },
+			[need('google', { prefix: true, kind: 'secret' })],
+			false,
+		],
+		[
+			{ use: 'secret', name: 'google-work', scope: null },
+			[need('google', { prefix: true, kind: 'oauth' })],
+			false,
+		],
+		// credential(key) and vault providers take the exact key.
+		[{ use: 'key', key: 'google' }, [google], true],
+		[{ use: 'key', key: 'google-work' }, [google], false],
+		[{ use: 'provider', provider: 'google-work' }, [google], false],
+	]
+	for (const [reference, needs, declared] of cases) {
+		expect(
+			isCredentialReferenceDeclared(reference, needs),
+			JSON.stringify(reference),
+		).toBe(declared)
+	}
+	// An exact slot wins over a prefix, and the longest prefix wins.
+	const exact = need('google-work', { kind: 'oauth' })
+	const longer = need('google-work', { prefix: true })
+	expect(
+		findDeclaredNeed({ use: 'integration', name: 'google-work' }, [
+			google,
+			exact,
+		]),
+	).toBe(exact)
+	expect(
+		findDeclaredNeed({ use: 'integration', name: 'google-work-eu' }, [
+			google,
+			longer,
+		]),
+	).toBe(longer)
+})
+
+test('a limited package fills a prefix slot name and is refused outside it', async () => {
+	const t = await setup()
+	await t.storeSecret(t.acmeId, 'resend-billing')
+	await t.storeSecret(t.acmeId, 'stripe')
+	const packageId = await t.savePackage({
+		ownerId: t.acmeId,
+		name: '@acme/mailer',
+	})
+	for (const stamped of [true, false]) {
+		enforcement(!stamped)
+		stamp(stamped)
+		declare([need('resend', { prefix: true })])
+		await expect(
+			t.fill({
+				orgId: t.acmeId,
+				packageId,
+				header: 'Bearer {{secret:resend-billing}}',
+			}),
+		).resolves.toBe(`Bearer ${keyValue}`)
+		await expect(
+			t.fill({
+				orgId: t.acmeId,
+				packageId,
+				header: 'Bearer {{secret:stripe}}',
+			}),
+		).rejects.toMatchObject({
+			code: 'credential_need_undeclared',
+			key: 'stripe',
+		})
+	}
+})
+
 test('a stamped package uses a vault provider only through a declared secret-provider slot', async () => {
 	const t = await setup()
 	const packageId = await t.savePackage({
@@ -821,5 +914,70 @@ test('a stamped package uses a vault provider only through a declared secret-pro
 			provider: '1password',
 			authorityPackageId: packageId,
 		}),
+	)
+})
+
+function heldSource(userId: string) {
+	vi.spyOn(entitySources, 'getEntitySourceById').mockResolvedValue({
+		id: 'source-held',
+		published_commit: 'held-commit',
+		serving_commit: 'served-commit',
+		held_commit: 'held-commit',
+		user_id: userId,
+	} as unknown as Awaited<ReturnType<typeof entitySources.getEntitySourceById>>)
+}
+
+test("a commit held for approval does not widen the running code's declarations", async () => {
+	const t = await setup()
+	await t.storeSecret(t.acmeId, 'RESEND')
+	const packageId = await t.savePackage({
+		ownerId: t.acmeId,
+		name: '@acme/mailer',
+	})
+	enforcement(false)
+	stamp(true)
+	heldSource(t.acmeId)
+	const loadNeeds = vi
+		.spyOn(needsClosure, 'loadPublishedCredentialNeeds')
+		.mockImplementation(async (input) =>
+			input.source?.published_commit === 'held-commit' ? [need('RESEND')] : [],
+		)
+	await expect(
+		t.fill({ orgId: t.acmeId, packageId, header: 'Bearer {{secret:RESEND}}' }),
+	).rejects.toMatchObject({ code: 'credential_need_undeclared' })
+	expect(loadNeeds).toHaveBeenCalledWith(
+		expect.objectContaining({
+			source: expect.objectContaining({ published_commit: 'served-commit' }),
+		}),
+	)
+})
+
+test('stamp presence reads the commit everyone runs while a newer one is held', async () => {
+	const t = await setup()
+	const packageId = await t.savePackage({
+		ownerId: t.acmeId,
+		name: '@acme/mailer',
+	})
+	vi.spyOn(runtimeArtifacts, 'hasPublishedRuntimeArtifacts').mockReturnValue(
+		true,
+	)
+	const readStamp = vi
+		.spyOn(runtimeArtifacts, 'readPublishedCredentialStamp')
+		.mockImplementation(async (input) =>
+			input.publishedCommit === 'held-commit'
+				? { version: 1, keys: [], depStamps: [], stampHash: 'abc' }
+				: null,
+		)
+	heldSource(t.acmeId)
+	await expect(
+		stampPresence.packageCarriesCredentialStamp({
+			env: t.env,
+			request: null,
+			orgId: t.acmeId,
+			packageId,
+		}),
+	).resolves.toBe(false)
+	expect(readStamp).toHaveBeenCalledWith(
+		expect.objectContaining({ publishedCommit: 'served-commit' }),
 	)
 })

@@ -8,12 +8,14 @@ import type { ModuleImportNodesCache } from '#worker/package-runtime/import-spec
  * proxy. Package id, storage, secret and capability provenance all come from
  * the registry, never from the upload.
  */
+import { snapshotStringToBytes } from '#universal/package-file-media.ts'
 import { collectModuleExportNames } from '#worker/package-runtime/module-export-names.ts'
 import {
 	linkedArtifactPrefix,
 	materializeDependencyArtifactModules,
 } from '#worker/package-runtime/module-graph-artifacts.ts'
 import { resolveCurrentDynamicPackageArtifact } from '#worker/package-runtime/module-graph-hydration.ts'
+import { withDeadline } from '@kody-internal/shared/with-deadline.ts'
 import { runtimeModulePath } from '#worker/package-runtime/module-graph-path-basics.ts'
 import {
 	createRelativeImportSpecifier,
@@ -33,14 +35,16 @@ import {
 import { collectStaticKodyPackageImportsFromFiles } from '#worker/package-runtime/static-kody-imports.ts'
 import { normalizePackageWorkspacePath } from '#worker/package-registry/manifest.ts'
 import type { WorkerLoaderModules } from '#worker/worker-loader-types.ts'
+import { publishBuildLinkedArtifactDeadlineMs } from './policy.ts'
 import { PublishBuildVerificationError } from './verify.ts'
+import { workerLoaderModulesByteSize } from './module-hashes.ts'
 
 /**
  * Placeholder path → `kody:@…` specifier for every other-package import the
  * entry reaches in source. The server derives this; an upload may only
  * import placeholders in this map.
  */
-export function collectLinkedPackageImports(input: {
+export async function collectLinkedPackageImports(input: {
 	sourceFiles: Record<string, string>
 	entryPoint: string
 	importNodesCache?: ModuleImportNodesCache
@@ -51,7 +55,7 @@ export function collectLinkedPackageImports(input: {
 			files: input.sourceFiles,
 			path: input.entryPoint,
 		}) ?? normalizePackageWorkspacePath(input.entryPoint)
-	const reachable = collectReachableSourceFilePaths({
+	const reachable = await collectReachableSourceFilePaths({
 		files: input.sourceFiles,
 		entryPoint,
 		rootPackage,
@@ -60,7 +64,7 @@ export function collectLinkedPackageImports(input: {
 			: {}),
 	})
 	const linked = new Map<string, string>()
-	for (const imported of collectStaticKodyPackageImportsFromFiles(
+	for (const imported of await collectStaticKodyPackageImportsFromFiles(
 		Object.fromEntries(
 			Object.entries(input.sourceFiles).filter(([path]) => reachable.has(path)),
 		),
@@ -73,14 +77,14 @@ export function collectLinkedPackageImports(input: {
 
 /** One `kody:@` import, ready to write into any target that references it. */
 type LinkedDependency = {
-	modules: Record<string, string>
+	modules: WorkerLoaderModules
 	dependencies: Array<BundleArtifactDependency>
 }
 
 /**
  * One publish's linked dependencies by `kody:@` specifier. Linking parses
  * the whole dependency artifact, and the result is the same for every
- * target, so targets that import the same package share one.
+ * target, so targets that import the same export share one.
  */
 export type LinkedDependencyArtifactCache = Map<
 	string,
@@ -93,26 +97,40 @@ async function linkDependency(input: {
 	userId: string
 	placeholder: string
 	specifier: string
+	onArtifact?: (artifact: { path: string; bytes: number }) => Promise<void>
 }): Promise<LinkedDependency> {
 	const { placeholder, specifier } = input
-	const artifact = await resolveCurrentDynamicPackageArtifact({
-		env: input.env,
-		baseUrl: input.baseUrl,
-		userId: input.userId,
-		specifier,
-	})
+	const artifact = await withDeadline(
+		{
+			label: 'publish_build.linked_artifact',
+			timeoutMs: publishBuildLinkedArtifactDeadlineMs,
+		},
+		() =>
+			resolveCurrentDynamicPackageArtifact({
+				env: input.env,
+				baseUrl: input.baseUrl,
+				userId: input.userId,
+				specifier,
+			}),
+	)
 	const packageId = artifact.packageContext?.packageId
 	if (!packageId) {
-		throw new PublishBuildVerificationError(
+		throw new Error(
 			`"${specifier}" has no recorded package identity, so Kody cannot link it. Ask its owner to publish it again.`,
 		)
+	}
+	if (input.onArtifact) {
+		await input.onArtifact({
+			path: specifier,
+			bytes: workerLoaderModulesByteSize(artifact.modules),
+		})
 	}
 	const artifactPrefix = linkedArtifactPrefix({
 		specifier,
 		sourceId: artifact.sourceId,
 		publishedCommit: artifact.publishedCommit,
 	})
-	const modules = materializeDependencyArtifactModules({
+	const modules = await materializeDependencyArtifactModules({
 		artifactPrefix,
 		modules: artifact.modules,
 		linkedRoot: '',
@@ -120,7 +138,7 @@ async function linkDependency(input: {
 		omitRuntimeModules: true,
 	})
 	const mainPath = joinPath(artifactPrefix, artifact.mainModule)
-	const exportNames = collectModuleExportNames({
+	const exportNames = await collectModuleExportNames({
 		files: modules,
 		modulePath: mainPath,
 	})
@@ -133,7 +151,14 @@ async function linkDependency(input: {
 		packageId,
 		exportNames,
 	})
-	return { modules, dependencies: artifact.dependencies }
+	// Composition carries Wasm as Latin1 source; the Worker Loader needs bytes.
+	const linkedModules: WorkerLoaderModules = {}
+	for (const [path, source] of Object.entries(modules)) {
+		linkedModules[path] = path.endsWith('.wasm')
+			? { wasm: snapshotStringToBytes(source, path).slice().buffer }
+			: source
+	}
+	return { modules: linkedModules, dependencies: artifact.dependencies }
 }
 
 /**
@@ -150,6 +175,7 @@ export async function linkUploadedPackageImports(input: {
 	linkedImports: ReadonlyMap<string, string>
 	referenced: ReadonlySet<string>
 	artifactCache?: LinkedDependencyArtifactCache
+	onArtifact?: (artifact: { path: string; bytes: number }) => Promise<void>
 }) {
 	const modules: WorkerLoaderModules = { ...input.modules }
 	const publishedArtifactDependencies: Array<BundleArtifactDependency> = []
@@ -168,6 +194,7 @@ export async function linkUploadedPackageImports(input: {
 				userId: input.userId,
 				placeholder,
 				specifier,
+				onArtifact: input.onArtifact,
 			})
 			input.artifactCache?.set(specifier, pending)
 		}

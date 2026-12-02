@@ -387,7 +387,43 @@ export const packageDetailSchema =
 			.string()
 			.nullable()
 			.describe(
-				'Current published Artifacts commit for this package source (same field as `repoShowPublishNote` defaults to). Null when nothing has been published yet.',
+				'Latest commit whose publish completed and was not held for approval. Never the held commit: while a publish is held this is the serving commit. Null when nothing has been published yet.',
+			),
+		kody_commit: z
+			.object({
+				commit: z.string(),
+				codemod_id: z.string(),
+				written_at: z.string(),
+				message: z.string(),
+			})
+			.nullable()
+			.optional()
+			.describe(
+				'Set when Kody, not the owner, wrote the published commit (a platform codemod). A clone made before then does not have it, so fetch and merge it before the next push or the push is not a fast-forward.',
+			),
+		serving_commit: z
+			.string()
+			.nullable()
+			.describe(
+				'The commit that is live: what apps, exports, jobs, and subscriptions run right now. It trails published_commit only while a new publish is still building. Null when nothing serves yet.',
+			),
+		held_commit: z
+			.string()
+			.nullable()
+			.describe(
+				'A commit that is built but held for capability approval. It serves nobody until the owner approves it at approval_url. Null when nothing is held, and for callers who cannot edit this package.',
+			),
+		approval_url: z
+			.string()
+			.nullable()
+			.describe(
+				'Owner page that approves held_commit. Null when held_commit is null.',
+			),
+		app_runs_as_warning: z
+			.string()
+			.optional()
+			.describe(
+				'Present when the package has an app that has no one to run as: its server-side Kody calls that act as the publisher fail until it is published again by the person the app should act as.',
 			),
 		exports: z.array(packageExportSurfaceSchema),
 		package_secrets: z
@@ -411,5 +447,21 @@ export const packageDetailSchema =
 			})
 			.describe(
 				'Credential needs (ADR 0068): the published `kody.credentials` closure, including needs inherited from statically imported packages (`from`), each with how it resolves for you. Options list only credentials you can Use; never values.',
+			),
+		machine: z
+			.object({
+				needs: z.array(
+					z.object({
+						name: z.string().describe('The name the machine gives the entry.'),
+						kind: z.enum(['command', 'lan', 'fs']),
+						description: z.string(),
+						hosts: z.array(z.string()).optional(),
+						ports: z.array(z.number()).optional(),
+						mode: z.enum(['ro', 'rw']).optional(),
+					}),
+				),
+			})
+			.describe(
+				'Machine access the package declares in `kody.machine`: named commands, local network destinations and host folders its code uses on an execution context. Only its own declarations; a package it imports does not pass access on. Declaring grants nothing: the machine defines each entry and its operator approves the package.',
 			),
 	})

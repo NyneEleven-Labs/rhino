@@ -41,12 +41,12 @@ const prodTargetWontDoDocsUrl =
 
 const prodPackageStorageUnsupportedMessage =
 	'packageStorage() is intentionally unsupported on --target prod: the working tree is unpublished, so hosted storage cannot trust it. ' +
-	'Use `--target mock` for scratch storage, or publish and use packageAppFetch. ' +
+	'Use `--target mock` for scratch storage, or publish and use appFetch. ' +
 	`See ${prodTargetWontDoDocsUrl}`
 
 const prodPackageSecretsUnsupportedMessage =
 	'packageSecrets is intentionally unsupported on --target prod: the working tree is unpublished, so hosted secrets cannot trust it. ' +
-	'Use `kody dev --target mock` for placeholder secrets, or publish and use packageAppFetch. ' +
+	'Use `kody dev --target mock` for placeholder secrets, or publish and use appFetch. ' +
 	`See ${prodTargetWontDoDocsUrl}`
 
 /**
@@ -175,11 +175,25 @@ export const packageSecrets = {
 };
 export const packageContext = Object.freeze(${ctxLiteral});
 export const email = null;
-export const events = null;
 
 // Signed binding from package-graph only (never a bare package UUID). Origin
 // verifies via authorizeLocalExecutePackageBinding.
 const __kodyPackageBinding = ${packageBindingLiteral};
+
+export const events = {
+	dispatch: async (payload) => {
+		${
+			input.mockStorage
+				? `return await __kodyCall(['kody', 'packageEventDispatch'], [payload ?? {}]);`
+				: `if (!__kodyPackageBinding) {
+			throw new Error(
+				'events.dispatch requires a published package binding. Publish the package first or call an export from the saved package.',
+			);
+		}
+		return await __kodyCall(['kody', 'packageEventDispatch'], [{ ...(payload ?? {}), packageId: __kodyPackageBinding }]);`
+		}
+	},
+};
 
 const __kodyNullBodyStatuses = new Set([204, 205, 304]);
 
@@ -546,6 +560,8 @@ function __kodyErrorResponse(error) {
 	);
 }
 
+let __kodyDevBridgeInstalled = false;
+
 export default {
 	async fetch(request, env) {
 		const secret = env.${runSecretEnvVar};
@@ -555,7 +571,10 @@ export default {
 				{ status: 403, headers: { 'content-type': 'text/plain; charset=utf-8' } },
 			);
 		}
-		__kodyInstallLocalBridge({
+		// Installed once per workerd; a second install is refused.
+		if (!__kodyDevBridgeInstalled) {
+			__kodyDevBridgeInstalled = true;
+			__kodyInstallLocalBridge({
 			call: async (path, args) => {
 				const response = await env.KODY_BRIDGE.fetch('http://kody-bridge/call', {
 					method: 'POST',
@@ -576,6 +595,7 @@ export default {
 				});
 			},
 		});
+		}
 		// Public URL is set only by the Node proxy from the trusted listen
 		// origin (never from client Host). Rebuild request.url so CSRF checks
 		// comparing Origin to new URL(request.url).origin see the dev origin.

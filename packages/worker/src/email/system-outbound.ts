@@ -23,6 +23,10 @@ import {
 import { dispatchSystemEmailSentSubscriptionEvent } from './system-email-sent-package-subscriptions.ts'
 import { buildSystemEmailSentEvent } from './system-email-sent-subscription-event.ts'
 import {
+	claimSystemEmailSendKey,
+	finishSystemEmailSendKey,
+} from './system-email-send-keys.ts'
+import {
 	recordSystemEmailSends,
 	systemEmailOperatorSendKind,
 } from './system-email-sends.ts'
@@ -49,6 +53,8 @@ export type SystemOutboundResult = {
 	from: string
 	to: Array<string>
 	providerMessageId: string | null
+	/** True when an idempotency key matched a finished send and nothing was sent. */
+	replayed?: boolean
 }
 
 function escapeHtml(value: string) {
@@ -128,12 +134,17 @@ type SystemEmailInput = {
 	headers?: Record<string, string>
 	/** Send kind recorded for delivery-report matching. */
 	kind?: string
+	/**
+	 * Newsletter only. Reserved per send kind before the counter or provider
+	 * is touched; see `system-email-send-keys.ts`.
+	 */
+	idempotencyKey?: string
 	now?: Date
 	waitUntil?: (promise: Promise<unknown>) => void
 }
 
 export async function sendSystemEmail(
-	input: SystemEmailInput,
+	input: Omit<SystemEmailInput, 'idempotencyKey'>,
 ): Promise<SystemOutboundResult> {
 	if (
 		!transactionalSystemEmailLocals.includes(
@@ -161,7 +172,32 @@ export async function sendNewsletterEmail(
 		)
 	}
 	return sendReservedEmail(
-		{ ...input, localPart: 'news', kind: 'whats_new' },
+		{ ...input, localPart: 'news', kind: 'marketing' },
+		true,
+	)
+}
+
+/**
+ * Double opt-in confirmation for a public newsletter sign-up. It shares the
+ * newsletter sender and quota so abuse of the public form cannot spend
+ * transactional reputation, but records its own kind so it never appears in
+ * newsletter delivery listings.
+ */
+export async function sendNewsletterConfirmationEmail(
+	input: Omit<
+		SystemEmailInput,
+		'localPart' | 'replyTo' | 'kind' | 'to' | 'idempotencyKey'
+	> & {
+		to: string
+	},
+): Promise<SystemOutboundResult> {
+	if (typeof input.to !== 'string' || !normalizeAddrSpec(input.to)) {
+		throw new McpCallerError(
+			'One newsletter recipient email address is required.',
+		)
+	}
+	return sendReservedEmail(
+		{ ...input, localPart: 'news', kind: 'marketing_confirm' },
 		true,
 	)
 }
@@ -205,7 +241,114 @@ async function sendReservedEmail(
 				from,
 				replyTo: explicitReplyTo,
 			}) ?? null)
+	const now = input.now ?? new Date()
+	const kind = input.kind ?? systemEmailOperatorSendKind
+	const key = newsletter ? input.idempotencyKey?.trim() || null : null
+	if (key) {
+		const claim = await claimSystemEmailSendKey({
+			db: input.env.APP_DB,
+			kind,
+			key,
+			recipient: to[0]!,
+			now,
+		})
+		if (claim.type === 'replay') {
+			return {
+				from: claim.sender || from,
+				to,
+				providerMessageId: claim.providerMessageId,
+				replayed: true,
+			}
+		}
+	}
+	let providerReached = false
+	try {
+		const result = await deliverReservedEmail({
+			input,
+			newsletter,
+			localPart,
+			from,
+			to,
+			subject,
+			text,
+			html,
+			replyTo,
+			kind,
+			onProviderCall: () => {
+				providerReached = true
+			},
+			onAccepted: async (providerMessageId) => {
+				if (!key) return
+				await finishSystemEmailSendKey({
+					db: input.env.APP_DB,
+					kind,
+					key,
+					state: 'sent',
+					sender: from,
+					providerMessageId,
+					now,
+				})
+			},
+		})
+		return result
+	} catch (error) {
+		if (key) {
+			// A thrown provider call may have reached Cloudflare; a definite
+			// rejection or any failure before the call did not.
+			await finishSystemEmailSendKey({
+				db: input.env.APP_DB,
+				kind,
+				key,
+				state:
+					providerReached && !(error instanceof ProviderRejection)
+						? 'unknown'
+						: 'failed',
+				now,
+			}).catch((finishError: unknown) => {
+				console.warn('system-email-send-key-finish-failed', finishError)
+			})
+		}
+		if (error instanceof ProviderRejection) throw error.rejection
+		throw error
+	}
+}
 
+/** A definite provider response that the message was not accepted. */
+class ProviderRejection extends Error {
+	readonly rejection: Error
+	constructor(rejection: Error) {
+		super(rejection.message)
+		this.rejection = rejection
+	}
+}
+
+async function deliverReservedEmail({
+	input,
+	newsletter,
+	localPart,
+	from,
+	to,
+	subject,
+	text,
+	html,
+	replyTo,
+	kind,
+	onProviderCall,
+	onAccepted,
+}: {
+	input: SystemEmailInput
+	newsletter: boolean
+	localPart: SystemEmailLocal
+	from: string
+	to: Array<string>
+	subject: string
+	text: string | null
+	html: string | null
+	replyTo: string | null
+	kind: string
+	onProviderCall: () => void
+	onAccepted: (providerMessageId: string | null) => Promise<void>
+}): Promise<SystemOutboundResult> {
 	for (const recipient of to) {
 		const suppression = await loadRecipientSuppression({
 			db: input.env.APP_DB,
@@ -216,11 +359,11 @@ async function sendReservedEmail(
 		}
 	}
 
-	const now = input.now ?? new Date()
+	const sentAt = input.now ?? new Date()
 	const consumed = await consumeSystemEmailDailySend({
 		db: input.env.APP_DB,
 		localPart,
-		now,
+		now: sentAt,
 		limit: newsletter
 			? systemEmailLimits.maxNewsletterSendsPerDay
 			: systemEmailLimits.maxSendsPerDay,
@@ -234,6 +377,7 @@ async function sendReservedEmail(
 	}
 
 	let result: Awaited<ReturnType<typeof sendCloudflareEmail>>
+	onProviderCall()
 	try {
 		result = await sendCloudflareEmail(
 			{
@@ -257,7 +401,7 @@ async function sendReservedEmail(
 		await refundSystemEmailDailySend({
 			db: input.env.APP_DB,
 			localPart,
-			now,
+			now: sentAt,
 		})
 		throw error
 	}
@@ -265,15 +409,25 @@ async function sendReservedEmail(
 		await refundSystemEmailDailySend({
 			db: input.env.APP_DB,
 			localPart,
-			now,
+			now: sentAt,
 		})
 		const rejection = cloudflareRequestRejectionMessage(result)
-		if (rejection) throw new McpCallerError(rejection)
-		throw new Error(
-			result.skipped
-				? 'System email was skipped because no Cloudflare Email credentials are configured.'
-				: (result.error ?? 'System email send failed.'),
-		)
+		const error = rejection
+			? new McpCallerError(rejection)
+			: new Error(
+					result.skipped
+						? 'System email was skipped because no Cloudflare Email credentials are configured.'
+						: (result.error ?? 'System email send failed.'),
+				)
+		// Lost transport, a 5xx, or a 2xx without a Cloudflare error code may
+		// still have queued the message. An unreadable 2xx throws earlier.
+		const mayHaveSent =
+			!result.skipped &&
+			!result.messageId &&
+			(result.status === undefined ||
+				result.status >= 500 ||
+				(result.status < 300 && result.providerCode === undefined))
+		throw mayHaveSent ? error : new ProviderRejection(error)
 	}
 	const providerMessageId = result.messageId ?? null
 	await recordSystemEmailSends({
@@ -281,9 +435,10 @@ async function sendReservedEmail(
 		providerMessageId,
 		recipients: to,
 		sender: from,
-		kind: input.kind ?? systemEmailOperatorSendKind,
-		now,
+		kind,
+		now: sentAt,
 	})
+	await onAccepted(providerMessageId)
 	const resolvedHtml = html ?? htmlFromText(text ?? '')
 	try {
 		await dispatchSystemEmailSentSubscriptionEvent({
@@ -296,7 +451,7 @@ async function sendReservedEmail(
 				html: resolvedHtml,
 				replyTo,
 				providerMessageId,
-				sentAt: now.toISOString(),
+				sentAt: sentAt.toISOString(),
 			}),
 			waitUntil: input.waitUntil,
 		})

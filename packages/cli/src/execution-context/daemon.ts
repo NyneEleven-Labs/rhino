@@ -8,7 +8,10 @@ import {
 	ecpProtocolVersion,
 	importEd25519PublicKey,
 	ecpDefaultGrant,
+	ecpMaxConcurrentRunsCap,
 	ecpHostOperatorOnlyFeature,
+	ecpTypeScriptSourceFeature,
+	ecpRunStartAckFeature,
 	ecpLostAfterDeadlineMs,
 	publishedKeyJwk,
 	signFrame,
@@ -45,6 +48,11 @@ export type ContextRunExecutor = (input: {
 	timing?: Omit<EcpRunTiming, 'queueMs' | 'daemonMs'>
 }>
 
+export type RunHopStats = {
+	count: number
+	totalMs: number
+}
+
 /**
  * Fetch for one run: calls to Kody's API carry the context signature and
  * run id instead of a bearer token, so the API checks the requester's
@@ -56,6 +64,7 @@ export function runScopedFetch(input: {
 	runId: string
 	privateKey: EcpCryptoKey
 	fetchFn?: typeof fetch
+	hopStats?: RunHopStats
 }): typeof fetch {
 	const apiOrigin = new URL(input.apiUrl).origin
 	const base = input.fetchFn ?? fetch
@@ -68,17 +77,26 @@ export function runScopedFetch(input: {
 		request.headers.forEach((value, name) => {
 			if (name !== 'authorization') headers[name] = value
 		})
-		return signedFetch({
-			apiUrl: input.apiUrl,
-			ecid: input.ecid,
-			privateKey: input.privateKey,
-			method: request.method,
-			pathAndQuery: `${url.pathname}${url.search}`,
-			body,
-			runId: input.runId,
-			headers,
-			fetchFn: base,
-		})
+		const isCapabilityHop = url.pathname.startsWith('/v1/capability-proxy/')
+		const hopStartedAt = isCapabilityHop ? Date.now() : 0
+		try {
+			return await signedFetch({
+				apiUrl: input.apiUrl,
+				ecid: input.ecid,
+				privateKey: input.privateKey,
+				method: request.method,
+				pathAndQuery: `${url.pathname}${url.search}`,
+				body,
+				runId: input.runId,
+				headers,
+				fetchFn: base,
+			})
+		} finally {
+			if (isCapabilityHop && input.hopStats) {
+				input.hopStats.count += 1
+				input.hopStats.totalMs += Math.max(0, Date.now() - hopStartedAt)
+			}
+		}
 	}
 }
 
@@ -107,7 +125,6 @@ type DaemonInput = {
 	ecid: string
 	privateKey: EcpCryptoKey
 	serverKeys: Array<EcpPublishedKey>
-	maxConcurrent: number
 	client: { name: string; version: string }
 	capabilities: Record<string, unknown>
 	execute: ContextRunExecutor
@@ -131,8 +148,11 @@ type DaemonInput = {
 	/** While draining, keeps the connection open while this returns true (auto-update waits for background commands). */
 	drainHold?: () => boolean
 	drainHoldPollMs?: number
-	/** Updated with the runs this daemon holds, so callers can wait for idle. */
-	activity?: { runs: number }
+	/**
+	 * Updated with the runs this daemon holds, so callers can wait for idle,
+	 * and with the run limit Kody's grant set (`kody daemon config`).
+	 */
+	activity?: { runs: number; maxConcurrent?: number }
 	/** Capabilities that can change while connected (sent on the next policy change). */
 	extraCapabilities?: () => Record<string, unknown>
 	/**
@@ -145,6 +165,28 @@ type DaemonInput = {
 	) => Promise<Record<string, unknown>>
 	/** Kody's server-side pause for this context (welcome and state.update). */
 	onPaused?: (paused: DaemonPause | null) => void
+	/** Updated with the connection's liveness, for `kody daemon health`. */
+	connection?: DaemonConnection
+	/**
+	 * Give up after this long without a working connection (counted while
+	 * this process runs, not while the machine sleeps), so a supervisor
+	 * restarts the process. Unset: keep trying forever.
+	 */
+	maxOfflineMs?: number
+}
+
+/** What the daemon knows about its link to Kody right now. */
+export type DaemonConnection = {
+	/** Kody welcomed the current socket and it has not ended. */
+	connected: boolean
+	/** When `connected` last changed (epoch ms). */
+	since: number
+	/** Last frame or pong from Kody on any socket (epoch ms). */
+	lastHeardAt: number | null
+}
+
+export function daemonConnection(): DaemonConnection {
+	return { connected: false, since: Date.now(), lastHeardAt: null }
 }
 
 const daemonControlFeature = 'daemon-control'
@@ -178,7 +220,13 @@ function pauseOf(value: unknown): DaemonPause | null {
 
 /** Why runDaemon returned. `revoked` and `unknown_context` are permanent. */
 /** `replaced`: another daemon connected for this context, so this one stands down. */
-export type DaemonStop = 'shutdown' | 'revoked' | 'unknown_context' | 'replaced'
+/** `unreachable`: no working connection for too long; a restart may help. */
+export type DaemonStop =
+	| 'shutdown'
+	| 'revoked'
+	| 'unknown_context'
+	| 'replaced'
+	| 'unreachable'
 
 type DaemonFsAccess = {
 	effective: (
@@ -207,6 +255,11 @@ const welcomeTimeoutMs = 15_000
 export const welcomeTimeoutCloseCode = 4000
 /** How long a client-initiated close may wait for the close event. */
 const closeSettleMs = 5_000
+const connectTicketTimeoutMs = 30_000
+/** A restart is the last resort for a process that cannot reach Kody. */
+export const restartWhenOfflineMs = 30 * 60_000
+/** One loop turn counts at most this much, so sleep is not time offline. */
+const offlineTurnCapMs = 2 * 60_000
 const defaultPingMs = 30_000
 const defaultPongTimeoutMs = 10_000
 /** Kody stopped answering pings: the socket is half-dead. */
@@ -247,6 +300,10 @@ type DaemonRunState = {
 	grantFs: Array<{ path: string; mode: string }>
 	/** Sends a queued result over the live connection; null between sockets. */
 	report: ((runId: string) => void) | null
+	/** Connections Kody welcomed so far. */
+	welcomes: number
+	/** Runs at once, from the grant's `limits.maxConcurrent` (the online config). */
+	maxConcurrent: number
 }
 
 function daemonRunState(): DaemonRunState {
@@ -256,6 +313,8 @@ function daemonRunState(): DaemonRunState {
 		hostFs: emptyEffectiveFs,
 		grantFs: [],
 		report: null,
+		welcomes: 0,
+		maxConcurrent: ecpDefaultGrant.limits.maxConcurrent,
 	}
 }
 
@@ -280,11 +339,19 @@ export async function runDaemonConnection(
 	const Socket = input.WebSocketImpl ?? globalThis.WebSocket
 	if (!Socket) {
 		throw new Error(
-			'This Node.js has no global WebSocket. Use Node 22 or newer.',
+			'This Node.js has no global WebSocket. Use Node 22.19 or newer.',
 		)
 	}
-	const { ticket } = await requestConnectTicket(input)
-	if (input.signal?.aborted) return { code: 1000, reason: 'shutdown' }
+	const ticketTimeout = AbortSignal.timeout(connectTicketTimeoutMs)
+	const { ticket } = await requestConnectTicket({
+		...input,
+		signal: input.signal
+			? AbortSignal.any([input.signal, ticketTimeout])
+			: ticketTimeout,
+	})
+	if (input.signal?.aborted) {
+		return { code: 1000, reason: 'shutdown' }
+	}
 	const url = new URL(`${executionContextsPath}/connect`, input.apiUrl)
 	url.protocol = url.protocol === 'http:' ? 'ws:' : 'wss:'
 	url.searchParams.set('ticket', ticket)
@@ -308,13 +375,17 @@ export async function runDaemonConnection(
 		return {
 			...input.capabilities,
 			...input.extraCapabilities?.(),
-			maxConcurrent,
+			maxConcurrent: state.maxConcurrent,
 			features: [
 				...base.filter(
 					(feature) =>
-						feature !== 'fs' && feature !== ecpHostOperatorOnlyFeature,
+						feature !== 'fs' &&
+						feature !== ecpHostOperatorOnlyFeature &&
+						feature !== ecpTypeScriptSourceFeature,
 				),
 				ecpHostOperatorOnlyFeature,
+				ecpTypeScriptSourceFeature,
+				ecpRunStartAckFeature,
 				...(input.control ? [daemonControlFeature] : []),
 				...fsFeatures(state.hostFs),
 			],
@@ -349,17 +420,26 @@ export async function runDaemonConnection(
 	let inSeq = 0
 	let outSeq = 0
 	const runs = state.runs
-	// The grant's limit can only lower what this machine offers.
-	let maxConcurrent = input.maxConcurrent
+	// Kody's grant (the online daemon config) sets how many runs this daemon
+	// takes. It changes live on grant.update; runs in flight keep running.
 	const applyLimits = (grant: unknown) => {
 		const limit = (grant as { limits?: { maxConcurrent?: unknown } } | null)
 			?.limits?.maxConcurrent
-		const previous = maxConcurrent
-		maxConcurrent =
-			typeof limit === 'number' && limit >= 1
-				? Math.min(input.maxConcurrent, Math.floor(limit))
-				: input.maxConcurrent
-		return maxConcurrent !== previous
+		const previous = state.maxConcurrent
+		state.maxConcurrent =
+			typeof limit === 'number' && Number.isFinite(limit) && limit >= 1
+				? Math.min(ecpMaxConcurrentRunsCap, Math.floor(limit))
+				: ecpDefaultGrant.limits.maxConcurrent
+		if (input.activity) input.activity.maxConcurrent = state.maxConcurrent
+		const changed = state.maxConcurrent !== previous
+		if (state.welcomes === 0 || changed) {
+			input.log(
+				changed && state.welcomes > 0
+					? `Kody changed max-concurrent from ${previous} to ${state.maxConcurrent}; taking at most ${state.maxConcurrent} run(s) at once now (${runs.size} in flight keep running).`
+					: `Taking at most ${state.maxConcurrent} run(s) at once (max-concurrent from Kody).`,
+			)
+		}
+		return changed
 	}
 
 	let outbound: Promise<void> = Promise.resolve()
@@ -395,11 +475,7 @@ export async function runDaemonConnection(
 		outbound = sent.catch(() => {
 			if (outboundFailed) return
 			outboundFailed = true
-			try {
-				ws.close(4000, 'send failed')
-			} catch {
-				// Already closing.
-			}
+			closeSocket(4000, 'send failed')
 		})
 		return sent
 	}
@@ -424,10 +500,12 @@ export async function runDaemonConnection(
 		null
 	const status = () => ({
 		running: runs.size,
-		maxConcurrent,
-		acceptingRuns: !input.drainSignal?.aborted && runs.size < maxConcurrent,
+		maxConcurrent: state.maxConcurrent,
+		acceptingRuns:
+			!input.drainSignal?.aborted && runs.size < state.maxConcurrent,
 	})
 	let closeWhenDrained = () => {}
+	let closeSocket = (_code: number, _reason: string) => {}
 	// A failed send already ends this connection, and the result stays
 	// queued until Kody acks it, so the next hello carries it over.
 	const reportResult = (runId: string) => {
@@ -452,25 +530,26 @@ export async function runDaemonConnection(
 			},
 			Math.max(0, run.request.deadline - Date.now()),
 		)
+		const hopStats: RunHopStats = { count: 0, totalMs: 0 }
 		let result: Awaited<ReturnType<ContextRunExecutor>>
 		try {
 			if (input.fs) state.hostFs = await effectiveFsNow()
-			// Host folders and commands are for the operator's own runs only.
+			// Host folders are for the operator's own runs only. Another person's
+			// run gets host commands limited to the named ones (run-executor).
 			const operatorRun = run.request.sharedRun !== true
 			result = await input.execute({
 				request: run.request,
 				// A getter, so a grant.update or policy change narrows runs already in flight.
 				...(input.fs && operatorRun ? { hostFs: () => state.hostFs } : {}),
 				signal: run.abort.signal,
-				...(input.hostCommands && operatorRun
-					? { hostCommands: input.hostCommands }
-					: {}),
+				...(input.hostCommands ? { hostCommands: input.hostCommands } : {}),
 				egress: grantEgress,
 				fetchFn: runScopedFetch({
 					apiUrl: input.apiUrl,
 					ecid: input.ecid,
 					runId: run.request.runId,
 					privateKey: input.privateKey,
+					hopStats,
 					...(input.fetchFn ? { fetchFn: input.fetchFn } : {}),
 				}),
 			})
@@ -502,6 +581,8 @@ export async function runDaemonConnection(
 					}
 				: {}),
 			executeMs: executorTiming?.executeMs ?? endedAt - startedAt,
+			hopCount: hopStats.count,
+			hopMs: Math.round(hopStats.totalMs),
 			daemonMs: endedAt - committedAt,
 		}
 		runs.delete(run.request.runId)
@@ -540,6 +621,11 @@ export async function runDaemonConnection(
 				await applyFs()
 				input.onPaused?.(pauseOf(body.paused))
 				welcomed = true
+				state.welcomes += 1
+				if (input.connection) {
+					input.connection.connected = true
+					input.connection.since = Date.now()
+				}
 				await send('hello', {
 					protocol: { min: ecpProtocolVersion, max: ecpProtocolVersion },
 					client: input.client,
@@ -568,7 +654,7 @@ export async function runDaemonConnection(
 				return
 			case 'run.request': {
 				const request = body as unknown as EcpRunRequestBody
-				if (input.drainSignal?.aborted || runs.size >= maxConcurrent) {
+				if (input.drainSignal?.aborted || runs.size >= state.maxConcurrent) {
 					await send('run.reject', { runId, code: 'busy' }, frame.seq)
 					return
 				}
@@ -586,9 +672,16 @@ export async function runDaemonConnection(
 				await send('run.accept', { runId }, frame.seq)
 				return
 			}
-			case 'run.commit': {
+			case 'run.commit':
+			case 'run.start': {
 				const run = runs.get(runId)
 				if (!run || run.committed) return
+				// Kody asked to hear this daemon is ready before the run starts.
+				// Until `run.start` the run is uncommitted here: a drop discards it.
+				if (frame.t === 'run.commit' && body.startAck === true) {
+					await send('run.ready', { runId }, frame.seq)
+					return
+				}
 				run.committed = true
 				run.committedAt = Date.now()
 				input.log(
@@ -664,7 +757,7 @@ export async function runDaemonConnection(
 				input.log(
 					`This context was revoked (${String(body.reason ?? 'revoked')}).`,
 				)
-				ws.close(1000, 'revoked')
+				closeSocket(1000, 'revoked')
 				return
 			case 'error':
 				input.log(`Kody: ${String(body.code)} ${String(body.message ?? '')}`)
@@ -685,8 +778,18 @@ export async function runDaemonConnection(
 		// only signal: close it and let runDaemon reconnect with backoff.
 		const armHeartbeat = (pingMs: number, pongTimeoutMs: number) => {
 			clearInterval(ping)
-			ping = setInterval(() => {
-				if (ws.readyState !== ws.OPEN || pongTimer) return
+			const sendPing = () => {
+				if (settled || settleTimer || pongTimer) return
+				if (ws.readyState === ws.CONNECTING) return
+				if (ws.readyState !== ws.OPEN) {
+					// Node can leave a socket CLOSING forever with no close event
+					// (Kody's close frame arrived, the TCP teardown never did).
+					input.log(
+						'The connection to Kody stopped without a close event. Closing and reconnecting.',
+					)
+					closeAndSettle(heartbeatTimeoutCloseCode, 'socket stalled closing')
+					return
+				}
 				const sentAt = Date.now()
 				try {
 					ws.send(ecpPingFrame)
@@ -695,14 +798,29 @@ export async function runDaemonConnection(
 					return
 				}
 				pongTimer = setTimeout(() => {
-					pongTimer = undefined
-					if (lastInboundAt >= sentAt) return
-					input.log(
-						`Kody did not answer a ping within ${Math.round(pongTimeoutMs / 1000)}s, so the connection is dead. Closing and reconnecting.`,
-					)
-					closeAndSettle(heartbeatTimeoutCloseCode, 'heartbeat timeout')
+					// Timers run before socket reads, so a pong that arrived while
+					// the event loop was blocked is read before this check.
+					setImmediate(() => {
+						pongTimer = undefined
+						if (settled || lastInboundAt >= sentAt) return
+						const stalledMs = Date.now() - sentAt - pongTimeoutMs
+						if (stalledMs > pongTimeoutMs) {
+							// The machine slept or this process was frozen, so the
+							// missing pong says nothing yet. Ask again now.
+							input.log(
+								`This machine was asleep or stalled for about ${Math.round(stalledMs / 1000)}s. Pinging Kody again before deciding the connection is dead.`,
+							)
+							sendPing()
+							return
+						}
+						input.log(
+							`Kody did not answer a ping within ${Math.round(pongTimeoutMs / 1000)}s, so the connection is dead. Closing and reconnecting.`,
+						)
+						closeAndSettle(heartbeatTimeoutCloseCode, 'heartbeat timeout')
+					})
 				}, pongTimeoutMs)
-			}, pingMs)
+			}
+			ping = setInterval(sendPing, pingMs)
 		}
 		rearmHeartbeat = armHeartbeat
 		armHeartbeat(
@@ -734,6 +852,10 @@ export async function runDaemonConnection(
 				if (!run.committed) runs.delete(runId)
 			}
 			if (input.activity) input.activity.runs = runs.size
+			if (input.connection?.connected) {
+				input.connection.connected = false
+				input.connection.since = Date.now()
+			}
 			resolve({ code, reason })
 		}
 		// Some runtimes never emit `close` for a socket closed mid-handshake.
@@ -748,6 +870,7 @@ export async function runDaemonConnection(
 				input.closeSettleMs ?? closeSettleMs,
 			)
 		}
+		closeSocket = closeAndSettle
 		welcomeTimer = setTimeout(() => {
 			input.log(
 				`Kody did not send a welcome frame within ${Math.round(timeoutMs / 1000)}s, so this context cannot come online. Closing and retrying.`,
@@ -794,6 +917,7 @@ export async function runDaemonConnection(
 		let inbound = Promise.resolve()
 		ws.addEventListener('message', (event) => {
 			lastInboundAt = Date.now()
+			if (input.connection) input.connection.lastHeardAt = lastInboundAt
 			const text = typeof event.data === 'string' ? event.data : ''
 			inbound = inbound
 				.then(() => onMessage(text))
@@ -874,12 +998,15 @@ async function reconnectLoop(
 	state: DaemonRunState,
 ): Promise<DaemonStop> {
 	let attempt = 0
+	let offlineMs = 0
+	const maxOfflineMs = input.maxOfflineMs ?? Number.POSITIVE_INFINITY
 	// A drain still reconnects to report runs a dropped socket left behind.
 	const holding = () => state.runs.size > 0 || pruneResults(state) > 0
 	const stopping = () =>
 		input.signal?.aborted || (input.drainSignal?.aborted && !holding())
 	while (!stopping()) {
 		const startedAt = Date.now()
+		const welcomesBefore = state.welcomes
 		try {
 			const closed = await runDaemonConnection(input, state)
 			if (closed.reason === 'revoked') return 'revoked'
@@ -918,9 +1045,21 @@ async function reconnectLoop(
 		}
 		if (Date.now() - startedAt > 60_000) attempt = 0
 		attempt += 1
-		const delay = Math.min(60_000, 1000 * 2 ** Math.min(attempt, 6))
+		const delay =
+			Math.min(60_000, 1000 * 2 ** Math.min(attempt, 6)) *
+			(0.5 + Math.random() / 2)
+		offlineMs =
+			state.welcomes > welcomesBefore
+				? 0
+				: offlineMs + Math.min(offlineTurnCapMs, Date.now() - startedAt) + delay
+		if (offlineMs >= maxOfflineMs && !holding()) {
+			input.log(
+				`No working connection to Kody for about ${Math.round(offlineMs / 60_000)} minutes. Exiting so the service manager or container restarts kody.`,
+			)
+			return 'unreachable'
+		}
 		await abortableDelay(
-			delay * (0.5 + Math.random() / 2),
+			delay,
 			input.drainSignal && !holding()
 				? AbortSignal.any(
 						[input.signal, input.drainSignal].filter(

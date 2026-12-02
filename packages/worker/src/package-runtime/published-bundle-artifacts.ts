@@ -1,4 +1,5 @@
-import { createBundleArtifactManifest } from './bundle-artifact-manifest.ts'
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
+import { mapWithConcurrency } from '#worker/concurrency.ts'
 import {
 	deleteLinkedArtifactGroups,
 	linkedArtifactSourceKvPrefix,
@@ -35,7 +36,10 @@ import {
 	updatePublishedBundleArtifactRow,
 } from '#worker/repo/published-bundle-artifacts-repo.ts'
 import { listEntitySourcesByIds } from '#worker/repo/entity-sources.ts'
-import { advanceServingCommit } from '#worker/package-capabilities/serving-commit-advance.ts'
+import {
+	advanceServingCommit,
+	type ServingAdvanceActor,
+} from '#worker/package-capabilities/serving-commit-advance.ts'
 import { normalizeRepoWorkspacePath } from '#worker/repo/manifest.ts'
 import type { EntitySourceRow } from '#worker/repo/types.ts'
 import {
@@ -70,26 +74,6 @@ export type LoadedPublishedBundleArtifact = {
  * half without reopening the session-DO memory failure in kody-hq/kody#987.
  */
 const publishedPackageArtifactRebuildConcurrency = 2
-
-async function mapWithConcurrency<T>(
-	items: ReadonlyArray<T>,
-	concurrency: number,
-	mapper: (item: T) => Promise<void>,
-) {
-	if (items.length === 0) return
-	const limit = Math.max(1, Math.min(concurrency, items.length))
-	let nextIndex = 0
-	async function worker() {
-		while (nextIndex < items.length) {
-			const index = nextIndex
-			nextIndex += 1
-			const item = items[index]
-			if (item === undefined) return
-			await mapper(item)
-		}
-	}
-	await Promise.all(Array.from({ length: limit }, () => worker()))
-}
 
 export function publishedBundleLoadIdentityKey(input: {
 	sourceId: string
@@ -419,7 +403,7 @@ export async function isPublishedPackageArtifactBuiltForCommit(input: {
 	// packages) is a gap. Local execute has no source fallback and reports it
 	// as a missing importable artifact, so publish repair must rebuild it.
 	if (
-		isPublishedArtifactRefusedByLoadSites({
+		await isPublishedArtifactRefusedByLoadSites({
 			artifact: loaded.artifact,
 			sourceFiles: snapshot?.files ?? null,
 		})
@@ -555,7 +539,7 @@ export async function reusePublishedPackageArtifactIfUnchanged(input: {
 	// commit. A pre-binding bundle that inlines other packages cannot be bound
 	// in place, so copying it forward would keep the gap at every later
 	// commit. Rebuild it from source instead.
-	if (isUnrepairablePreBindingArtifact(loaded.artifact)) {
+	if (await isUnrepairablePreBindingArtifact(loaded.artifact)) {
 		return false
 	}
 	const [previousSnapshot, nextSnapshot] = await Promise.all([
@@ -569,7 +553,7 @@ export async function reusePublishedPackageArtifactIfUnchanged(input: {
 	])
 	if (!previousSnapshot?.files || !nextSnapshot?.files) return false
 	if (
-		publishedPackageArtifactTargetInputsChanged({
+		await publishedPackageArtifactTargetInputsChanged({
 			entryPoint: input.target.entryPoint,
 			previousFiles: previousSnapshot.files,
 			nextFiles: nextSnapshot.files,
@@ -613,7 +597,6 @@ export async function reusePublishedPackageArtifactIfUnchanged(input: {
 		entryPoint,
 		kvKey,
 		dependencies: loaded.artifact.dependencies,
-		totalBytes: createBundleArtifactManifest(artifact).totalBytes,
 		// Same modules as the earlier commit's artifact, so same build origin.
 		builtIn: loaded.row.builtIn
 			? {
@@ -637,7 +620,8 @@ export async function reusePublishedPackageArtifactIfUnchanged(input: {
 			throw new Error('Published bundle artifact identity row was not updated.')
 		}
 		return true
-	} catch {
+	} catch (error) {
+		reportHandledError('reuse-published-package-artifact-if-unchanged', error)
 		await deletePublishedBundleArtifact({
 			env: input.env,
 			kvKey,
@@ -688,7 +672,7 @@ export async function publishedPackageArtifactTargetsReusableForFiles(input: {
 		if (!loaded?.artifact) continue
 		const priorCommit = loaded.artifact.publishedCommit
 		if (loaded.row.publishedCommit !== priorCommit) continue
-		if (isUnrepairablePreBindingArtifact(loaded.artifact)) continue
+		if (await isUnrepairablePreBindingArtifact(loaded.artifact)) continue
 		const previousSnapshot = await readPublishedSourceSnapshotCached({
 			env: input.env,
 			sourceId: input.source.id,
@@ -698,7 +682,7 @@ export async function publishedPackageArtifactTargetsReusableForFiles(input: {
 		if (!previousSnapshot?.files) continue
 		const previousFiles = packageRootFiles(input.source, previousSnapshot.files)
 		if (
-			publishedPackageArtifactTargetInputsChanged({
+			await publishedPackageArtifactTargetInputsChanged({
 				entryPoint: target.entryPoint,
 				previousFiles,
 				nextFiles: input.files,
@@ -824,6 +808,8 @@ export async function rebuildPublishedPackageArtifacts(
 		source: EntitySourceRow
 		savedPackage: SavedPackageRecord
 		manifest: AuthoredPackageJson
+		/** Who published; the jobs this commit adds are enabled as them. */
+		actor?: ServingAdvanceActor
 	} & PublishedPackageArtifactBuilders,
 ) {
 	const publishedCommit = input.source.published_commit
@@ -887,7 +873,7 @@ export async function rebuildPublishedPackageArtifacts(
 	// for accepted rows. Build failures are isolated so successful siblings
 	// still land (same as the prior per-target persist loop).
 	const pending: Array<PreparedPublishedBundleArtifactPersist> = []
-	let firstError: unknown = null
+	const failures: Array<unknown> = []
 	await mapWithConcurrency(
 		targetsNeedingPersist,
 		publishedPackageArtifactRebuildConcurrency,
@@ -913,7 +899,7 @@ export async function rebuildPublishedPackageArtifacts(
 				if (!prepared) return
 				pending.push(prepared)
 			} catch (error) {
-				firstError ??= error
+				failures.push(error)
 			}
 		},
 	)
@@ -930,10 +916,10 @@ export async function rebuildPublishedPackageArtifacts(
 				await writePreparedPublishedBundleArtifact(prepared)
 			}
 		} catch (error) {
-			firstError ??= error
+			failures.push(error)
 		}
 	}
-	if (firstError != null) throw firstError
+	if (failures.length > 0) throw failures[0]
 	await advanceServingCommitAfterCompleteRebuild(input)
 }
 
@@ -942,6 +928,7 @@ async function advanceServingCommitAfterCompleteRebuild(input: {
 	env: Env
 	userId: string
 	source: EntitySourceRow
+	actor?: ServingAdvanceActor
 }) {
 	const publishedCommit = input.source.published_commit
 	if (!publishedCommit) return
@@ -950,6 +937,7 @@ async function advanceServingCommitAfterCompleteRebuild(input: {
 		sourceId: input.source.id,
 		userId: input.source.user_id,
 		commit: publishedCommit,
+		actor: input.actor,
 	})
 }
 

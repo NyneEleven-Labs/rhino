@@ -512,7 +512,9 @@ async function enableNativeAutoMerge(
 		return { state: 'wait', reasons: [reason] }
 	}
 	if (!/^[0-9a-f]{40}$/.test(expectedSha)) {
-		core.warning(`Refusing to enable auto-merge on #${number}: head SHA is invalid.`)
+		core.warning(
+			`Refusing to enable auto-merge on #${number}: head SHA is invalid.`,
+		)
 		return { state: 'wait', reasons: ['head SHA is invalid'] }
 	}
 	const pullRequestId = latest?.node_id
@@ -623,9 +625,7 @@ export default async function run({ github, context, core, now }) {
 					core,
 				)
 			} catch {
-				core.warning(
-					`#${pull.number}: enabling native auto-merge failed.`,
-				)
+				core.warning(`#${pull.number}: enabling native auto-merge failed.`)
 				continue
 			}
 			if (enableResult?.state === 'wait') {

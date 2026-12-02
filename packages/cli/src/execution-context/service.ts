@@ -1,10 +1,12 @@
 import { compareVersions } from './auto-update.js'
 import { execFileSync } from 'node:child_process'
+import type { ConnectionState } from './health.js'
 import {
 	existsSync,
 	mkdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	writeFileSync,
 } from 'node:fs'
@@ -76,6 +78,33 @@ export type ServicePaths = {
 	workingDir: string
 }
 
+/**
+ * Present once Kody refused this context for good (revoked or deleted). The
+ * daemon, `kody context revoke|delete`, and any signed call Kody rejects that
+ * way write it; name lookups and per-context commands skip such contexts.
+ */
+function contextStoppedPath(apiUrl: string, ecid: string) {
+	return join(contextDir(apiUrl, ecid), 'stopped.json')
+}
+
+export function markContextGoneForGood(
+	apiUrl: string,
+	ecid: string,
+	reason: 'revoked' | 'deleted',
+) {
+	writeJson(contextStoppedPath(apiUrl, ecid), {
+		reason:
+			reason === 'revoked'
+				? 'Kody revoked this context'
+				: 'Kody no longer knows this context (deleted)',
+		at: new Date().toISOString(),
+	})
+}
+
+export function isContextGoneForGood(apiUrl: string, ecid: string) {
+	return existsSync(contextStoppedPath(apiUrl, ecid))
+}
+
 export function servicePaths(input: {
 	apiUrl: string
 	ecid: string
@@ -106,7 +135,7 @@ export function servicePaths(input: {
 						),
 		logPath: join(dir, 'daemon.log'),
 		statePath: join(dir, 'daemon.json'),
-		stoppedPath: join(dir, 'stopped.json'),
+		stoppedPath: contextStoppedPath(input.apiUrl, input.ecid),
 		stopRequestedPath: join(dir, 'stop-requested.json'),
 		workingDir: dir,
 	}
@@ -152,7 +181,6 @@ export type UnitInput = {
 	apiUrl: string
 	program: DaemonProgram
 	paths: ServicePaths
-	maxConcurrent?: number
 	env?: NodeJS.ProcessEnv
 	platform?: NodeJS.Platform
 	/** `kody daemon env` variables plus hand-added ones kept from the old file. */
@@ -169,9 +197,6 @@ function daemonArgs(input: UnitInput) {
 		input.ecid,
 		'--api-url',
 		input.apiUrl,
-		...(input.maxConcurrent === undefined
-			? []
-			: ['--max-concurrent', String(input.maxConcurrent)]),
 	]
 }
 
@@ -497,6 +522,8 @@ export type ServiceRuntimeState = {
 	version: string
 	service: ServiceManager | null
 	startedAt: string
+	/** Rewritten every 30s while the daemon runs (`kody daemon health`). */
+	connection?: ConnectionState
 }
 
 type StoppedState = { reason: string; at: string }
@@ -511,7 +538,16 @@ function readJson<T>(path: string): T | null {
 
 export function writeJson(path: string, value: unknown) {
 	mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-	writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
+	// Renamed into place, so a reader never sees a half-written file.
+	const temp = `${path}.${process.pid}.tmp`
+	writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
+	try {
+		renameSync(temp, path)
+	} catch {
+		// Windows refuses to replace a file another process has open.
+		rmSync(temp, { force: true })
+		writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
+	}
 }
 
 type ServiceProblem = {

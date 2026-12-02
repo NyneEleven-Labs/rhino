@@ -166,13 +166,15 @@ Checkout is `actions/checkout@v6.0.2` (the pin Validate already uses) of
 Validate's other scripts use (`v8.0.0`). The draft's floating `checkout@v4` and
 `github-script@v7` tags are not used.
 
-Enable auto-merge with GraphQL `enablePullRequestAutoMerge` (`mergeMethod: SQUASH`,
-`expectedHeadOid: <head>`). Disable with `disablePullRequestAutoMerge` when a
-pull request becomes ineligible while auto-merge is queued.
+Enable auto-merge with GraphQL `enablePullRequestAutoMerge`
+(`mergeMethod: SQUASH`, `expectedHeadOid: <head>`). Disable with
+`disablePullRequestAutoMerge` when a pull request becomes ineligible while
+auto-merge is queued.
 
 Post-merge linked-issue close and merged Discord run from
 `automerge-post-merge.yml` (`pull_request` `closed`, merged). Open linked issues
-in this repository are `PATCH`ed with `state=closed` and `state_reason=completed`.
+in this repository are `PATCH`ed with `state=closed` and
+`state_reason=completed`.
 
 `manualPaths` adds real Rhino directories that were not in the first list:
 `packages/worker/src/api-tokens/**`, `packages/worker/src/webhooks/**`,

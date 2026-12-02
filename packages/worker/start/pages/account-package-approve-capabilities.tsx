@@ -1,4 +1,5 @@
 /** @jsxImportSource @emotion/react */
+import { Button } from '../components/button.tsx'
 import {
 	approvePackageCapabilities,
 	approvePackageCapabilitiesAndGoPublic,
@@ -35,7 +36,6 @@ import type { CSSObject } from '@emotion/react'
 import { useRouter } from '@tanstack/react-router'
 import { usePackageMutation } from '../package-mutation.ts'
 import { useSubmitterScope } from '../use-submitter-scope.ts'
-import { SiteLink } from '../components/site-link.tsx'
 import {
 	AccountManagementMessage,
 	AccountManagementShell,
@@ -48,11 +48,7 @@ import type {
 	AccountPackagePendingApproval,
 	AccountPackageApproveCapabilitiesLoaderData,
 } from '#universal/loader-data.ts'
-import {
-	getAccentCalloutCss,
-	getGhostButtonCss,
-	getPrimaryButtonCss,
-} from '#universal/styles/style-primitives.ts'
+import { getAccentCalloutCss } from '#universal/styles/style-primitives.ts'
 import {
 	colors,
 	mq,
@@ -95,6 +91,14 @@ function approveCapabilitiesDetailItems(
 				value: (
 					<IdValue value={entry.credentialId} label={`${name} credential ID`} />
 				),
+			})
+		} else if (entry.kind === 'profile-grant' && entry.profileGrant) {
+			const grant = entry.profileGrant
+			const label = `App access: ${grant.permissions.join(', ')} on ${grant.resourceType}`
+			items.push({
+				key: `profile-grant:${grant.resourceType}:${grant.resourceId}`,
+				label,
+				value: <IdValue value={grant.resourceId} label={label} />,
 			})
 		} else if (entry.kind === 'storage' && entry.storageId) {
 			const dependency = reachingDependency(entry)
@@ -175,6 +179,9 @@ export function AccountPackageApproveCapabilitiesRoute({
 	)
 	const realtimeEntries = payload.entries.filter(
 		(entry) => entry.kind === 'realtime',
+	)
+	const profileGrantEntries = payload.entries.filter(
+		(entry) => entry.kind === 'profile-grant',
 	)
 	const { unboundNeeds, declaredFields } = payload
 	/** Fresh page data after a timed-out approve; null when it cannot load. */
@@ -410,11 +417,12 @@ export function AccountPackageApproveCapabilitiesRoute({
 								</details>
 								{approval.approveAction ? (
 									<div>
-										<button
+										<Button
 											type="button"
 											disabled={busy}
 											data-testid="package-pending-approval-approve"
-											css={getPrimaryButtonCss()}
+											variant="primary"
+											size="md"
 											onClick={() => void approvePending(approval)}
 										>
 											{approvingRequestId === approval.id
@@ -422,7 +430,7 @@ export function AccountPackageApproveCapabilitiesRoute({
 												: approval.reason === 'went_public'
 													? 'Approve and make internet-visible'
 													: 'Approve and publish'}
-										</button>
+										</Button>
 									</div>
 								) : null}
 							</li>
@@ -461,6 +469,7 @@ export function AccountPackageApproveCapabilitiesRoute({
 					  unboundNeeds.length === 0 &&
 					  storageEntries.length === 0 &&
 					  realtimeEntries.length === 0 &&
+					  profileGrantEntries.length === 0 &&
 					  declaredFields.length === 0 ? (
 						<section
 							data-testid="package-approve-capabilities-empty"
@@ -589,6 +598,7 @@ export function AccountPackageApproveCapabilitiesRoute({
 								</h2>
 								{storageEntries.length === 0 &&
 								realtimeEntries.length === 0 &&
+								profileGrantEntries.length === 0 &&
 								declaredFields.length === 0 ? (
 									<p css={{ margin: 0, color: colors.textMuted }}>
 										No other capabilities.
@@ -618,6 +628,18 @@ export function AccountPackageApproveCapabilitiesRoute({
 													{entry.anonymousRealtime === 'two-way'
 														? 'Visitors who are not signed in can open live connections and send messages to the app realtime code (kody.app.realtime.anonymous: "two-way").'
 														: 'Visitors who are not signed in can open live connections that receive broadcasts. App code never runs for their messages (kody.app.realtime.anonymous: "receive").'}
+												</span>
+											</li>
+										))}
+										{profileGrantEntries.map((entry) => (
+											<li
+												key={`profile-grant:${entry.profileGrant?.resourceType ?? ''}:${entry.profileGrant?.resourceId ?? ''}`}
+												data-testid="package-approve-capabilities-profile-grant"
+												css={capabilityRowCss}
+											>
+												<strong css={cardTitleCss}>App access</strong>
+												<span css={{ color: colors.textMuted }}>
+													{`The app may use ${(entry.profileGrant?.permissions ?? []).join(', ')} on ${entry.profileGrant?.resourceType ?? 'resource'} ${entry.profileGrant?.resourceId ?? ''}, while its publisher still has that access.`}
 												</span>
 											</li>
 										))}
@@ -659,11 +681,13 @@ export function AccountPackageApproveCapabilitiesRoute({
 					) : null}
 					<div css={approveActionRowCss}>
 						{pageCopy.mentionInternet ? (
-							<button
+							<Button
 								type="button"
 								disabled={busy || !payload.publishedCommit}
 								data-testid="package-approve-capabilities"
-								css={[getPrimaryButtonCss(), approveActionControlCss]}
+								variant="primary"
+								size="md"
+								css={approveActionControlCss}
 								onClick={() => void approveCapabilities()}
 							>
 								{equalActionLabel(
@@ -671,14 +695,13 @@ export function AccountPackageApproveCapabilitiesRoute({
 									restingApproveLabel,
 									backToSettingsLabel,
 								)}
-							</button>
+							</Button>
 						) : null}
-						<SiteLink
+						<Button
 							href={payload.settingsHref}
-							css={[
-								getGhostButtonCss(),
-								pageCopy.mentionInternet && approveActionControlCss,
-							]}
+							variant="secondary"
+							size="lg"
+							css={pageCopy.mentionInternet && approveActionControlCss}
 							data-testid="package-approve-capabilities-back"
 						>
 							{pageCopy.mentionInternet
@@ -688,7 +711,7 @@ export function AccountPackageApproveCapabilitiesRoute({
 										backToSettingsLabel,
 									)
 								: backToSettingsLabel}
-						</SiteLink>
+						</Button>
 					</div>
 					<details
 						data-testid="package-approve-capabilities-details"
@@ -712,7 +735,7 @@ const packageContextCss: CSSObject = {
 	color: colors.primaryText,
 	backgroundColor: colors.primarySoft,
 	borderRadius: radius.full,
-	padding: '0.2rem 0.7rem',
+	padding: `${spacing.xs} ${spacing.sm}`,
 }
 
 const heroHeadingCss: CSSObject = {

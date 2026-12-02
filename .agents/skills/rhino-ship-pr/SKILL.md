@@ -3,10 +3,9 @@ name: rhino-ship-pr
 description: >
   Shepherd a cameron-nye/rhino pull request until Validate is green and the
   factory reviewer has passed the head SHA, then let automerge enable native
-  auto-merge on it.
-  Bugbot is not a gate. File leftover friction on this fork. Use when a pull
-  request in this fork needs to be finished. Never call Kent's ship-pr package
-  or post to Discord.
+  auto-merge on it. Bugbot is not a gate. File leftover friction on this fork.
+  Use when a pull request in this fork needs to be finished. Never call Kent's
+  ship-pr package or post to Discord.
 ---
 
 # Ship a Rhino pull request

@@ -1,3 +1,14 @@
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
+import {
+	ownerIdFromStored,
+	type OwnerId,
+} from '@kody-internal/shared/owner-person-ids.ts'
+import {
+	enforceWalletGuard,
+	isWalletGuardLimitError,
+	walletGuardRateLimitedResponse,
+	type WalletGuardLimitError,
+} from '#worker/wallet-guard/enforce.ts'
 import {
 	parseApiToken,
 	readBearerApiToken,
@@ -17,6 +28,7 @@ import { getCommunityListingById } from '#worker/community/repo.ts'
 import { buildMcpUserContextFromGrantProps } from '#worker/mcp-auth-user-context.ts'
 import { isCredentialInvalidatedByStoredPasswordChange } from '#worker/password-change-lockout.ts'
 import { kodyPackageIdPattern } from '#worker/package-registry/types.ts'
+import { notePackageAppPublishRequester } from '#worker/package-runtime/package-app-authority.ts'
 import {
 	buildAuthenticatedArtifactsRemote,
 	parseArtifactTokenSecret,
@@ -28,6 +40,7 @@ import {
 	encodeGitFlushPkt,
 	encodeGitPktLine,
 	normalizeUploadPackNegotiationResponse,
+	observeReceivePackPushedOids,
 	rewriteUploadPackAdvertisement,
 	summarizeUploadPackRequest,
 	uploadPackWantsOnlySnapshot,
@@ -35,6 +48,10 @@ import {
 } from '#worker/repo/git-pkt-line.ts'
 import { resolveGitHttpTargetAccess } from '#worker/repo/git-http-target.ts'
 import { proxyPlainRepoReceivePack } from '#worker/repo/plain-repo-git-http.ts'
+import {
+	outboundTimeoutMs,
+	withDeadline,
+} from '@kody-internal/shared/with-deadline.ts'
 
 const gitUploadPackService = 'git-upload-pack'
 const gitReceivePackService = 'git-receive-pack'
@@ -415,7 +432,10 @@ async function resolvePublicGitTarget(input: {
 
 	let info: Awaited<ReturnType<typeof repo.info>>
 	try {
-		info = await repo.info()
+		info = await withDeadline(
+			{ label: 'artifacts.info', timeoutMs: outboundTimeoutMs.artifacts },
+			() => repo.info(),
+		)
 	} catch {
 		return {
 			kind: 'unavailable',
@@ -431,7 +451,13 @@ async function resolvePublicGitTarget(input: {
 
 	let token: Awaited<ReturnType<typeof repo.createToken>>
 	try {
-		token = await repo.createToken('read', publicGitTokenTtlSeconds)
+		token = await withDeadline(
+			{
+				label: 'artifacts.create_token',
+				timeoutMs: outboundTimeoutMs.artifacts,
+			},
+			() => repo.createToken('read', publicGitTokenTtlSeconds),
+		)
 	} catch {
 		return {
 			kind: 'unavailable',
@@ -567,8 +593,9 @@ async function readUploadPackRequestBody(
 			if (size > maxBodyBytes) {
 				try {
 					await reader.cancel()
-				} catch {
-					// Ignore cancel errors; the size limit response is what matters.
+				} catch (error) {
+					// The size limit response is what matters.
+					reportHandledError('read-upload-pack-request-body-size-cancel', error)
 				}
 				return {
 					ok: false,
@@ -580,11 +607,13 @@ async function readUploadPackRequestBody(
 			}
 			chunks.push(value)
 		}
-	} catch {
+	} catch (error) {
+		reportHandledError('read-upload-pack-request-body-read', error)
 		try {
 			await reader.cancel()
-		} catch {
+		} catch (cancelError) {
 			// The decode error response is what the client needs.
+			reportHandledError('read-upload-pack-request-body-cancel', cancelError)
 		}
 		return {
 			ok: false,
@@ -617,6 +646,8 @@ type ProxiedGitTarget = {
 	resourceKind: 'package' | 'repo' | 'public'
 	/** Plain repos only: pushes go through the push queue and record `git_push`. */
 	plainRepo: { sourceId: string; ownerId: string } | null
+	/** Packages only: who pushes, so the reconcile publish runs as them. */
+	packagePusher: { orgId: OwnerId; packageId: string; personId: string } | null
 }
 
 function toProxiedPublicTarget(
@@ -633,14 +664,16 @@ function toProxiedPublicTarget(
 		canWrite: false,
 		resourceKind: 'public',
 		plainRepo: null,
+		packagePusher: null,
 	}
 }
 
 async function cancelResponseBody(response: Response) {
 	try {
 		await response.body?.cancel()
-	} catch {
+	} catch (error) {
 		// The git error response replaces the upstream body.
+		reportHandledError('cancel-response-body', error)
 	}
 }
 
@@ -825,6 +858,7 @@ async function proxyArtifactsUploadPack(input: {
 }
 
 async function proxyArtifactsReceivePack(input: {
+	env: Env
 	target: ProxiedGitTarget
 	request: Request
 }): Promise<Response> {
@@ -840,10 +874,17 @@ async function proxyArtifactsReceivePack(input: {
 	if (accept) headers.set('Accept', accept)
 	headers.set('Git-Protocol', 'version=1')
 
+	const pusher = input.target.packagePusher
+	const observed =
+		pusher &&
+		input.request.body &&
+		!input.request.headers.get('Content-Encoding')
+			? observeReceivePackPushedOids(input.request.body)
+			: null
 	const upstream = await fetch(upstreamUrl, {
 		method: 'POST',
 		headers,
-		body: input.request.body,
+		body: observed?.body ?? input.request.body,
 		duplex: 'half',
 		signal: AbortSignal.timeout(120_000),
 	} as RequestInit & { duplex: 'half' })
@@ -854,12 +895,44 @@ async function proxyArtifactsReceivePack(input: {
 			`The artifact repository rejected git-receive-pack (HTTP ${upstream.status}).`,
 		)
 	}
+	if (pusher && observed) {
+		const noting = notePushedCommits({
+			db: input.env.APP_DB,
+			pusher,
+			pushedOids: observed.pushedOids,
+		})
+		// Noted before the push reports success, so the reconcile that picks
+		// up the new HEAD finds its pusher.
+		await noting
+	}
 
 	return new Response(upstream.body, {
 		status: upstream.status,
 		statusText: upstream.statusText,
 		headers: filterProxiedResponseHeaders(upstream.headers),
 	})
+}
+
+async function notePushedCommits(input: {
+	db: D1Database
+	pusher: NonNullable<ProxiedGitTarget['packagePusher']>
+	pushedOids: Promise<Array<string>>
+}) {
+	try {
+		for (const commit of new Set(await input.pushedOids)) {
+			await notePackageAppPublishRequester({
+				db: input.db,
+				scope: {
+					orgId: input.pusher.orgId,
+					packageId: input.pusher.packageId,
+				},
+				personId: input.pusher.personId,
+				commit,
+			})
+		}
+	} catch (error) {
+		console.warn('package push: could not note the pusher', error)
+	}
 }
 
 async function proxyArtifactsInfoRefs(input: {
@@ -902,11 +975,13 @@ async function proxyArtifactsInfoRefs(input: {
 			}
 			try {
 				await upstream.body?.cancel()
-			} catch {
+			} catch (error) {
 				// The advertisement error response is what the client needs.
+				reportHandledError('authenticated-advertisement-cancel', error)
 			}
-		} catch {
+		} catch (error) {
 			// Fall through to a git ERR advertisement.
+			reportHandledError('authenticated-advertisement-upstream', error)
 		}
 		return gitAdvertisementErrorResponse(
 			input.service,
@@ -943,7 +1018,8 @@ async function proxyArtifactsInfoRefs(input: {
 				},
 			})
 		}
-	} catch {
+	} catch (error) {
+		reportHandledError('public-advertisement-upstream', error)
 		// Fall through to a locally generated advertisement. Upload-pack still
 		// needs Artifacts; advertising the published snapshot lets clients try.
 	}
@@ -1004,6 +1080,7 @@ async function resolveAuthenticatedGitTarget(input: {
 	| { kind: 'unauthorized'; message?: string }
 	| { kind: 'forbidden'; message: string }
 	| { kind: 'unavailable'; message: string }
+	| { kind: 'rate_limited'; error: WalletGuardLimitError }
 > {
 	const authentication = await authenticateApiToken({
 		db: input.env.APP_DB,
@@ -1059,7 +1136,9 @@ async function resolveAuthenticatedGitTarget(input: {
 		const touch = touchApiToken({
 			db: input.env.APP_DB,
 			record: slid,
-		}).catch(() => {})
+		}).catch((error: unknown) =>
+			reportHandledError('resolve-authenticated-git-target-touch-token', error),
+		)
 		if (input.waitUntil) input.waitUntil(touch)
 		else void touch
 	}
@@ -1093,7 +1172,10 @@ async function resolveAuthenticatedGitTarget(input: {
 
 	let info: Awaited<ReturnType<typeof repo.info>>
 	try {
-		info = await repo.info()
+		info = await withDeadline(
+			{ label: 'artifacts.info', timeoutMs: outboundTimeoutMs.artifacts },
+			() => repo.info(),
+		)
 	} catch {
 		return {
 			kind: 'unavailable',
@@ -1107,12 +1189,28 @@ async function resolveAuthenticatedGitTarget(input: {
 		}
 	}
 
+	try {
+		await enforceWalletGuard({
+			env: input.env,
+			ownerId: ownerIdFromStored(access.resourceOrgId),
+			email: null,
+			actorUserId: authContext.user.userId,
+			guard: 'git',
+		})
+	} catch (error) {
+		if (isWalletGuardLimitError(error)) return { kind: 'rate_limited', error }
+		throw error
+	}
+
 	const artifactsScope = access.canWrite ? 'write' : 'read'
 	let token: Awaited<ReturnType<typeof repo.createToken>>
 	try {
-		token = await repo.createToken(
-			artifactsScope,
-			authenticatedGitTokenTtlSeconds,
+		token = await withDeadline(
+			{
+				label: 'artifacts.create_token',
+				timeoutMs: outboundTimeoutMs.artifacts,
+			},
+			() => repo.createToken(artifactsScope, authenticatedGitTokenTtlSeconds),
 		)
 	} catch {
 		return {
@@ -1143,6 +1241,14 @@ async function resolveAuthenticatedGitTarget(input: {
 				access.resourceKind === 'repo'
 					? { sourceId: access.sourceId, ownerId: access.resourceOrgId }
 					: null,
+			packagePusher:
+				access.resourceKind === 'package'
+					? {
+							orgId: ownerIdFromStored(access.resourceOrgId),
+							packageId: access.resourceId,
+							personId: authContext.user.userId,
+						}
+					: null,
 		},
 	}
 }
@@ -1162,6 +1268,7 @@ async function resolveGitHttpProxyTarget(input: {
 	| { kind: 'unauthorized'; message?: string }
 	| { kind: 'forbidden'; message: string }
 	| { kind: 'unavailable'; message: string }
+	| { kind: 'rate_limited'; error: WalletGuardLimitError }
 > {
 	const credential = readGitHttpCredential(input.authorization)
 
@@ -1273,6 +1380,8 @@ function responseForGitResolve(
 				gitSmartProtocolError(endpoint, resolved.message) ??
 				serviceUnavailableResponse(resolved.message)
 			)
+		case 'rate_limited':
+			return walletGuardRateLimitedResponse(resolved.error)
 		default: {
 			const exhaustive: never = resolved
 			throw new Error(`Unexpected git resolve: ${String(exhaustive)}`)
@@ -1337,6 +1446,7 @@ export async function handlePublicPackageGitHttpRequest(
 				})
 			}
 			return await proxyArtifactsReceivePack({
+				env,
 				target: resolved.target,
 				request,
 			})

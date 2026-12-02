@@ -1,5 +1,8 @@
 import {
+	formatBytes,
+	formatHintList,
 	formatPublishSizeHints,
+	type LargePathHint,
 	type PublishSizeHints,
 } from './publish-size-hints.ts'
 
@@ -16,7 +19,7 @@ export const publishLargePackagesDocsUrl =
 export const executionContextPublishDocsUrl =
 	'https://kody.codes/docs/execution-contexts#try-publishing-from-a-context'
 
-/** `--build local` and `--context` publishes need this experiment on. */
+/** `--build local` and `--context` publishes need this experiment on; `dev check --build local` does not. */
 export const executionContextsExperimentUrl =
 	'https://kody.codes/account/experiments'
 
@@ -42,11 +45,31 @@ export function publishOutsideCloudAdvice() {
 		`${publishOutsideCloudAdviceLead} Build it on your machine with ` +
 		`\`${publishLocalBuildCommand}\`, or on an execution context with ` +
 		'`--context <name>`. Kody serves that build as is and ' +
-		'does not build it again, so these limits do not apply to it. Both need ' +
-		`the Execution contexts experiment: turn it on at ${executionContextsExperimentUrl} ` +
+		'does not build it again. Finalization still runs on Kody under its own compute limits. Both of ' +
+		'those publish commands need the Execution contexts experiment: turn it ' +
+		`on at ${executionContextsExperimentUrl} ` +
 		`(docs: ${executionContextPublishDocsUrl}). ` +
-		'`kody dev check --build local` checks the same local build before you ' +
-		`publish. More: ${publishLargePackagesDocsUrl}`
+		'`kody dev check --build local` runs the same build on your machine ' +
+		'before you publish, and works without the experiment. ' +
+		`More: ${publishLargePackagesDocsUrl}`
+	)
+}
+
+/**
+ * Publish refuses a Kody cloud build before it starts when the package's own
+ * runtime source is over the cloud build size limit.
+ */
+export function cloudBuildRuntimeSourceTooLargeMessage(input: {
+	runtime: PublishSizeHints['runtime']
+	maxBytes: number
+}) {
+	return (
+		`Repo checks stopped before the build: the runtime code reachable from ` +
+		`the entry points is ${formatBytes(input.runtime.bytes)} in ` +
+		`${input.runtime.fileCount} file(s), over the ` +
+		`${formatBytes(input.maxBytes)} limit for a build in Kody cloud. The ` +
+		`largest are ${formatHintList(input.runtime.largest)}. Shrink it, or ` +
+		`build outside Kody cloud. ${publishOutsideCloudAdvice()}`
 	)
 }
 
@@ -86,11 +109,44 @@ export function artifactBuildFailureMessage(
 	)
 }
 
-/** True for a check result that only says the check runner hit its limits. */
+const credentialScanSizeLimitPhrase =
+	'more source than the credential stamp scan reads in one publish'
+
+/**
+ * The credential stamp scan refused a tree before walking it. Its CPU time
+ * grows with the syntax nodes it walks, so past the limit the runner would
+ * be reset part way through, with nothing to say what it was reading.
+ */
+export function credentialScanSizeLimitMessage(input: {
+	moduleCount: number
+	maxAstNodes: number
+	/** The heaviest modules read before the scan stopped. */
+	largest: Array<LargePathHint>
+}) {
+	return (
+		`The credential stamp scan stopped early: this package has ` +
+		`${credentialScanSizeLimitPhrase}. It parses every JavaScript and ` +
+		`TypeScript module the package's runtime can import ` +
+		`(${input.moduleCount} here, committed build output included), and its ` +
+		`cost grows with the amount of code in them. ` +
+		`The limit is ${input.maxAstNodes.toLocaleString('en-US')} syntax ` +
+		`nodes across those modules. The heaviest it read before stopping are ` +
+		`${formatHintList(input.largest)}. Import less from the server entry ` +
+		'points, drop bundled dependencies the runtime does not need, or list ' +
+		'code the runtime never imports in a `.kodyignore` file next to ' +
+		'package.json, then run `kody dev check` again.'
+	)
+}
+
+/**
+ * True for a check result that only says the check could not run within
+ * the check runner's limits, so it found nothing either way.
+ */
 export function isRepoCheckResourceLimitMessage(message: string) {
 	return (
 		message.includes(isolatedCheckRunnerLimitPhrase) ||
-		message.includes(authoringCheckRunnerLimitPhrase)
+		message.includes(authoringCheckRunnerLimitPhrase) ||
+		message.includes(credentialScanSizeLimitPhrase)
 	)
 }
 
@@ -170,7 +226,17 @@ export const resourceLimitVarianceNote =
 	'the checks read is what makes every run pass.'
 
 /** What the author can do when `step` hits the isolate memory/CPU limit. */
-export function repoCheckStepResourceLimitAdvice(step: RepoCheckStep | null) {
+const offloadedPublishComputeAdvice =
+	'This step still runs on Kody for local and execution context builds. ' +
+	'Building outside Kody does not move this step.'
+
+export function repoCheckStepResourceLimitAdvice(
+	step: RepoCheckStep | null,
+	offloadedBuild = false,
+) {
+	if (offloadedBuild) {
+		return `${offloadedPublishComputeAdvice} ${sourceTreeAdvice}`
+	}
 	return `${repoCheckStepShrinkAdvice(step)} ${publishOutsideCloudAdvice()}`
 }
 
@@ -178,8 +244,12 @@ function repoCheckStepShrinkAdvice(step: RepoCheckStep | null) {
 	switch (step) {
 		case 'clone':
 			return (
-				'Remove large files that should not be published (build output, ' +
-				'vendored dependencies, data files) from the repo and push again.'
+				'The clone holds every file git tracks at the commit in memory, ' +
+				'and `.kodyignore` applies only after the clone, so large tracked ' +
+				'files (media, build output, vendored dependencies, data files) ' +
+				'are the usual cause. List them with ' +
+				'`git ls-tree -r -l HEAD | sort -k4 -n | tail`, remove the ones ' +
+				'the package does not need from git, and push again.'
 			)
 		case 'staging':
 		case 'source-walk':
@@ -209,6 +279,7 @@ function repoCheckStepShrinkAdvice(step: RepoCheckStep | null) {
  */
 export function externalPublishResourceLimitMessage(
 	step: RepoCheckStep | null = null,
+	offloadedBuild = false,
 ) {
 	const where = step
 		? `during ${repoCheckStepLabel(step)}`
@@ -217,9 +288,10 @@ export function externalPublishResourceLimitMessage(
 		'packagePublishExternalPush hit the Durable Object isolate memory or ' +
 		`CPU limit ${where}, so the publish stopped instead of retrying the ` +
 		`same limit. ${resourceLimitVarianceNote} ` +
-		`${repoCheckStepResourceLimitAdvice(step)} \`kody dev check\` runs the ` +
-		'same checks under the same limits, so use it to confirm a fix before ' +
-		'publishing again.'
+		`${repoCheckStepResourceLimitAdvice(step, offloadedBuild)}` +
+		(offloadedBuild
+			? ''
+			: ' `kody dev check` runs the same checks under the same limits, so use it to confirm a fix before publishing again.')
 	)
 }
 
@@ -231,16 +303,24 @@ export function externalPublishResourceLimitMessage(
 const uploadedBuildPersistLimitPhrase =
 	'Kody ran out of CPU time or memory while storing this uploaded build'
 
-export function uploadedBuildPersistLimitMessage() {
-	return (
-		`${uploadedBuildPersistLimitPhrase}, ` +
-		'so the publish stopped. Your build was not rebuilt, and building it ' +
-		'again locally or on an execution context will not change this. The ' +
-		'step verifies the upload and links the `kody:@` packages it imports, ' +
-		'so importing fewer `kody:@` exports from one entry point may get it ' +
-		'through. This is a Kody limit, not a problem with your package: ' +
-		'report it with `feedbackSubmit` and include this message.'
-	)
+export type LinkedPublishArtifactSizes = {
+	count: number
+	largest: Array<LargePathHint>
+}
+
+export function uploadedBuildPersistLimitMessage(
+	sizes?: LinkedPublishArtifactSizes | null,
+) {
+	const remaining = sizes ? sizes.count - sizes.largest.length : 0
+	return [
+		`${uploadedBuildPersistLimitPhrase}, so the publish stopped.`,
+		'Your build was not rebuilt. Finalization still runs on Kody for local and execution context builds.',
+		'Kody verifies the upload, links the published exports it imports, and stores the results.',
+		sizes?.largest.length
+			? `Linked dependency artifacts measured before the failure (module data): ${formatHintList(sizes.largest)}${remaining > 0 ? `, and ${remaining} more` : ''}.`
+			: 'No linked dependency artifact sizes were recorded before the failure.',
+		'Use fewer or smaller `kody:@` exports. If this keeps happening, report it with `feedbackSubmit` and include this message.',
+	].join(' ')
 }
 
 const publishComputeLimitPhrase = 'exceeded a Kody compute limit'
@@ -254,16 +334,19 @@ const publishComputeLimitPhrase = 'exceeded a Kody compute limit'
 export function publishComputeLimitMessage(
 	step: RepoCheckStep | null = null,
 	sizeHints: PublishSizeHints | null = null,
+	offloadedBuild = false,
 ) {
 	const where = step ? ` during ${repoCheckStepLabel(step)}` : ''
 	return [
 		`This publish ${publishComputeLimitPhrase} (Durable Object CPU time or ` +
 			`memory)${where}, so it stopped before it finished. This is not a ` +
 			`storage outage. ${resourceLimitVarianceNote}`,
-		repoCheckStepResourceLimitAdvice(step),
+		repoCheckStepResourceLimitAdvice(step, offloadedBuild),
 		formatPublishSizeHints(sizeHints, step),
-		'`kody dev check` runs the same checks under the same limits, so use ' +
-			'it to confirm a fix before publishing again.',
+		!offloadedBuild &&
+			step !== 'clone' &&
+			'`kody dev check` runs the same checks under the same limits, so use ' +
+				'it to confirm a fix before publishing again.',
 	]
 		.filter(Boolean)
 		.join(' ')

@@ -43,7 +43,9 @@
   [Amendment 2026-10-27](#amendment-2026-10-27-secret-provider-slots));
   2026-10-29 (Kent: placeholders and `createAuthenticatedFetch` resolve the
   actor's own granted personal credentials, the set scoped clients resolve; see
-  [Amendment 2026-10-29](#amendment-2026-10-29-placeholders-and-createauthenticatedfetch-resolve-granted-personal-credentials))
+  [Amendment 2026-10-29](#amendment-2026-10-29-placeholders-and-createauthenticatedfetch-resolve-granted-personal-credentials));
+  2026-11-19 (Kent: stable credential IDs and a gated placeholder sunset; see
+  [Amendment 2026-11-19](#amendment-2026-11-19-credential-reference-sunset))
 - **Supersedes in part:** [0021](./0021-publish-gated-package-composition.md)
   (credential authority for the opt-in types used through scoped clients), and
   credentials plan v4 section 3.3 (assignments) and section 3.4 (placeholder
@@ -54,8 +56,35 @@ v4 still holds for personal credentials (3.2), enablements, the one
 `resolveCredential` door, audit, and leak tests, except where this record
 changes them. The rule is: do not break people while improving things for the
 future. Key credentials (today's secrets and their placeholders) keep working
-exactly as they do, with the authority rules of the records this one supersedes
-in part.
+through the compatibility period, with the authority rules of the records this
+one supersedes in part.
+
+## Amendment 2026-11-19: Credential reference sunset
+
+This amendment supersedes the permanent placeholder and fill-anywhere
+commitments in the original decision. Existing Key credentials remain
+credentials. The compatibility syntax stays available during migration.
+
+Packages declare needs in `kody.credentials` and use `credential(key)`. Owners
+map each need to a stable credential ID. Credential names are labels; the picker
+resolves a legacy name at the boundary and carries the ID into the run. Stored
+settings also reference IDs. The runtime keeps the existing package, actor, Use,
+host, and placement checks.
+
+For a legacy placeholder, prefer the declared need and its credential mapping.
+Use the legacy name only where no eligible mapping exists; a denied, invalid,
+ambiguous, or intentionally cleared mapping must stay closed. Publish and
+runtime diagnostics warn about legacy use.
+[Aggregate counts](../credential-request-profiles.md#tracking-legacy-fills)
+guide the removal.
+
+[Approved request profiles](../credential-request-profiles.md) describe typed
+body, path, or composed placement at egress.
+
+The deletion gate requires zero measured legacy usage, a fresh scan of every
+published package with zero placeholder occurrences, and a credential path or an
+explicit product exclusion for every valid use. Package migrations and deletion
+are separate from this compatibility change.
 
 ## Context
 
@@ -886,8 +915,10 @@ credentials fill its needs. Visitors bring only verified identity.
 
 - **Who.** An explicit runs-as person an Owner picks, else the person who last
   published the app, else the owner of a personal org. A publish with no known
-  person clears the recorded publisher. The person is checked live (member of
-  the owning org, account usable) on every call and fails clearly when not.
+  person clears the recorded publisher. No publish clears the explicit pick
+  (2026-11-16, #5315): it stays until an Owner changes it. The person is checked
+  live (member of the owning org, account usable) on every call and fails
+  clearly when not.
 - **Cap.** Only Kody capabilities the app lists in `kody.app.capabilities` run
   as that person, within the role they hold now. Credential needs stay capped by
   credential-need enforcement.
@@ -1259,3 +1290,41 @@ refresh token as a login credential) is
 refresh token saved that way goes only to the sealed token's save hosts, like a
 sealed token saved as a Key (2026-10-28), and package code still cannot save
 one.
+
+## Amendment 2026-11-27: prefix needs for the enforcement rollout
+
+A `prefix: true` credential need covers account names such as `google-work`
+without listing each one. Codemod `0013` adds prefixes it can trace to literals
+and reports names it cannot bound.
+
+Kent decided on 2026-11-27 to get `credential-need-enforcement` ready without
+breaking packages, migrating them for their owners where possible. A scan found
+249 packages the flag would break, most of them wrappers that take an account
+name at run time under the `<provider>` / `<provider>-<purpose>` convention
+(`google`, `google-work`). An exact key list cannot cover those.
+
+A need may set `prefix: true`. It then also covers a name that is its key, one
+hyphen, then a non-empty purpose, where the whole name is a valid slot name. It
+applies to uses that name a credential: fetch-gateway placeholders,
+`createAuthenticatedFetch`, `integrationTokenRefresh`, and the resolved name of
+a secret mount, for stamped packages and under the flag alike. Among slots whose
+`kind` can fill the use,
+[an exact key wins, then the longest matching prefix](../../../packages/worker/src/credentials/credential-need-enforcement.node.test.ts).
+`prefix: true` is valid with no `kind`, or with `secret` or `oauth`. The
+[credential-needs approval gate](../../../packages/worker/src/credentials/credential-needs-approval.ts)
+treats adding the prefix to an existing need like any other widening on a new
+publish of an internet-visible package; removing the prefix alone does not
+trigger that gate.
+
+[`credential(key)` and vault providers do not match by prefix](../../../packages/worker/src/credentials/credential-need-enforcement.node.test.ts):
+`credential(key)` uses the need's own mapping, and vault providers use the
+provider's exact ID or bound package. The
+[stamp check](../../../packages/worker/src/credentials/credential-stamp.node.test.ts)
+still rejects non-literal names in stamp-checked calls such as
+`createAuthenticatedFetch`.
+
+Codemod `0013` declares prefix slots and literal defaults it can trace in a
+package's source, and no longer reports `typeof credential` in a type. It still
+reports a package when some value the name can take is not bounded by those
+slots, such as an override nothing checks. The flag stays off; it is turned on
+only after a scoped rescan comes back clean.

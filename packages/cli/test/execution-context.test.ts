@@ -431,6 +431,41 @@ test('kody chain show and add read the chain out of the API response', async () 
 	])
 })
 
+test('kody context list and name lookups follow every list page', async () => {
+	const requested: Array<string> = []
+	const fetchFn = (async (url: URL | string) => {
+		const parsed = new URL(url)
+		requested.push(parsed.search)
+		if (parsed.pathname !== '/v1/execution-contexts')
+			return Response.json({ chain: { entries: [{ kind: 'cloud' }] } })
+		const second = parsed.searchParams.get('cursor') === 'page-2'
+		return Response.json({
+			contexts: [
+				second
+					? { id: 'ec_late', name: 'late', status: 'online', usable: true }
+					: { id: 'ec_early', name: 'early', status: 'online', usable: true },
+			],
+			nextCursor: second ? null : 'page-2',
+		})
+	}) as typeof fetch
+	let text = ''
+	await runExecutionContextCommand({
+		command: 'context',
+		positionals: ['list'],
+		values: {},
+		apiUrl: 'https://api.kody.test',
+		token: async () => 'kody_at_test',
+		clientVersion: '0.0.0',
+		write: (chunk) => {
+			text += chunk
+		},
+		fetchFn,
+	})
+	assert.match(text, /early \(ec_early\)/)
+	assert.match(text, /late \(ec_late\)/)
+	assert.deepEqual(requested, ['?limit=100', '?limit=100&cursor=page-2'])
+})
+
 test('kody chain show prints names and an offline marker, and add on an empty chain keeps cloud last', async () => {
 	let chain: Record<string, unknown> = {
 		entries: [],
@@ -553,6 +588,53 @@ test('a half-dead socket that stops answering pings is closed with a heartbeat c
 			ecpPingFrame,
 		),
 	)
+})
+
+test('a machine that slept through a ping pings again instead of reconnecting', async () => {
+	SilentSocket.instances = []
+	const { signed, serverKeys } = await serverFrames([welcome])
+	ServerSocket.frames = signed
+	const realNow = Date.now
+	let sleptMs = 0
+	class SleepySocket extends ServerSocket {
+		pings = 0
+		override send(data = '') {
+			this.sent.push(data)
+			if (data !== ecpPingFrame) return
+			this.pings += 1
+			// The first ping goes out just before the machine sleeps: monotonic
+			// timers stop while the wall clock moves on, and no pong is read.
+			if (this.pings === 1) {
+				sleptMs = 10 * 60_000
+				return
+			}
+			queueMicrotask(() =>
+				this.dispatchEvent(
+					Object.assign(new Event('message'), { data: ecpPongFrame }),
+				),
+			)
+		}
+	}
+	Date.now = () => realNow() + sleptMs
+	try {
+		const abort = new AbortController()
+		setTimeout(() => abort.abort(), 300)
+		const { input, lines } = await daemonInput({
+			serverKeys,
+			pingMs: 40,
+			pongTimeoutMs: 20,
+			signal: abort.signal,
+			WebSocketImpl: SleepySocket as unknown as typeof WebSocket,
+		})
+		const closed = await runDaemonConnection(input)
+		assert.deepEqual(closed, { code: 1000, reason: 'shutdown' })
+		assert.match(lines.join('\n'), /asleep or stalled for about 600s/)
+		assert.ok(!lines.some((line) => /did not answer a ping/.test(line)))
+		const socket = SilentSocket.instances[0] as unknown as SleepySocket
+		assert.ok(socket.pings >= 2)
+	} finally {
+		Date.now = realNow
+	}
 })
 
 test('a socket that answers pings stays connected until shutdown', async () => {
@@ -786,7 +868,6 @@ test('runs get the grant egress from welcome, re-applied on grant.update', async
 		serverKeys,
 		signal: abort.signal,
 		WebSocketImpl: ServerSocket as unknown as typeof WebSocket,
-		maxConcurrent: 2,
 		execute: async (run: Parameters<ContextRunExecutor>[0]) => {
 			seen.push(run.egress)
 			if (seen.length === 2) setTimeout(() => abort.abort(), 20)
@@ -891,12 +972,12 @@ export default async function main(p) {
 	const hello = frames.find((frame) => frame.t === 'hello')
 	assert.deepEqual(
 		(hello?.body.capabilities as { features?: unknown }).features,
-		['host-operator-only'],
+		['host-operator-only', 'typescript-source', 'run-start-ack'],
 	)
 	const update = frames.find((frame) => frame.t === 'capabilities.update')
 	assert.deepEqual(
 		(update?.body.capabilities as { features?: unknown }).features,
-		['host-operator-only', 'fs'],
+		['host-operator-only', 'typescript-source', 'run-start-ack', 'fs'],
 	)
 	const result = frames.find((frame) => frame.t === 'run.result')
 	assert.ok(result, 'the daemon never sent run.result')
@@ -914,7 +995,7 @@ export default async function main(p) {
 	assert.equal(existsSync(join(outside, 'nope.txt')), false)
 })
 
-test('runs up to the grant-capped concurrency at once and report a timing breakdown', async () => {
+test('runs up to the grant concurrency at once and report a timing breakdown', async () => {
 	SilentSocket.instances = []
 	const now = Date.now()
 	const runRequest = (runId: string) => ({
@@ -959,7 +1040,6 @@ test('runs up to the grant-capped concurrency at once and report a timing breakd
 		serverKeys,
 		signal: abort.signal,
 		WebSocketImpl: ServerSocket as unknown as typeof WebSocket,
-		maxConcurrent: 4,
 		execute: async (_run: Parameters<ContextRunExecutor>[0]) => {
 			inFlight += 1
 			peak = Math.max(peak, inFlight)

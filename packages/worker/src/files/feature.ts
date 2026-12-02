@@ -1,3 +1,4 @@
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
 import type { RequestContext } from '@kody-internal/shared/request-context.ts'
 import {
 	getFeatureFlagEvaluationsForUser,
@@ -44,7 +45,9 @@ export async function fileCollaborationEnabled(
 				orgId: request.org.id,
 			})
 		)['files-workspace'].enabled
-	} catch {
+	} catch (error) {
+		// Hot path: runs per files request, so a failing flag read logs once per request.
+		reportHandledError('file-collaboration-enabled-flag-read', error)
 		return false
 	}
 }
@@ -53,12 +56,14 @@ export async function fileCollaborationEnabled(
 export async function fileEffectivePermissions(
 	env: Env,
 	request: RequestContext,
+	/** Shared `fileCollaborationEnabled` lookup, so callers that also need the flag resolve it once. */
+	collaborationEnabled: () => Promise<boolean> = () =>
+		fileCollaborationEnabled(env, request),
 ) {
 	const { computeEffectivePermissions } =
 		await import('#worker/authorization/authorize.ts')
 	const effective = await computeEffectivePermissions({ env, request })
-	return request.membership?.role === 'member' &&
-		(await fileCollaborationEnabled(env, request))
+	return request.membership?.role === 'member' && (await collaborationEnabled())
 		? {
 				...effective,
 				permissions: new Set([...effective.permissions, 'file:read' as const]),

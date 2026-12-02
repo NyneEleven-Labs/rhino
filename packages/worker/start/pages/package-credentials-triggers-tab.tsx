@@ -1,36 +1,37 @@
 /** @jsxImportSource @emotion/react */
+import { Table } from '../components/table.tsx'
+import { Switch } from '../components/choice-controls.tsx'
+import { Button } from '../components/button.tsx'
 import { AutomationExecutionSettings } from '../components/automation-execution-settings.tsx'
-import type { ReactNode } from 'react'
-import { SiteLink } from '../components/site-link.tsx'
+import { useState, type ReactNode } from 'react'
+import { TextLink } from '../components/text-link.tsx'
+import { Field } from '../components/field.tsx'
+import { Input, Select } from '../components/input.tsx'
 import {
 	canEditTrigger,
 	triggerMappingRows,
 } from '#client/routes/package-credentials-editing.ts'
-import { accountDisclosureCss } from './account-management-components.tsx'
+import {
+	AccountManagementPanel,
+	accountDisclosureCss,
+} from './account-management-components.tsx'
 import {
 	type CredentialMappingTarget,
+	type NarrowedEmailSender,
 	type PackageTriggerInstanceView,
 	type PackageTriggerView,
 	buildCredentialApprovalHref,
+	normalizeNarrowedEmailSenderValue,
 } from '#universal/credential-contracts.ts'
 import {
 	canToggleTriggerEnablement,
 	describeTrigger,
+	emailSenderRuleLabel,
 	triggerEnablementStateLabel,
 	triggerStateLabel,
 	withheldTriggerMappingsNote,
 } from '#universal/package-credentials-page.ts'
-import {
-	cardCss,
-	cardTitleCss,
-	getGhostButtonCss,
-} from '#universal/styles/style-primitives.ts'
-import {
-	colors,
-	radius,
-	spacing,
-	typography,
-} from '#universal/styles/tokens.ts'
+import { colors, spacing, typography } from '#universal/styles/tokens.ts'
 import {
 	type PackageTabContext,
 	mutedCss,
@@ -39,51 +40,8 @@ import {
 	renderMappingCell,
 	renderStatus,
 	rowCss,
-	tableCss,
+	tabLedeCss,
 } from './package-credentials-tabs.tsx'
-
-const secondaryButtonCss = getGhostButtonCss({ size: 'sm' })
-
-const switchTrackCss = {
-	appearance: 'none' as const,
-	width: '2.75rem',
-	height: '1.55rem',
-	minWidth: '2.75rem',
-	borderRadius: radius.full,
-	border: `1px solid ${colors.border}`,
-	background: colors.surface,
-	position: 'relative' as const,
-	cursor: 'pointer',
-	flexShrink: 0,
-	transition: 'background-color 120ms ease, border-color 120ms ease',
-	'&::after': {
-		content: '""',
-		position: 'absolute' as const,
-		top: '0.15rem',
-		left: '0.15rem',
-		width: '1.15rem',
-		height: '1.15rem',
-		borderRadius: radius.full,
-		background: colors.textMuted,
-		transition: 'transform 120ms ease, background-color 120ms ease',
-	},
-	'&[aria-checked="true"]': {
-		background: colors.primarySoft,
-		borderColor: colors.primary,
-	},
-	'&[aria-checked="true"]::after': {
-		transform: 'translateX(1.15rem)',
-		background: colors.primary,
-	},
-	'&:disabled': {
-		opacity: 0.55,
-		cursor: 'not-allowed',
-	},
-	'@media (prefers-reduced-motion: reduce)': {
-		transition: 'none',
-		'&::after': { transition: 'none' },
-	},
-}
 
 function renderTriggerMappings(
 	context: PackageTabContext,
@@ -153,7 +111,7 @@ function renderTriggerMappings(
 				</p>
 			) : null}
 			<div css={{ overflowX: 'auto' }}>
-				<table css={tableCss}>
+				<Table>
 					<thead>
 						<tr>
 							<th scope="col">Need</th>
@@ -189,7 +147,7 @@ function renderTriggerMappings(
 							</tr>
 						))}
 					</tbody>
-				</table>
+				</Table>
 			</div>
 		</div>
 	)
@@ -212,18 +170,15 @@ function renderEnablementSwitch(input: {
 		`${input.trigger.trigger.kind}:${input.trigger.trigger.name}`
 	const busy = input.context.enablementBusyKey === busyKey
 	return (
-		<button
-			type="button"
-			role="switch"
-			aria-checked={input.checked ? 'true' : 'false'}
+		<Switch
+			checked={input.checked}
 			aria-label={`${input.label}: ${describeTrigger(input.trigger.trigger)}`}
 			data-testid={`package-trigger-switch-${input.trigger.trigger.kind}-${input.trigger.trigger.name}${input.enablementId ? `-${input.enablementId}` : ''}`}
 			disabled={busy || Boolean(input.context.enablementBusyKey)}
-			css={switchTrackCss}
-			onClick={() => {
+			onCheckedChange={(checked) => {
 				setEnablement({
 					trigger: input.trigger.trigger,
-					state: input.checked ? 'off' : 'on',
+					state: checked ? 'on' : 'off',
 					...(input.enablementId ? { enablementId: input.enablementId } : {}),
 				})
 			}}
@@ -252,7 +207,7 @@ function renderInstanceCard(
 				display: 'grid',
 				gap: spacing.sm,
 				paddingTop: index === 0 ? 0 : spacing.sm,
-				borderTop: index === 0 ? 'none' : `1px solid ${colors.border}`,
+				borderTop: index === 0 ? 'none' : `1px solid ${colors.borderSubtle}`,
 			}}
 		>
 			<div
@@ -298,6 +253,30 @@ function renderInstanceCard(
 					<span css={mutedCss}>{stateLabel}</span>
 				) : null}
 			</div>
+			{instance.enablement.emailSender ? (
+				<p
+					css={{ ...mutedCss, margin: 0 }}
+					data-testid={`package-trigger-sender-${instance.enablement.id}`}
+				>
+					{emailSenderRuleLabel(instance.enablement.emailSender)}
+				</p>
+			) : null}
+			{instance.enablement.emailSender?.narrowable &&
+			instance.canEdit &&
+			context.setTriggerEnablement ? (
+				<NarrowEmailSenderForm
+					enablementId={instance.enablement.id}
+					busy={Boolean(context.enablementBusyKey)}
+					onNarrow={(narrowTo) =>
+						context.setTriggerEnablement?.({
+							trigger: trigger.trigger,
+							state: 'on',
+							enablementId: instance.enablement.id,
+							narrowTo,
+						})
+					}
+				/>
+			) : null}
 			{renderTriggerMappings(context, trigger, instance)}
 			<details css={accountDisclosureCss}>
 				<summary>Details</summary>
@@ -313,17 +292,17 @@ export function renderTriggersTab(context: PackageTabContext): ReactNode {
 	const { view } = context
 	if (view.triggers.length === 0) {
 		return (
-			<section css={cardCss}>
+			<AccountManagementPanel>
 				<p css={mutedCss}>
 					This package declares no schedules, subscriptions, or webhooks.
 				</p>
-			</section>
+			</AccountManagementPanel>
 		)
 	}
 	return (
 		<>
 			{renderIncomplete(context, 'triggers')}
-			<p css={mutedCss}>
+			<p css={tabLedeCss}>
 				Each trigger runs as the person who turned it on. A trigger can map its
 				own credentials; any need it leaves alone uses that person’s default
 				mapping. You can turn on more than one instance of a schedule or
@@ -365,23 +344,13 @@ export function renderTriggersTab(context: PackageTabContext): ReactNode {
 						})
 					: null
 				return (
-					<section
+					<AccountManagementPanel
 						key={id}
-						aria-labelledby={titleId}
-						data-testid={id}
-						css={cardCss}
-					>
-						<div
-							css={{
-								...rowCss,
-								justifyContent: 'space-between',
-								alignItems: 'center',
-							}}
-						>
-							<h2 id={titleId} css={cardTitleCss}>
-								{describeTrigger(trigger.trigger)}
-							</h2>
-							{instances.length === 0 ? (
+						headingId={titleId}
+						testId={id}
+						title={describeTrigger(trigger.trigger)}
+						actions={
+							instances.length === 0 ? (
 								canToggle ? (
 									renderEnablementSwitch({
 										context,
@@ -390,19 +359,15 @@ export function renderTriggersTab(context: PackageTabContext): ReactNode {
 										label: 'Off',
 									})
 								) : approveHref ? (
-									<SiteLink
-										href={approveHref}
-										css={{ fontSize: typography.fontSize.sm }}
-									>
-										Approve to turn on
-									</SiteLink>
+									<TextLink href={approveHref}>Approve to turn on</TextLink>
 								) : (
 									<span css={mutedCss}>{triggerStateLabel(trigger)}</span>
 								)
 							) : instances.length > 1 ? (
 								<span css={mutedCss}>{instances.length} instances</span>
-							) : null}
-						</div>
+							) : null
+						}
+					>
 						{instances.length === 0
 							? renderTriggerMappings(context, trigger, null)
 							: instances.map((instance, instanceIndex) =>
@@ -419,18 +384,18 @@ export function renderTriggersTab(context: PackageTabContext): ReactNode {
 								css={{
 									...accountDisclosureCss,
 									paddingTop: spacing.sm,
-									borderTop: `1px solid ${colors.border}`,
+									borderTop: `1px solid ${colors.borderSubtle}`,
 								}}
 								data-testid={`package-trigger-add-instance-${trigger.trigger.kind}-${trigger.trigger.name}`}
 							>
 								<summary>Add another instance</summary>
 								<div css={{ display: 'grid', gap: spacing.sm }}>
 									{trigger.trigger.kind === 'webhook' ? (
-										<SiteLink
+										<TextLink
 											href={`/@${context.username}/${context.kodyId}/settings#webhooks`}
 										>
 											Mint another labeled URL in Settings
-										</SiteLink>
+										</TextLink>
 									) : (
 										<>
 											<p css={mutedCss}>
@@ -439,10 +404,10 @@ export function renderTriggersTab(context: PackageTabContext): ReactNode {
 												mapping on its card (saving one need at a time never
 												mints a second copy).
 											</p>
-											<button
+											<Button
 												type="button"
 												disabled={Boolean(context.enablementBusyKey)}
-												css={secondaryButtonCss}
+												variant="secondary"
 												onClick={() => {
 													context.setTriggerEnablement?.({
 														trigger: trigger.trigger,
@@ -452,7 +417,7 @@ export function renderTriggersTab(context: PackageTabContext): ReactNode {
 												}}
 											>
 												Add another instance
-											</button>
+											</Button>
 										</>
 									)}
 								</div>
@@ -470,9 +435,77 @@ export function renderTriggersTab(context: PackageTabContext): ReactNode {
 								}}
 							/>
 						) : null}
-					</section>
+					</AccountManagementPanel>
 				)
 			})}
 		</>
+	)
+}
+
+function NarrowEmailSenderForm(props: {
+	enablementId: string
+	busy: boolean
+	onNarrow: (sender: NarrowedEmailSender) => void
+}) {
+	const [error, setError] = useState<string | null>(null)
+	return (
+		<form
+			noValidate
+			data-testid={`package-trigger-narrow-${props.enablementId}`}
+			css={{ display: 'grid', gap: spacing.sm, justifyItems: 'start' }}
+			onSubmit={(event) => {
+				event.preventDefault()
+				const form = event.currentTarget
+				if (!(form instanceof HTMLFormElement)) return
+				const fields = new FormData(form)
+				const kind =
+					fields.get('senderKind') === 'domain' ? 'domain' : 'address'
+				const raw = fields.get('senderValue')
+				const value = normalizeNarrowedEmailSenderValue(
+					kind,
+					typeof raw === 'string' ? raw : '',
+				)
+				if (!value) {
+					setError(
+						kind === 'domain'
+							? 'Enter a bare domain, like example.com.'
+							: 'Enter an email address, like person@example.com.',
+					)
+					return
+				}
+				setError(null)
+				props.onNarrow({ kind, value })
+			}}
+		>
+			<p css={{ margin: 0 }}>
+				This rule came from your earlier inbox setup. You can limit it to one
+				address or one domain. This rule then stops running for mail from anyone
+				else.
+			</p>
+			<div css={{ ...rowCss, alignItems: 'end' }}>
+				<Field label="Limit to">
+					<Select name="senderKind" defaultValue="address">
+						<option value="address">One address</option>
+						<option value="domain">One domain</option>
+					</Select>
+				</Field>
+				<Field label="Address or domain">
+					<Input
+						name="senderValue"
+						autoComplete="off"
+						placeholder="person@example.com"
+						aria-invalid={error ? true : undefined}
+					/>
+				</Field>
+				<Button type="submit" variant="secondary" disabled={props.busy}>
+					Limit senders
+				</Button>
+			</div>
+			{error ? (
+				<p role="alert" css={{ margin: 0, color: colors.danger }}>
+					{error}
+				</p>
+			) : null}
+		</form>
 	)
 }

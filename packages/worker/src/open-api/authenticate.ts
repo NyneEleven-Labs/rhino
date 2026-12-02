@@ -1,3 +1,8 @@
+import {
+	outboundTimeoutMs,
+	withDeadline,
+} from '@kody-internal/shared/with-deadline.ts'
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
 import { loadProfileChain } from '#worker/profiles/store.ts'
 import { profileStatus } from '#worker/profiles/rules.ts'
 import type { OrgPermission } from '@kody-internal/shared/org-permissions.ts'
@@ -19,7 +24,6 @@ import {
 	type ApiTokenAuthenticationFailure,
 	type ApiTokenRecord,
 } from '#worker/api-tokens/service.ts'
-import { loadOrgBindingFromGrantProps } from '#worker/orgs/grant-binding.ts'
 import {
 	getOrgById,
 	getOrgBySlug,
@@ -28,9 +32,10 @@ import {
 } from '#worker/orgs/repo.ts'
 import { cliClientIdMetadataPath } from '#worker/cli-client-metadata.ts'
 import {
+	buildMcpAuthContextCached,
 	buildMcpUserContextFromGrantProps,
-	resolveGuestAliasedGrantProps,
 } from '#worker/mcp-auth-user-context.ts'
+import { evictMcpAuthCache } from '#worker/mcp-auth-cache.ts'
 import { resolveOAuthHelpers } from '#worker/oauth-helpers.ts'
 import { isCredentialInvalidatedByStoredPasswordChange } from '#worker/password-change-lockout.ts'
 import {
@@ -50,6 +55,10 @@ import { isOperatorContextRun } from '#worker/execution-contexts/credential-gran
 import { readClaimedGuestOrgForSlug } from '#worker/guest/guest-accounts.ts'
 import { credentialCallMapFromJson } from '#worker/credentials/credential-call-map.ts'
 import { loadExecutionContextRunAccess } from './execution-context-run-access.ts'
+import {
+	pushServerTiming,
+	type ServerTimingEntry,
+} from '#worker/server-timing.ts'
 
 type McpOauthGrantProps = {
 	userId?: unknown
@@ -239,7 +248,8 @@ async function authenticateWithApiToken(input: {
 		input.waitUntil(
 			touchApiToken({ db: input.env.APP_DB, record: slid }).catch(
 				(error: unknown) => {
-					console.warn('api-token-touch-failed', record.id, error)
+					// The request still succeeds; the token keeps its previous idle expiry.
+					reportHandledError('api_token.touch', error)
 				},
 			),
 		)
@@ -302,17 +312,19 @@ async function authenticateWithMcpOauth(input: {
 	) {
 		throw unauthorized('Invalid API token.', true)
 	}
-	const grantProps = await resolveGuestAliasedGrantProps(
-		input.env,
-		tokenSummary.grant.props as Record<string, unknown>,
-	)
-	const authContext = await buildMcpUserContextFromGrantProps(
-		input.env,
-		grantProps,
-	)
-	if (!authContext) {
+	// Same one-batch read and per-isolate cache as `/mcp`: the user row and
+	// org epochs are read fresh every call, roles and binding come from the
+	// cache while those epochs match. Sequential reads cost one D1 round trip
+	// each on every CLI and package-graph call.
+	const authed = await buildMcpAuthContextCached(input.env, {
+		grantProps: tokenSummary.grant.props as Record<string, unknown>,
+		accessToken: input.token,
+	})
+	if (!authed) {
+		evictMcpAuthCache(input.token)
 		throw unauthorized('Invalid API token.', true)
 	}
+	const { context: authContext, orgBinding } = authed
 	if (!authContext.emailVerified) {
 		throw new ApiError({
 			status: 403,
@@ -345,11 +357,6 @@ async function authenticateWithMcpOauth(input: {
 	const grantScopes =
 		tokenSummary.scope ??
 		(Array.isArray(tokenSummary.grant.scope) ? tokenSummary.grant.scope : [])
-	const orgBinding = await loadOrgBindingFromGrantProps({
-		db: input.env.APP_DB,
-		personId: authContext.user.userId,
-		grantProps,
-	})
 	if (grantHasRetiredConnectionProfile(tokenSummary.grant.props)) {
 		throw unauthorized(
 			'Access token was bound to a connection profile, which no longer exists. Run kody login again.',
@@ -407,6 +414,7 @@ async function authenticateWithExecutionContextLease(input: {
 	appOrigin: string
 	waitUntil: (promise: Promise<unknown>) => void
 	runId: string
+	serverTiming?: Array<ServerTimingEntry>
 }): Promise<ApiInvocationContext> {
 	const signature = parseEcpSignatureHeader(
 		input.request.headers.get(ecpSignatureHeader),
@@ -417,13 +425,23 @@ async function authenticateWithExecutionContextLease(input: {
 	const url = new URL(input.request.url)
 	const body = new Uint8Array(await input.request.clone().arrayBuffer())
 	const session = sessionStub(input.env, signature.ec)
-	const verdict = await session.authorizeRunCall({
-		runId: input.runId,
-		signature,
-		method: input.request.method,
-		pathAndQuery: `${url.pathname}${url.search}`,
-		bodySha256: await sha256Base64Url(body),
-	})
+	const bodySha256 = await sha256Base64Url(body)
+	const verdict = await pushServerTiming(input.serverTiming, 'lease', () =>
+		withDeadline(
+			{
+				label: 'execution_context.authorize_run_call',
+				timeoutMs: outboundTimeoutMs.durableObject,
+			},
+			async () =>
+				await session.authorizeRunCall({
+					runId: input.runId,
+					signature,
+					method: input.request.method,
+					pathAndQuery: `${url.pathname}${url.search}`,
+					bodySha256,
+				}),
+		),
+	)
 	if (!verdict.ok) {
 		throw leaseDenied(
 			verdict.code === 'lease_ended'
@@ -434,9 +452,19 @@ async function authenticateWithExecutionContextLease(input: {
 	const { lease } = verdict
 	const accessLost = async (message: string) => {
 		input.waitUntil(
-			session
-				.endLeases({ userIds: [lease.requester.userId], reason: 'access_lost' })
-				.catch(() => {}),
+			withDeadline(
+				{
+					label: 'execution_context.end_leases',
+					timeoutMs: outboundTimeoutMs.durableObject,
+				},
+				() =>
+					session.endLeases({
+						userIds: [lease.requester.userId],
+						reason: 'access_lost',
+					}),
+			).catch((error: unknown) => {
+				reportHandledError('execution_context.end_leases', error)
+			}),
 		)
 		return new ApiError({
 			status: 403,
@@ -444,7 +472,9 @@ async function authenticateWithExecutionContextLease(input: {
 			message,
 		})
 	}
-	const access = await loadExecutionContextRunAccess(input.env, lease)
+	const access = await pushServerTiming(input.serverTiming, 'run_access', () =>
+		loadExecutionContextRunAccess(input.env, lease),
+	)
 	if (!access.ok) {
 		throw await accessLost(
 			access.reason === 'requester'
@@ -502,6 +532,13 @@ async function authenticateWithExecutionContextLease(input: {
 			runtime: lease.runtime,
 			byOperator,
 			callMap: credentialCallMapFromJson(lease.credentials),
+			...(lease.packages ? { packages: lease.packages } : {}),
+			...(lease.automationHandler
+				? { automationHandler: lease.automationHandler }
+				: {}),
+			...(lease.automationPackageName
+				? { automationPackageName: lease.automationPackageName }
+				: {}),
 		},
 		waitUntil: input.waitUntil,
 	})
@@ -534,6 +571,8 @@ export async function authenticateApiRequest(input: {
 	 * graph only.
 	 */
 	allowExecutionContextLease?: boolean
+	/** Optional request-scoped Server-Timing collector for auth phases. */
+	serverTiming?: Array<ServerTimingEntry>
 }): Promise<ApiInvocationContext> {
 	const runId = input.request.headers.get(ecpRunHeader)
 	if (runId) {

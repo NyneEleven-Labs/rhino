@@ -1,6 +1,7 @@
 import { getErrorMessage } from '@kody-internal/shared/error-message.ts'
 import { expect, test } from 'vitest'
 import { McpCallerError } from '#mcp/caller-error.ts'
+import { ExecuteRateLimitedError } from '#mcp/execute-admission.ts'
 import { AccountDeletionWritersActiveError } from '#worker/account/deletion-state.ts'
 import {
 	AuthorizationError,
@@ -13,6 +14,7 @@ import {
 	publishComputeLimitMessage,
 	uploadedBuildPersistLimitMessage,
 } from '#worker/repo/isolated-runner-limit-message.ts'
+import { DeadlineExceededError } from '@kody-internal/shared/with-deadline.ts'
 import { RemoteRefNotConfirmedError } from '#worker/repo/remote-ref-not-confirmed-error.ts'
 import {
 	ApiError,
@@ -60,6 +62,20 @@ function artifactsGitHttpError(statusCode: number) {
 	}
 	return error
 }
+
+test('toApiError maps an outbound deadline to a retryable 503', () => {
+	const error = toApiError(
+		new Error('authorize failed', {
+			cause: new DeadlineExceededError(
+				'execution_context.authorize_run_call',
+				150_000,
+			),
+		}),
+	)
+	expect(error).toMatchObject({ status: 503, code: 'internal_error' })
+	expect(error.message).toContain('execution_context.authorize_run_call')
+	expect(error.headers).toMatchObject({ 'Retry-After': '5' })
+})
 
 test('toApiError maps a quarantined inbound reply refusal to 409 quarantined_inbound_reply', () => {
 	const refused = new QuarantinedInboundReplyError()
@@ -493,6 +509,23 @@ test('toApiError maps a deletion refused by active writes to a retryable 409 nam
 				{ holder: 'packagePublish', acquired_at: '2099-01-01 00:00:00' },
 			],
 			retryable: true,
+		},
+	})
+})
+
+test('the execute runaway brake answers 429 with Retry-After, not a server error', () => {
+	const brake = new ExecuteRateLimitedError({
+		limitPerMinute: 300,
+		retryAfterMs: 12_300,
+	})
+	const apiError = toApiError(new Error('execute failed', { cause: brake }))
+	expect(apiError.status).toBe(429)
+	expect(apiError.headers).toEqual({ 'Retry-After': '13' })
+	expect(apiError.toBody()).toEqual({
+		error: {
+			code: 'rate_limited',
+			message: brake.message,
+			details: { code: 'execute_rate_limited', retryAfterSeconds: 13 },
 		},
 	})
 })

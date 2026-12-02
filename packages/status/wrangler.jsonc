@@ -67,6 +67,12 @@
 		"ALERT_EMAIL_TO": "csnye86@gmail.com",
 		"ALERT_EMAIL_FROM": "kody@rhino.nyneelevenlabs.com",
 		"STATUS_ALERT_DAILY_LIMIT": "6",
+		// Grok Bot woken directly on incident open and all-clear. The webhook URL
+		// and bearer are Worker secrets STATUS_GROK_BOT_WAKE_URL and
+		// STATUS_GROK_BOT_WAKE_TOKEN, synced by the deploy workflow when present.
+		"STATUS_GROK_BOT_ID": "6519d644-b6ac-4e61-989c-3d96d0b63cca",
+		"STATUS_GROK_BOT_NAME": "cole",
+		"STATUS_GROK_BOT_WAKE_DAILY_LIMIT": "12",
 		// Upstream account a99ee2e72728dd52902ef288b7b1447d. This is the
 		// Rhino account the Email Sending token must belong to.
 		"CLOUDFLARE_ACCOUNT_ID": "fc56d8089384bf6a7806ff0e9a9385a0",

@@ -17,6 +17,7 @@ import {
 } from './community-links.ts'
 import { orgResourcePath, orgResourcePathForAccountPath } from './org-pages.ts'
 import { routes } from './routes.ts'
+import { sessionAnalyticsAskTitle } from './session-analytics.ts'
 
 export const waitingItemKinds = [
 	'verify-email',
@@ -25,6 +26,9 @@ export const waitingItemKinds = [
 	'enablement-paused',
 	'secret-expired',
 	'publish-lock',
+	'publish-held',
+	'app-runs-as',
+	'app-call-denied',
 	'email-change',
 	'entitlement',
 	'error-rate',
@@ -32,6 +36,8 @@ export const waitingItemKinds = [
 	'first-use',
 	'context-elevation',
 	'context-misconfigured',
+	'context-open-shell',
+	'session-analytics-choice',
 ] as const
 
 type WaitingItemKind = (typeof waitingItemKinds)[number]
@@ -148,6 +154,30 @@ type WaitingLockedPackageSignal = {
 	kodyId: string
 }
 
+/** An internet-visible app whose latest publish waits for capability approval. */
+type WaitingHeldPublishSignal = {
+	id: string
+	name: string
+	kodyId: string
+	servingCommit: string
+	heldCommit: string
+}
+
+/** A package app with no one to run as: its server-side Kody calls fail. */
+type WaitingAppRunsAsSignal = {
+	id: string
+	name: string
+	message: string
+}
+
+/** A package app call its hidden publisher profile was denied. */
+type WaitingAppCallDeniedSignal = {
+	id: string
+	name: string
+	kodyId: string
+	callName: string
+}
+
 type WaitingEntitlementCapSignal = {
 	resource: string
 	label: string
@@ -163,6 +193,9 @@ export type WaitingSignals = {
 	pausedEnablements: Array<WaitingPausedEnablementSignal>
 	expiredSecrets: Array<WaitingExpiredSecretSignal>
 	lockedPackages: Array<WaitingLockedPackageSignal>
+	heldPublishes?: Array<WaitingHeldPublishSignal>
+	appsWithoutRunsAs?: Array<WaitingAppRunsAsSignal>
+	appCallsDenied?: Array<WaitingAppCallDeniedSignal>
 	pendingEmailChange: string | null
 	/** Open (untriaged) Activity errors vs runs in the Activity window. */
 	errorRate: { errorCount: number; eventCount: number } | null
@@ -174,12 +207,17 @@ export type WaitingSignals = {
 	firstUseMissing: Array<WaitingFirstUseId>
 	/** Execution-context notices for the viewer (ADR 0096). */
 	contextNotices?: Array<WaitingContextNoticeSignal>
+	/**
+	 * Set when this organization has not answered the session analytics
+	 * question and the viewer is an Owner or Admin who can answer it.
+	 */
+	sessionAnalyticsChoice?: { orgName: string } | null
 }
 
 type WaitingContextNoticeSignal = {
 	contextId: string
 	contextName: string
-	kind: 'elevation' | 'misconfigured'
+	kind: 'elevation' | 'misconfigured' | 'open_shell'
 	summary: string
 }
 
@@ -196,13 +234,18 @@ const kindRank: Record<WaitingItemKind, number> = {
 	'enablement-paused': 3,
 	'secret-expired': 4,
 	'publish-lock': 5,
-	'email-change': 6,
-	entitlement: 7,
-	'error-rate': 8,
-	onboarding: 9,
-	'first-use': 10,
-	'context-misconfigured': 11,
-	'context-elevation': 12,
+	'publish-held': 6,
+	'app-runs-as': 7,
+	'app-call-denied': 8,
+	'email-change': 9,
+	entitlement: 10,
+	'error-rate': 11,
+	onboarding: 12,
+	'first-use': 13,
+	'context-misconfigured': 14,
+	'context-elevation': 15,
+	'context-open-shell': 16,
+	'session-analytics-choice': 17,
 }
 
 const firstUseRank = Object.fromEntries(
@@ -232,16 +275,33 @@ export function buildWaitingItems(
 			kind:
 				notice.kind === 'elevation'
 					? 'context-elevation'
-					: 'context-misconfigured',
+					: notice.kind === 'open_shell'
+						? 'context-open-shell'
+						: 'context-misconfigured',
 			title:
 				notice.kind === 'elevation'
 					? `${notice.contextName} can do more than you can`
-					: `Fix ${notice.contextName}`,
+					: notice.kind === 'open_shell'
+						? `${notice.contextName} has an unrestricted shell`
+						: `Fix ${notice.contextName}`,
 			why: notice.summary,
 			who: 'you',
-			doLabel: notice.kind === 'elevation' ? 'Review' : 'Fix it',
+			doLabel: notice.kind === 'misconfigured' ? 'Fix it' : 'Review',
 			href: orgResourcePath(orgSlug, 'execution-contexts', notice.contextId),
-			severity: notice.kind === 'elevation' ? 'setup' : 'degraded',
+			severity: notice.kind === 'misconfigured' ? 'degraded' : 'setup',
+		})
+	}
+
+	if (signals.sessionAnalyticsChoice) {
+		items.push({
+			id: 'session-analytics-choice',
+			kind: 'session-analytics-choice',
+			title: sessionAnalyticsAskTitle,
+			why: `Off until you answer. Kody would count how agent sessions in ${signals.sessionAnalyticsChoice.orgName} go and where they get stuck, and never store what agents send. Only a person can answer this; an agent can pass the question along but must not answer for you.`,
+			who: 'you',
+			doLabel: 'Choose in settings',
+			href: `/@${orgSlug}/-/settings#session-analytics`,
+			severity: 'setup',
 		})
 	}
 
@@ -354,6 +414,61 @@ export function buildWaitingItems(
 		})
 	}
 
+	for (const held of signals.heldPublishes ?? []) {
+		const scope = packageScopeFromNameOrOwner({
+			packageName: held.name,
+			ownerUsername: signals.username,
+			kodyId: held.kodyId,
+		})
+		items.push({
+			id: `publish-held:${held.id}`,
+			kind: 'publish-held',
+			title: `${held.name} has a publish held for approval`,
+			why: `Commit ${held.heldCommit.slice(0, 7)} asks for more capabilities than the version you approved. Everyone stays on ${held.servingCommit.slice(0, 7)} until an owner approves it.`,
+			who: 'you',
+			doLabel: 'Review and approve',
+			href: routes.communityPackageApproveCapabilities.href({
+				username: scope?.ownerUsername ?? signals.username,
+				kodyId: scope?.kodyId ?? held.kodyId,
+			}),
+			severity: 'block',
+		})
+	}
+
+	for (const app of signals.appsWithoutRunsAs ?? []) {
+		items.push({
+			id: `app-runs-as:${app.id}`,
+			kind: 'app-runs-as',
+			title: `${app.name} has no one to run as`,
+			why: `Its app's server-side Kody calls that act as the publisher fail. ${app.message}`,
+			who: 'you',
+			doLabel: 'See who apps run as',
+			href: appRunsAsDocHref,
+			severity: 'block',
+		})
+	}
+
+	for (const denied of signals.appCallsDenied ?? []) {
+		const scope = packageScopeFromNameOrOwner({
+			packageName: denied.name,
+			ownerUsername: signals.username,
+			kodyId: denied.kodyId,
+		})
+		items.push({
+			id: `app-call-denied:${denied.id}:${denied.callName}`,
+			kind: 'app-call-denied',
+			title: `${denied.name} was denied ${denied.callName}`,
+			why: 'The app acts for its publisher, and its access does not cover this call, or the publisher no longer has that access. Approve its access, or publish it again as the person the app should act as.',
+			who: 'you',
+			doLabel: 'Review access',
+			href: routes.communityPackageApproveCapabilities.href({
+				username: scope?.ownerUsername ?? signals.username,
+				kodyId: scope?.kodyId ?? denied.kodyId,
+			}),
+			severity: 'degraded',
+		})
+	}
+
 	if (signals.pendingEmailChange) {
 		items.push({
 			id: 'email-change',
@@ -438,17 +553,12 @@ export function buildWaitingItems(
 }
 
 function relocateWaitingHref(item: WaitingItem, orgSlug: string): WaitingItem {
-	const hashIndex = item.href.indexOf('#')
-	const hash = hashIndex === -1 ? '' : item.href.slice(hashIndex)
-	const beforeHash =
-		hashIndex === -1 ? item.href : item.href.slice(0, hashIndex)
-	const queryIndex = beforeHash.indexOf('?')
-	const pathname =
-		queryIndex === -1 ? beforeHash : beforeHash.slice(0, queryIndex)
-	const search = queryIndex === -1 ? '' : beforeHash.slice(queryIndex)
-	const orgPath = orgResourcePathForAccountPath(pathname, orgSlug)
+	const base = 'https://kody.local'
+	const url = new URL(item.href, base)
+	if (url.origin !== base) return item
+	const orgPath = orgResourcePathForAccountPath(url.pathname, orgSlug)
 	if (!orgPath) return item
-	return { ...item, href: `${orgPath}${search}${hash}` }
+	return { ...item, href: `${orgPath}${url.search}${url.hash}` }
 }
 
 function firstUseItemRank(itemId: string) {
@@ -476,7 +586,7 @@ const waitingFirstUseCopy: Record<
 > = {
 	search: {
 		title: 'Try your first search',
-		why: 'Search is how your agent looks things up in Kody — capabilities, guides, packages, and more.',
+		why: 'Search is how your agent looks things up in Kody: capabilities, guides, packages, and more.',
 		doLabel: 'Read how search works',
 		href: routes.docDetail.href({ slug: 'search-and-execute' }),
 	},
@@ -488,7 +598,7 @@ const waitingFirstUseCopy: Record<
 	},
 	execute: {
 		title: 'Run your first execute',
-		why: 'Execute is how your agent does work in Kody — tools, packages, and jobs.',
+		why: 'Execute is how your agent does work in Kody: tools, packages, and jobs.',
 		doLabel: 'Read how execute works',
 		href: routes.docDetail.href({ slug: 'search-and-execute' }),
 	},
@@ -525,6 +635,10 @@ const waitingFirstUseCopy: Record<
 }
 
 const pausedEnablementDocLabel = 'How paused automation resumes'
+const appRunsAsDocHref = `${routes.docDetail.href({
+	slug: 'package-apps',
+})}#who-the-app-runs-as`
+
 const pausedEnablementDocHref = `${routes.docDetail.href({
 	slug: 'organizations',
 })}#automation-runs-as-the-person-who-turned-it-on`

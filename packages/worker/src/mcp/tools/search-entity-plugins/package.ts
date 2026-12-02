@@ -4,7 +4,6 @@ import { listingAheadSearchNotice } from '#universal/community-listing-ahead.ts'
 import {
 	deterministicEmbedding,
 	embedTextForVectorize,
-	getCapabilityVectorIndex,
 } from '#worker/vectorize/embedding.ts'
 import {
 	CAPABILITY_SEARCH_RRF_K,
@@ -13,10 +12,10 @@ import {
 	reciprocalRankFusion,
 	sortIdsByScore,
 } from '#worker/vectorize/scoring.ts'
+import { vectorIndexForRead } from '#worker/vectorize/vector-index-resolver.ts'
 import { userVectorNamespace } from '#worker/vectorize/vector-namespaces.ts'
 import {
 	buildPackageSearchDocument,
-	buildPackageSearchProjection,
 	type PackageSearchProjection,
 } from '#worker/package-registry/manifest.ts'
 import { buildPackageImportSpecifier } from '#worker/package-registry/package-import-specifier.ts'
@@ -310,8 +309,11 @@ async function queryPackageVectorScores(input: {
 	limit: number
 	queryVector?: ReadonlyArray<number>
 }): Promise<Map<string, number> | null> {
-	const index = getCapabilityVectorIndex(input.env)
-	if (!index || !input.userId) return null
+	if (!input.userId) return null
+	const index = vectorIndexForRead(input.env, {
+		namespace: userVectorNamespace(input.userId),
+	})
+	if (!index) return null
 	const recordIdByVectorId = new Map(
 		input.rows.map(
 			(row) => [savedPackageVectorId(row.record.id), row.record.id] as const,
@@ -673,9 +675,6 @@ export const packageSearchEntityPlugin = {
 			hidden: match.hidden,
 			...(exportSubpath ? { exportSubpath } : {}),
 			...(match.listingAhead === true ? { listingAhead: true as const } : {}),
-			...(match.exportCallContract
-				? { exportCallContract: match.exportCallContract }
-				: {}),
 			hostedUrl:
 				match.hasApp && username
 					? buildPackageHostedUrl({
@@ -697,13 +696,9 @@ export const packageSearchEntityPlugin = {
 		}
 	},
 	formatEntityDetail(detail, options) {
-		const exportProjection = buildPackageSearchProjection(
-			detail.manifest,
-			detail.files,
-		)
 		if (detail.section) {
 			const exportDetail = findPackageExportByFragment(
-				exportProjection.exports,
+				detail.exports,
 				detail.section,
 			)
 			if (exportDetail) {
@@ -723,11 +718,11 @@ export const packageSearchEntityPlugin = {
 				formatUnknownPackageExportError({
 					entityRef: buildEntityRef(detail.record.kodyId, 'package'),
 					section: detail.section,
-					exports: exportProjection.exports,
+					exports: detail.exports,
 				}),
 			)
 		}
-		const exportDetails = exportProjection.exports.map((exportDetail) => ({
+		const exportDetails = detail.exports.map((exportDetail) => ({
 			subpath: exportDetail.subpath,
 			description:
 				exportDetail.description ??
@@ -794,7 +789,7 @@ export const packageSearchEntityPlugin = {
 				'',
 				'## Skills',
 				'',
-				'Agent Skills shipped in this package (`skills/<name>/SKILL.md`). Open a skill file with search entity detail, or use Skills-over-MCP when the client and `mcp-skills-extension` flag support it.',
+				'Agent Skills shipped in this package (`skills/<name>/SKILL.md`). Open a skill file with search entity detail, or use Skills-over-MCP when the client supports it.',
 				'',
 				...skillManifestPaths.map((path) => {
 					const skillName = path.slice('skills/'.length, -'/SKILL.md'.length)

@@ -1,8 +1,10 @@
 /** @jsxImportSource @emotion/react */
+import { Badge } from '../components/badge.tsx'
+import { Button } from '../components/button.tsx'
+import { formatAccessBadge } from '../components/allowed-packages-state.ts'
 import { useMatchedPageScope } from '../use-matched-page-scope.ts'
 import { validateCredentialSearch } from '../credentials-query.ts'
 import { docHref } from '#universal/docs-nav.ts'
-import { SiteLink } from '../components/site-link.tsx'
 
 import { css } from '@emotion/react'
 import { useRouter } from '@tanstack/react-router'
@@ -45,10 +47,6 @@ import {
 	writeCredentialListQuery,
 } from '#universal/credentials-list.ts'
 import { orgResourcePath } from '#universal/org-pages.ts'
-import {
-	getGhostButtonCss,
-	getPillButtonCss,
-} from '#universal/styles/style-primitives.ts'
 import { colors, spacing } from '#universal/styles/tokens.ts'
 const clampedCellCss = css(recordCellClamp(26))
 
@@ -135,7 +133,7 @@ function hostsLabel(hosts: ReadonlyArray<string>) {
 	const [first, ...rest] = hosts
 	return rest.length > 0 ? `${first} +${rest.length}` : (first ?? '—')
 }
-function packageLabel(
+function renderAccessCell(
 	credential: CredentialListItem,
 	packagesById: ReadonlyMap<
 		string,
@@ -145,13 +143,18 @@ function packageLabel(
 	>,
 ) {
 	const name = (id: string) => packagesById.get(id)?.kodyId ?? id
-	if (credential.packageId)
-		return `Package value · ${name(credential.packageId)}`
-	const [first, ...rest] = credential.lockedToPackageIds
-	if (!first) return '—'
-	return rest.length > 0
-		? `Locked to ${name(first)} +${rest.length}`
-		: `Locked to ${name(first)}`
+	if (credential.packageId) {
+		return (
+			<span css={clampedCellCss}>
+				{`Package value · ${name(credential.packageId)}`}
+			</span>
+		)
+	}
+	const count = credential.lockedToPackageIds.length
+	if (count > 0) {
+		return <Badge tone="neutral">{formatAccessBadge(count)}</Badge>
+	}
+	return <span css={{ color: colors.textMuted }}>Any package</span>
 }
 /**
  * Vault bindings are not a credential kind, so kind, owner, and package-scope
@@ -335,26 +338,23 @@ export function AccountCredentialsRoute({
 					<div css={headerActionsCss}>
 						{orgSlug ? (
 							<>
-								<SiteLink
+								<Button
 									href={orgCredentialCreatePath(orgSlug)}
-									css={getPillButtonCss({ size: 'sm' })}
+									variant="primary"
 								>
 									Add credential
-								</SiteLink>
-								<SiteLink
+								</Button>
+								<Button
 									href={orgResourcePath(orgSlug, 'secret-providers')}
-									css={getGhostButtonCss({ size: 'sm' })}
+									variant="secondary"
 								>
 									Secret providers
-								</SiteLink>
+								</Button>
 							</>
 						) : null}
-						<SiteLink
-							href={docHref('credentials')}
-							css={getGhostButtonCss({ size: 'sm' })}
-						>
+						<Button href={docHref('credentials')} variant="secondary">
 							How credentials work
-						</SiteLink>
+						</Button>
 					</div>
 				}
 			/>
@@ -369,6 +369,7 @@ export function AccountCredentialsRoute({
 
 			<RecordTable
 				mode="expand"
+				stackWhenNarrow
 				ariaLabel="Credentials"
 				selectedId={selectedItem ? selectedItem.id : null}
 				recordLoading={false}
@@ -381,11 +382,21 @@ export function AccountCredentialsRoute({
 									orgSlug,
 									personalOrgSlug,
 								}),
+								editOrgSlug:
+									selectedItem.scope === 'personal' && personalOrgSlug
+										? personalOrgSlug
+										: orgSlug,
+								listHref: credentialsRoute.buildListHref(search, currentHref),
 								teamOrg,
 								packagesById,
+								packages,
 								orgSlug,
 								localReads: payload?.selectedLocalReads ?? null,
+								localReadsUnavailableFor:
+									payload?.selectedLocalReadsUnavailableFor ?? null,
 								rawSigning: payload?.selectedRawSigning ?? null,
+								rawSigningUnavailableFor:
+									payload?.selectedRawSigningUnavailableFor ?? null,
 							})
 						: undefined
 				}
@@ -400,20 +411,20 @@ export function AccountCredentialsRoute({
 				emptyAction={
 					credentials.length === 0 && orgSlug ? (
 						<>
-							<SiteLink
+							<Button
 								href={orgCredentialCreatePath(orgSlug)}
-								css={getPillButtonCss({ size: 'sm' })}
+								variant="primary"
 								data-testid="credentials-empty-add"
 							>
 								Add credential
-							</SiteLink>
-							<SiteLink
+							</Button>
+							<Button
 								href={buildCredentialCreateHref({ orgSlug, kind: 'mcp' })}
-								css={getGhostButtonCss({ size: 'sm' })}
+								variant="secondary"
 								data-testid="credentials-empty-connect-mcp"
 							>
 								Connect a remote MCP server
-							</SiteLink>
+							</Button>
 						</>
 					) : undefined
 				}
@@ -511,11 +522,9 @@ export function AccountCredentialsRoute({
 				columns={[
 					{ key: 'name', label: 'Credential', primary: true },
 					{ key: 'kind', label: 'Kind' },
-					...(teamOrg
-						? [{ key: 'owner', label: 'Owner', drop: 2 as const }]
-						: []),
-					{ key: 'hosts', label: 'Hosts', drop: 1 },
-					{ key: 'package', label: 'Packages', drop: 2 },
+					...(teamOrg ? [{ key: 'owner', label: 'Owner' }] : []),
+					{ key: 'hosts', label: 'Hosts' },
+					{ key: 'package', label: 'Access' },
 					{ key: 'status', label: 'Status' },
 				]}
 				rows={shown.map((credential) => ({
@@ -542,11 +551,7 @@ export function AccountCredentialsRoute({
 						hosts: (
 							<span css={clampedCellCss}>{hostsLabel(credential.hosts)}</span>
 						),
-						package: (
-							<span css={clampedCellCss}>
-								{packageLabel(credential, packagesById)}
-							</span>
-						),
+						package: renderAccessCell(credential, packagesById),
 						status: (
 							<span
 								title={credential.statusMessage ?? undefined}
@@ -574,6 +579,8 @@ export function AccountCredentialsRoute({
 								? renderVaultCredentialDetail({
 										binding: selectedProvider,
 										localReads: payload?.selectedLocalReads ?? null,
+										localReadsUnavailableFor:
+											payload?.selectedLocalReadsUnavailableFor ?? null,
 										packageName:
 											packagesById.get(selectedProvider.packageId)?.kodyId ??
 											'a package',
@@ -584,7 +591,7 @@ export function AccountCredentialsRoute({
 						countLabel={`${shownProviders.length} connected`}
 						columns={[
 							{ key: 'provider', label: 'Secret provider', primary: true },
-							{ key: 'package', label: 'Unlocked by', drop: 1 },
+							{ key: 'package', label: 'Unlocked by' },
 						]}
 						rows={shownProviders.map((binding) => ({
 							id: binding.id,
