@@ -46,10 +46,36 @@ export function readOAuthAuthorizeSelectedOrgSlug(value: unknown) {
 	return slug.length > 0 ? slug : null
 }
 
-export function oauthAuthorizeGrantHeading(selectedOrgSlug: string | null) {
+export function oauthAuthorizeGrantHeading(
+	selectedOrgSlug: string | null,
+	packageName?: string | null,
+) {
+	const normalizedPackage = packageName?.trim() || null
+	if (normalizedPackage) {
+		return selectedOrgSlug
+			? `This agent only gets access to ${normalizedPackage} in @${selectedOrgSlug}`
+			: `This agent only gets access to ${normalizedPackage}`
+	}
 	if (selectedOrgSlug)
 		return `This agent gets full access in @${selectedOrgSlug}`
 	return 'This agent gets full access'
+}
+
+export function formatPackageMcpToolHints(
+	annotations?: {
+		readOnlyHint?: boolean
+		destructiveHint?: boolean
+		idempotentHint?: boolean
+		openWorldHint?: boolean
+	} | null,
+): Array<string> {
+	if (!annotations) return []
+	const hints: Array<string> = []
+	if (annotations.readOnlyHint === true) hints.push('Read-only')
+	if (annotations.destructiveHint === true) hints.push('Destructive')
+	if (annotations.idempotentHint === true) hints.push('Idempotent')
+	if (annotations.openWorldHint === true) hints.push('External access')
+	return hints
 }
 
 export type OAuthAuthorizeOrgField =

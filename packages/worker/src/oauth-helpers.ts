@@ -52,20 +52,32 @@ const inertHandler = {
  */
 export async function resolveOAuthHelpers<Helpers extends object>(
 	env: Env & { OAUTH_PROVIDER?: Helpers },
-	options: { requestUrl?: string } = {},
+	options: { requestUrl?: string; resource?: string } = {},
 ): Promise<Helpers | OAuthHelpers | undefined> {
 	if (env.OAUTH_PROVIDER) return env.OAUTH_PROVIDER
+	const resource =
+		options.resource ??
+		mcpOAuthResourceUri(
+			getAppBaseUrl({
+				env,
+				...(options.requestUrl ? { requestUrl: options.requestUrl } : {}),
+			}),
+		)
+	return resolveOAuthHelpersForResource(env, resource)
+}
+
+/**
+ * Always constructs `OAuthHelpers` bound to `resource` from `OAUTH_KV`,
+ * bypassing `env.OAUTH_PROVIDER` (which is pinned to `<origin>/mcp` by
+ * `origin-handler`'s wrapper). Returns `undefined` when `OAUTH_KV` is absent.
+ */
+export async function resolveOAuthHelpersForResource(
+	env: Env,
+	resource: string,
+): Promise<OAuthHelpers | undefined> {
 	if (!env.OAUTH_KV) return undefined
 	const { getOAuthApi } =
 		await import('./node_modules/.kody-generated/oauth-provider.mjs')
-	// A request-path caller that mints grants (the device grant on
-	// `/oauth/token`) passes its URL so the audience matches that origin.
-	const resource = mcpOAuthResourceUri(
-		getAppBaseUrl({
-			env,
-			...(options.requestUrl ? { requestUrl: options.requestUrl } : {}),
-		}),
-	)
 	return getOAuthApi<Env>(
 		{
 			...createSharedOAuthProviderOptions(resource),

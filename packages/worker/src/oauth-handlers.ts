@@ -33,12 +33,14 @@ import { getEnv } from '#app/env.ts'
 import type {
 	OAuthAuthorizeConsentOrg,
 	OAuthAuthorizeLoaderData,
+	OAuthAuthorizePackageScope,
 } from '#universal/loader-data.ts'
 import {
 	personalOrgId,
 	personIdFromStored,
 	type OwnerId,
 } from '@kody-internal/shared/owner-person-ids.ts'
+import { personalOrgIdFromUserRow } from '#worker/orgs/personal-org-id.ts'
 import { recordMcpConnectFunnelEvent } from '#worker/identity/onboarding-funnel.ts'
 import { createDb, usersTable } from './db.ts'
 import { upgradePasswordHashIfNeeded } from './password-upgrade.ts'
@@ -54,7 +56,26 @@ import { getPkceValidationError } from '#worker/oauth-pkce.ts'
 import { oauthPaths } from '#universal/oauth-paths.ts'
 import { getAppBaseUrl } from '#worker/app-base-url.ts'
 import { stampAuthorizationResponseIssuer } from '#worker/oauth-authorization-response.ts'
+import {
+	resolveOAuthHelpers,
+	resolveOAuthHelpersForResource,
+} from '#worker/oauth-helpers.ts'
 import { mcpOAuthResourceUri } from '#worker/oauth-provider-options.ts'
+import {
+	isPackageMcpAuthorizeError,
+	resolvePackageMcpAuthorizeTarget,
+	toOAuthAuthorizePackageTools,
+} from '#worker/package-mcp-authorize.ts'
+import {
+	grantMatchesConsentTarget,
+	isPackageScopedGrantProps,
+	packageGrantBindingFields,
+} from '#worker/package-mcp-binding.ts'
+import {
+	parseMcpOAuthResource,
+	parseRequestedMcpOAuthResources,
+	type ParsedMcpOAuthResource,
+} from '#worker/package-mcp-resource.ts'
 import {
 	listUserOAuthGrantsForClient,
 	revokeOAuthGrant,
@@ -99,10 +120,7 @@ import {
 	stripOrgFromResourceUri,
 } from '#universal/org-binding/url.ts'
 import { isOrgAuthorizeError } from '#worker/orgs/authorize-error.ts'
-import {
-	grantBindingFields,
-	grantMatchesConsentOrg,
-} from '#worker/orgs/oauth-grant.ts'
+import { grantBindingFields } from '#worker/orgs/oauth-grant.ts'
 import {
 	readOrgSlugFromForm,
 	resolveAuthorizeOrg,
@@ -151,6 +169,7 @@ async function resolveAuthorizeOrgBinding(input: {
 	authRequest: AuthRequest
 	userId: string
 	formSlug?: string | null
+	preferredScopeSlug?: string | null
 }): Promise<{ org: AuthorizeOrg }> {
 	const urlOrg = await resolveAuthorizeOrg({
 		env: input.env,
@@ -164,6 +183,7 @@ async function resolveAuthorizeOrgBinding(input: {
 		userId: input.userId,
 		formSlug: input.formSlug ?? null,
 		urlOrg,
+		preferredScopeSlug: input.preferredScopeSlug ?? null,
 	})
 	return { org }
 }
@@ -171,9 +191,12 @@ async function resolveAuthorizeOrgBinding(input: {
 async function evaluateSecondAgentGiftAfterAuthorize(
 	env: Env,
 	stableUserId: OwnerId,
+	helpers?: OAuthHelpers,
 ) {
+	const resolvedHelpers = helpers ?? (env as Partial<OAuthEnv>).OAUTH_PROVIDER
+	if (!resolvedHelpers) return
 	const inbound = await loadInboundMcpConnectionState(
-		getOAuthHelpers(env),
+		resolvedHelpers,
 		stableUserId,
 	)
 	const ecosystemCount = countConnectedAgentEcosystems(inbound.agents)
@@ -217,12 +240,40 @@ function standaloneAuthorizeErrorHtmlResponse(message: string, status: number) {
 	)
 }
 
-function getOAuthHelpers(env: Env) {
-	const helpers = (env as OAuthEnv).OAUTH_PROVIDER
+async function getDefaultOAuthHelpers(
+	env: Env,
+	requestUrl?: string,
+): Promise<OAuthHelpers> {
+	const helpers =
+		(env as Partial<OAuthEnv>).OAUTH_PROVIDER ??
+		(await resolveOAuthHelpers<OAuthHelpers>(
+			env,
+			requestUrl ? { requestUrl } : {},
+		))
 	if (!helpers) {
 		throw new Error('OAuth provider helpers are not available.')
 	}
 	return helpers
+}
+
+async function getOAuthHelpersForResource(
+	env: Env,
+	requestUrl: string,
+	parsedResource: ParsedMcpOAuthResource,
+): Promise<OAuthHelpers> {
+	if (parsedResource.kind === 'package') {
+		if (env.OAUTH_KV) {
+			const helpers = await resolveOAuthHelpersForResource(
+				env,
+				parsedResource.canonicalResource,
+			)
+			if (helpers) return helpers
+		}
+		const fallback = (env as Partial<OAuthEnv>).OAUTH_PROVIDER
+		if (fallback) return fallback
+		throw new Error('OAuth provider helpers are not available.')
+	}
+	return getDefaultOAuthHelpers(env, requestUrl)
 }
 
 function getOAuthClientResetVerificationCookie(secret: string) {
@@ -451,29 +502,85 @@ function logAuthorizeClientFailure(input: {
 	})
 }
 
+function buildAdapterParseAuthRequest(
+	request: Request,
+	effectiveUrl: URL,
+	canonicalResource: string | null,
+) {
+	if (!canonicalResource) {
+		return effectiveUrl.href !== request.url
+			? new Request(effectiveUrl, { headers: request.headers })
+			: request
+	}
+	const normalizedUrl = new URL(effectiveUrl.href)
+	normalizedUrl.searchParams.delete('resource')
+	normalizedUrl.searchParams.set('resource', canonicalResource)
+	return new Request(normalizedUrl, { headers: request.headers })
+}
+
+function parseMockAuthRequestResource(
+	resource: string,
+): ParsedMcpOAuthResource | null {
+	try {
+		return parseMcpOAuthResource(resource, new URL(resource).origin)
+	} catch {
+		return null
+	}
+}
+
 async function resolveAuthRequest(
-	helpers: OAuthHelpers,
 	request: Request,
 	env: Env,
 	authorizeUrl: URL | undefined,
 	surface: AuthorizeSurface,
 ): Promise<
-	| { authRequest: AuthRequest; client: ClientInfo }
-	| { error: string; clientFailure?: OAuthAuthorizeClientFailure }
+	| {
+			authRequest: AuthRequest
+			client: ClientInfo
+			helpers: OAuthHelpers
+			parsedResource: ParsedMcpOAuthResource
+	  }
+	| {
+			error: string
+			helpers?: OAuthHelpers
+			clientFailure?: OAuthAuthorizeClientFailure
+	  }
 > {
+	const effectiveUrl = authorizeUrl ?? new URL(request.url)
+	const origin = getAppBaseUrl({
+		env,
+		requestUrl: request.url,
+	})
+	const requestedResources = parseRequestedMcpOAuthResources(
+		effectiveUrl.searchParams.getAll('resource'),
+		origin,
+	)
+	if (!requestedResources.ok) {
+		return { error: requestedResources.error }
+	}
+	const helpers = await getOAuthHelpersForResource(
+		env,
+		request.url,
+		requestedResources.resource,
+	)
 	let clientId: string | undefined
 	try {
 		// The provider parser consumes an HTTP authorize request. Keep this adapter
 		// local: sessions, cookies, OIDC and organization checks retain the real request.
 		const authRequest = await helpers.parseAuthRequest(
-			authorizeUrl && authorizeUrl.href !== request.url
-				? new Request(authorizeUrl, { headers: request.headers })
-				: request,
+			buildAdapterParseAuthRequest(
+				request,
+				effectiveUrl,
+				requestedResources.provided
+					? requestedResources.resource.canonicalResource
+					: null,
+			),
 		)
 		if (!authRequest.clientId || !authRequest.redirectUri) {
 			return {
 				error:
 					'Invalid OAuth request. Client ID and redirect URI are required.',
+				helpers,
 			}
 		}
 		clientId = authRequest.clientId
@@ -493,17 +600,27 @@ async function resolveAuthRequest(
 			return {
 				error: oauthAuthorizeClientFailureMessage(clientFailure),
 				clientFailure,
+				helpers,
 			}
 		}
-		defaultMcpResourceForAuthRequest(authRequest, request, env)
+		let parsedResource: ParsedMcpOAuthResource = requestedResources.resource
+		if (requestedResources.provided) {
+			authRequest.resource = requestedResources.resource.canonicalResource
+		} else if (typeof authRequest.resource === 'string') {
+			const parsedOnOrigin = parseMcpOAuthResource(authRequest.resource, origin)
+			const mockParsed =
+				parsedOnOrigin ?? parseMockAuthRequestResource(authRequest.resource)
+			if (mockParsed) {
+				parsedResource = mockParsed
+			}
+		} else {
+			defaultMcpResourceForAuthRequest(authRequest, request, env)
+		}
 		// RFC 9207: completeAuthorization only adds `iss` when this field is
 		// set. Always use the discovery issuer (`getAppBaseUrl`) so it cannot
 		// drift from `/.well-known/openid-configuration`.
-		authRequest.issuer = getAppBaseUrl({
-			env,
-			requestUrl: request.url,
-		})
-		return { authRequest, client }
+		authRequest.issuer = origin
+		return { authRequest, client, helpers, parsedResource }
 	} catch (error) {
 		if (isMissingClientRegistrationError(error)) {
 			const missingClientId =
@@ -524,6 +641,7 @@ async function resolveAuthRequest(
 			return {
 				error: oauthAuthorizeClientFailureMessage(clientFailure),
 				clientFailure,
+				helpers,
 			}
 		}
 		if (isCimdMetadataResolutionError(error)) {
@@ -542,6 +660,7 @@ async function resolveAuthRequest(
 			return {
 				error: oauthAuthorizeClientFailureMessage(clientFailure),
 				clientFailure,
+				helpers,
 			}
 		}
 		const message =
@@ -550,7 +669,7 @@ async function resolveAuthRequest(
 				: error instanceof Error
 					? error.message
 					: 'Unable to parse OAuth request.'
-		return { error: message }
+		return { error: message, helpers }
 	}
 }
 
@@ -1067,23 +1186,22 @@ export async function loadOAuthAuthorizeData(
 		}
 	}
 	const oidcParams = oidcParamsOrError
-	const helpers = getOAuthHelpers(env)
 	const resolution = await resolveAuthRequest(
-		helpers,
 		request,
 		env,
 		authorizeUrl,
 		'page_load',
 	)
 	if ('error' in resolution) {
-		const { allowClientReset, setCookies } =
-			await resolveAuthorizeInfoResetState(
-				request,
-				env,
-				helpers,
-				resolution.error ?? 'Unable to parse OAuth request.',
-				authorizeUrl,
-			)
+		const { allowClientReset, setCookies } = resolution.helpers
+			? await resolveAuthorizeInfoResetState(
+					request,
+					env,
+					resolution.helpers,
+					resolution.error ?? 'Unable to parse OAuth request.',
+					authorizeUrl,
+				)
+			: { allowClientReset: false, setCookies: [] }
 		return {
 			data: {
 				ok: false,
@@ -1118,7 +1236,7 @@ export async function loadOAuthAuthorizeData(
 		}
 	}
 
-	const { authRequest, client } = resolution
+	const { authRequest, client, parsedResource } = resolution
 	const clearResetVerificationCookie =
 		requestHasOAuthClientResetVerificationCookie(request)
 			? await destroyOAuthClientResetVerificationCookie(request, env)
@@ -1158,6 +1276,14 @@ export async function loadOAuthAuthorizeData(
 	let orgs: Array<OAuthAuthorizeConsentOrg> = []
 	let selectedOrgSlug: string | null = readOrgSlugFromUrl(authorizeUrl.href)
 	let requiredOrgSlug: string | null = null
+	let packageScope: OAuthAuthorizePackageScope | null =
+		parsedResource.kind === 'package'
+			? {
+					packageName: parsedResource.packageName,
+					resource: parsedResource.canonicalResource,
+					tools: null,
+				}
+			: null
 	if (!requireCredentials && authorizeSession.stableUserId) {
 		// Match approve: resolve `?org=` from the authorize URL and resource
 		// before auto-selecting. Fail closed when the client named an
@@ -1196,6 +1322,69 @@ export async function loadOAuthAuthorizeData(
 		)
 		orgs = consent.orgs
 		selectedOrgSlug = consent.selectedOrgSlug
+
+		if (parsedResource.kind === 'package') {
+			const scopeOrg = !resolvedRequested
+				? accessible.find((org) => org.slug === parsedResource.scope)
+				: null
+			const targetOrg: AuthorizeOrg | null = resolvedRequested
+				? resolvedRequested
+				: scopeOrg
+					? { orgId: scopeOrg.id, slug: scopeOrg.slug }
+					: accessible.length === 1 && accessible[0]
+						? { orgId: accessible[0].id, slug: accessible[0].slug }
+						: null
+			if (!targetOrg) {
+				return {
+					data: {
+						ok: false,
+						error:
+							accessible.length === 0
+								? 'This account has no organization to bind this connection to.'
+								: `You do not have access to organization @${parsedResource.scope}, or specify an accessible organization via ?org= for ${parsedResource.packageName}.`,
+						allowClientReset: false,
+					},
+					setCookies: [...clearResetVerificationCookie, sessionSetCookie],
+				}
+			}
+			const userRecord = liveOAuthUserRecord(
+				await createDb(env.APP_DB).findOne(usersTable, {
+					where: { stable_user_id: authorizeSession.stableUserId },
+				}),
+			)
+			try {
+				const target = await resolvePackageMcpAuthorizeTarget({
+					env,
+					baseUrl: getAppBaseUrl({ env, requestUrl: request.url }),
+					personId: personIdFromStored(authorizeSession.stableUserId),
+					username: getValidOAuthUsername(userRecord?.username),
+					personalOrgId: userRecord
+						? personalOrgIdFromUserRow(userRecord)
+						: undefined,
+					org: targetOrg,
+					packageName: parsedResource.packageName,
+				})
+				requiredOrgSlug = targetOrg.slug
+				selectedOrgSlug = targetOrg.slug
+				packageScope = {
+					packageName: target.savedPackage.name,
+					resource: parsedResource.canonicalResource,
+					tools: toOAuthAuthorizePackageTools(target.tools),
+				}
+			} catch (error) {
+				if (isPackageMcpAuthorizeError(error)) {
+					return {
+						data: {
+							ok: false,
+							error: error.message,
+							allowClientReset: false,
+						},
+						setCookies: [...clearResetVerificationCookie, sessionSetCookie],
+					}
+				}
+				throw error
+			}
+		}
 	}
 
 	return {
@@ -1211,6 +1400,7 @@ export async function loadOAuthAuthorizeData(
 			orgs,
 			selectedOrgSlug,
 			requiredOrgSlug,
+			...(packageScope ? { packageScope } : {}),
 		},
 		setCookies: [...clearResetVerificationCookie, sessionSetCookie],
 	}
@@ -1246,6 +1436,7 @@ export async function handleAuthorizeInfo(
 			orgs: data.orgs,
 			selectedOrgSlug: data.selectedOrgSlug,
 			requiredOrgSlug: data.requiredOrgSlug,
+			...(data.packageScope ? { packageScope: data.packageScope } : {}),
 		},
 		{
 			headers: createSetCookieHeaders(setCookies),
@@ -1311,9 +1502,7 @@ export async function tryHandleSilentOidcAuthorize(
 
 	const oidcParamsOrError = parseOidcAuthorizeParams(request)
 	if (isOidcAuthorizeParamsParseError(oidcParamsOrError)) {
-		const helpers = getOAuthHelpers(env)
 		const resolution = await resolveAuthRequest(
-			helpers,
 			request,
 			env,
 			undefined,
@@ -1336,9 +1525,7 @@ export async function tryHandleSilentOidcAuthorize(
 	}
 	const oidcParams = oidcParamsOrError
 
-	const helpers = getOAuthHelpers(env)
 	const resolution = await resolveAuthRequest(
-		helpers,
 		request,
 		env,
 		undefined,
@@ -1351,7 +1538,7 @@ export async function tryHandleSilentOidcAuthorize(
 		)
 	}
 
-	const { authRequest } = resolution
+	const { authRequest, helpers, parsedResource } = resolution
 	const authorizeSession = await resolveAuthorizeSession(request, env)
 	const oidcGate = await evaluateOidcAuthorizeGate({
 		params: oidcParams,
@@ -1488,6 +1675,8 @@ export async function tryHandleSilentOidcAuthorize(
 			request,
 			authRequest,
 			userId: approvedUserId,
+			preferredScopeSlug:
+				parsedResource.kind === 'package' ? parsedResource.scope : null,
 		})
 		authorizeOrg = resolved.org
 	} catch (error) {
@@ -1503,18 +1692,60 @@ export async function tryHandleSilentOidcAuthorize(
 		throw error
 	}
 
+	let packageTarget: Awaited<
+		ReturnType<typeof resolvePackageMcpAuthorizeTarget>
+	> | null = null
+	if (parsedResource.kind === 'package') {
+		try {
+			packageTarget = await resolvePackageMcpAuthorizeTarget({
+				env,
+				baseUrl: getAppBaseUrl({ env, requestUrl: request.url }),
+				personId: approvedUserId,
+				username,
+				personalOrgId: personalOrgIdFromUserRow(userRecord),
+				org: authorizeOrg,
+				packageName: parsedResource.packageName,
+			})
+		} catch (error) {
+			if (isPackageMcpAuthorizeError(error)) {
+				const redirectTo = oidcClientErrorRedirect(
+					authRequest,
+					'access_denied',
+					error.message,
+				)
+				if (redirectTo) return Response.redirect(redirectTo, 302)
+				return respondAuthorizeError(
+					request,
+					error.message,
+					403,
+					'access_denied',
+				)
+			}
+			throw error
+		}
+	}
+
 	const existingGrants = await listUserOAuthGrantsForClient(
 		helpers,
 		approvedUserId,
 		authRequest.clientId,
 	)
+	const consentTarget =
+		parsedResource.kind === 'package' && packageTarget
+			? {
+					kind: 'package' as const,
+					packageId: packageTarget.savedPackage.id,
+					packageName: packageTarget.savedPackage.name,
+					canonicalResource: parsedResource.canonicalResource,
+				}
+			: { kind: 'mcp' as const }
 	const hasMatchingConsent = existingGrants.some(
 		(grant) =>
 			resolvedScopes.every((scope) => grant.scope.includes(scope)) &&
-			grantMatchesConsentOrg({
+			grantMatchesConsentTarget({
 				metadata: grant.metadata,
-				userId: approvedUserId,
 				orgId: authorizeOrg.orgId,
+				target: consentTarget,
 			}),
 	)
 	if (!hasMatchingConsent) {
@@ -1531,10 +1762,19 @@ export async function tryHandleSilentOidcAuthorize(
 			'consent_required',
 		)
 	}
-	const bindingFields = grantBindingFields({
-		orgId: authorizeOrg.orgId,
-		personId: approvedUserId,
-	})
+	const bindingFields =
+		parsedResource.kind === 'package' && packageTarget
+			? packageGrantBindingFields({
+					orgId: authorizeOrg.orgId,
+					personId: approvedUserId,
+					packageId: packageTarget.savedPackage.id,
+					packageName: packageTarget.savedPackage.name,
+					packageResource: parsedResource.canonicalResource,
+				})
+			: grantBindingFields({
+					orgId: authorizeOrg.orgId,
+					personId: approvedUserId,
+				})
 	const { redirectTo: providerRedirectTo } =
 		await helpers.completeAuthorization({
 			request: authRequest,
@@ -1574,6 +1814,10 @@ export async function tryHandleSilentOidcAuthorize(
 		env,
 		email: approvedEmail,
 		ip: requestIp,
+		packageResource:
+			parsedResource.kind === 'package'
+				? parsedResource.canonicalResource
+				: null,
 	})
 	// An approved CIMD client's live document becomes its last known good copy.
 	await rememberCimdLastKnownGood({ env, clientId: authRequest.clientId })
@@ -1594,6 +1838,7 @@ export async function tryHandleSilentOidcAuthorize(
 	await evaluateSecondAgentGiftAfterAuthorize(
 		env,
 		personalOrgId(approvedUserId),
+		helpers,
 	)
 	return Response.redirect(redirectTo, 302)
 }
@@ -1645,6 +1890,17 @@ async function completeGuestAuthorization(input: {
 	nonce: string | undefined
 }): Promise<OAuthDecisionResult> {
 	const { request, env, helpers, authRequest, requestIp } = input
+	const origin = getAppBaseUrl({ env, requestUrl: request.url })
+	if (
+		typeof authRequest.resource === 'string' &&
+		parseMcpOAuthResource(authRequest.resource, origin)?.kind === 'package'
+	) {
+		return decisionError(
+			'Guest "Try it out" access is not available for package-scoped MCP connections. Log in or sign up to continue.',
+			400,
+			'guest_not_allowed',
+		)
+	}
 	const session = await resolveAuthorizeSession(request, env)
 	if (session.email) {
 		return decisionError(
@@ -1776,7 +2032,6 @@ export async function decideOAuthAuthorization({
 	)
 		throw new Error('Invalid authorization URL')
 	const requestIp = getRequestIp(request) ?? undefined
-	const helpers = getOAuthHelpers(env)
 	const oidcParamsOrError = parseOidcAuthorizeParams(
 		request,
 		authorizeUrl.searchParams,
@@ -1822,14 +2077,13 @@ export async function decideOAuthAuthorization({
 		return handleResetClientRequest(
 			request,
 			env,
-			helpers,
+			await getDefaultOAuthHelpers(env, request.url),
 			requestIp,
 			authorizeUrl,
 		)
 	}
 
 	const resolution = await resolveAuthRequest(
-		helpers,
 		request,
 		env,
 		authorizeUrl,
@@ -1845,7 +2099,7 @@ export async function decideOAuthAuthorization({
 		return result
 	}
 
-	const { authRequest } = resolution
+	const { authRequest, helpers, parsedResource } = resolution
 	// Reading the fields off the typed `AuthRequest` (rather than passing the
 	// whole object) makes provider field renames a compile-time error here.
 	const pkceError = getPkceValidationError({
@@ -1874,6 +2128,13 @@ export async function decideOAuthAuthorization({
 	}
 
 	if (decision === 'guest') {
+		if (parsedResource.kind === 'package') {
+			return decisionError(
+				'Guest "Try it out" access is not available for package-scoped MCP connections. Log in or sign up to continue.',
+				400,
+				'guest_not_allowed',
+			)
+		}
 		return completeGuestAuthorization({
 			request,
 			env,
@@ -1920,6 +2181,7 @@ export async function decideOAuthAuthorization({
 	let approvedUsername = ''
 	let approvedDisplayName = ''
 	let approvedUserId = ''
+	let approvedPersonalOrgId: OwnerId | undefined
 	let requiresOrgChoiceReload = false
 	if (hasFormCredentials) {
 		const db = createDb(env.APP_DB)
@@ -2036,6 +2298,7 @@ export async function decideOAuthAuthorization({
 			username,
 		)
 		approvedUserId = personIdFromStored(userRecord.stable_user_id)
+		approvedPersonalOrgId = personalOrgIdFromUserRow(userRecord)
 		// Inline login never saw the org picker (loader had no session). After
 		// email verification, establish a browser session and reload authorize
 		// when the account has several orgs and neither the form, authorize
@@ -2046,12 +2309,16 @@ export async function decideOAuthAuthorization({
 		const formOrgSlug = readOrgSlugFromForm(formData)
 		const urlOrgSlug = readOrgSlugFromUrl(authorizeUrl.href)
 		const resourceOrgSlug =
-			typeof authRequest.resource === 'string'
+			parsedResource.orgSlug ??
+			(typeof authRequest.resource === 'string'
 				? stripOrgFromResourceUri(authRequest.resource).orgSlug
-				: null
+				: null)
 		if (!formOrgSlug && !urlOrgSlug && !resourceOrgSlug) {
 			const accessible = await listOrgsForPerson(env.APP_DB, approvedUserId)
-			requiresOrgChoiceReload = accessible.length > 1
+			const matchedPackageScope =
+				parsedResource.kind === 'package' &&
+				accessible.some((org) => org.slug === parsedResource.scope)
+			requiresOrgChoiceReload = accessible.length > 1 && !matchedPackageScope
 		}
 	} else if (sessionEmail) {
 		const db = createDb(env.APP_DB)
@@ -2096,6 +2363,7 @@ export async function decideOAuthAuthorization({
 			username,
 		)
 		approvedUserId = personIdFromStored(userRecord.stable_user_id)
+		approvedPersonalOrgId = personalOrgIdFromUserRow(userRecord)
 		if (session && approvedEmail !== sessionEmail) {
 			setCookie = await createAuthCookie(
 				{
@@ -2180,6 +2448,8 @@ export async function decideOAuthAuthorization({
 				authRequest,
 				userId,
 				formSlug: readOrgSlugFromForm(formData),
+				preferredScopeSlug:
+					parsedResource.kind === 'package' ? parsedResource.scope : null,
 			})
 			authorizeOrg = resolved.org
 		} catch (error) {
@@ -2207,10 +2477,45 @@ export async function decideOAuthAuthorization({
 			}
 			throw error
 		}
-		const bindingFields = grantBindingFields({
-			orgId: authorizeOrg.orgId,
-			personId: userId,
-		})
+		let packageTarget: Awaited<
+			ReturnType<typeof resolvePackageMcpAuthorizeTarget>
+		> | null = null
+		if (parsedResource.kind === 'package') {
+			try {
+				packageTarget = await resolvePackageMcpAuthorizeTarget({
+					env,
+					baseUrl: getAppBaseUrl({ env, requestUrl: request.url }),
+					personId: personIdFromStored(userId),
+					username: approvedUsername,
+					personalOrgId: approvedPersonalOrgId,
+					org: authorizeOrg,
+					packageName: parsedResource.packageName,
+				})
+			} catch (error) {
+				if (isPackageMcpAuthorizeError(error)) {
+					return decisionError(
+						error.message,
+						403,
+						'access_denied',
+						createSetCookieHeaders([setCookie]),
+					)
+				}
+				throw error
+			}
+		}
+		const bindingFields =
+			parsedResource.kind === 'package' && packageTarget
+				? packageGrantBindingFields({
+						orgId: authorizeOrg.orgId,
+						personId: userId,
+						packageId: packageTarget.savedPackage.id,
+						packageName: packageTarget.savedPackage.name,
+						packageResource: parsedResource.canonicalResource,
+					})
+				: grantBindingFields({
+						orgId: authorizeOrg.orgId,
+						personId: userId,
+					})
 		const { redirectTo: providerRedirectTo } =
 			await helpers.completeAuthorization({
 				request: authRequest,
@@ -2246,6 +2551,10 @@ export async function decideOAuthAuthorization({
 			env,
 			email: approvedEmail,
 			ip: requestIp,
+			packageResource:
+				parsedResource.kind === 'package'
+					? parsedResource.canonicalResource
+					: null,
 		})
 		await rememberCimdLastKnownGood({ env, clientId: authRequest.clientId })
 		deferAuditEvent({
@@ -2265,6 +2574,7 @@ export async function decideOAuthAuthorization({
 		await evaluateSecondAgentGiftAfterAuthorize(
 			env,
 			personalOrgId(personIdFromStored(userId)),
+			helpers,
 		)
 		return decisionResult(
 			{ ok: true, redirectTo },
@@ -2292,7 +2602,11 @@ export async function handleOAuthProtectedApiMe(request: Request, env: Env) {
 	if (!token) {
 		return jsonResponse({ ok: false, error: 'Unauthorized' }, { status: 401 })
 	}
-	const helpers = (env as Partial<OAuthEnv>).OAUTH_PROVIDER
+	const helpers =
+		(env as Partial<OAuthEnv>).OAUTH_PROVIDER ??
+		(await resolveOAuthHelpers<OAuthHelpers>(env, {
+			requestUrl: request.url,
+		}))
 	if (!helpers) {
 		return jsonResponse({ ok: false, error: 'Unauthorized' }, { status: 401 })
 	}
@@ -2303,8 +2617,14 @@ export async function handleOAuthProtectedApiMe(request: Request, env: Env) {
 	const audienceOk =
 		typeof audience === 'string'
 			? audience === expectedAudience
-			: Array.isArray(audience) && audience.includes(expectedAudience)
-	if (!summary || !audienceOk) {
+			: Array.isArray(audience) &&
+				audience.length > 0 &&
+				audience.every((value) => value === expectedAudience)
+	if (
+		!summary ||
+		!audienceOk ||
+		isPackageScopedGrantProps(summary.grant.props)
+	) {
 		return jsonResponse({ ok: false, error: 'Unauthorized' }, { status: 401 })
 	}
 	return jsonResponse({ ok: true, user: summary.grant.props })

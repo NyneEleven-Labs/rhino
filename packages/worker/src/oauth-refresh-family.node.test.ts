@@ -297,3 +297,60 @@ test('refresh family forget wins over an in-flight persist', async () => {
 		await expect(response.json()).resolves.toEqual({ error: 'invalid_grant' })
 	}
 })
+
+test('refresh family rejects replay when requested resource widens away from the bound grant resource', async () => {
+	const packageResource = 'https://heykody.dev/mcp/@alice/pkg-a'
+	const widenedResource = 'https://heykody.dev/mcp'
+	let providerCalls = 0
+	const refresh = async (resource: string) => {
+		const body = new URLSearchParams({
+			grant_type: 'refresh_token',
+			refresh_token: 'user-pkg:grant-pkg:rt1',
+			client_id: 'client-1',
+			resource,
+		})
+		return handleMcpOAuthTokenRequest({
+			request: new Request('https://heykody.dev/oauth/token', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+				body,
+			}),
+			env: kvEnv(),
+			requestedResource: resource,
+			fetchProvider: async () => {
+				providerCalls += 1
+				if (providerCalls === 1) {
+					return jsonResponse({
+						...mintedTokens('user-pkg:grant-pkg', 2),
+						resource: packageResource,
+					})
+				}
+				return new Response(
+					JSON.stringify({
+						error: 'invalid_target',
+						error_description: 'Requested resource mismatch',
+					}),
+					{
+						status: 400,
+						headers: { 'Content-Type': 'application/json' },
+					},
+				)
+			},
+		})
+	}
+
+	const first = await refresh(packageResource)
+	expect(first.response.status).toBe(200)
+
+	const widened = await refresh(widenedResource)
+	expect(widened.response.status).toBe(400)
+	await expect(widened.response.json()).resolves.toEqual({
+		error: 'invalid_target',
+		error_description: 'Requested resource mismatch',
+	})
+	expect(providerCalls).toBe(2)
+
+	const samePackage = await refresh(packageResource)
+	expect(samePackage.response.status).toBe(200)
+	expect(providerCalls).toBe(2)
+})

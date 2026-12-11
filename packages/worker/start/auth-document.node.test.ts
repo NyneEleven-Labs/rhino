@@ -187,3 +187,67 @@ test('signed-out OAuth document offers log in, sign up, and Try it out', async (
 	expect(text).toContain('Try it out')
 	expect(html).not.toContain('data-testid="oauth-authorize-form"')
 })
+
+test('package-scoped OAuth document lists declared tools, non-escalation notice, and hides Try it out', async () => {
+	const signedInHtml = await renderStartPage(
+		createElement(OAuthAuthorizeRoute, {
+			data: {
+				...authorization(true),
+				requiredOrgSlug: 'ada',
+				packageScope: {
+					packageName: '@ada/weather',
+					resource: 'https://heykody.dev/mcp/@ada/weather',
+					tools: [
+						{
+							name: 'get_forecast',
+							title: 'Get Forecast',
+							description: 'Fetch the city forecast',
+							annotations: {
+								readOnlyHint: true,
+								openWorldHint: true,
+							},
+						},
+					],
+				},
+			},
+			session: signedInSession,
+			authProviders: authConfig,
+		}),
+		`${authorizePath}&resource=https%3A%2F%2Fheykody.dev%2Fmcp%2F%40ada%2Fweather`,
+	)
+	const signedInText = signedInHtml.replaceAll('<!-- -->', '')
+	expect(signedInText).toContain('Cursor wants to connect to @ada/weather')
+	expect(signedInText).toContain(
+		'This agent only gets access to @ada/weather in @ada',
+	)
+	expect(signedInText).toContain('does not grant full account access')
+	expect(signedInHtml).toContain('data-testid="oauth-authorize-package-tools"')
+	expect(signedInHtml).toContain('get_forecast')
+	expect(signedInHtml).toContain('Fetch the city forecast')
+	expect(signedInHtml).toContain('Read-only')
+	expect(signedInHtml).toContain('External access')
+
+	const signedOutHtml = await renderStartPage(
+		createElement(OAuthAuthorizeRoute, {
+			data: {
+				...authorization(null),
+				orgs: [],
+				selectedOrgSlug: null,
+				packageScope: {
+					packageName: '@ada/weather',
+					resource: 'https://heykody.dev/mcp/@ada/weather',
+					tools: null,
+				},
+			},
+			session: null,
+			authProviders: authConfig,
+		}),
+		`${authorizePath}&resource=https%3A%2F%2Fheykody.dev%2Fmcp%2F%40ada%2Fweather`,
+	)
+	expect(signedOutHtml).not.toContain(
+		'data-testid="oauth-authorize-try-it-out"',
+	)
+	expect(signedOutHtml).toContain(
+		'data-testid="oauth-authorize-package-signin-required"',
+	)
+})

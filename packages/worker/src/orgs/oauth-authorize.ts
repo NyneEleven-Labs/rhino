@@ -5,8 +5,8 @@ import {
 } from '#universal/org-binding/url.ts'
 import type { AuthRequest } from '@cloudflare/workers-oauth-provider'
 import { getAppBaseUrl } from '#worker/app-base-url.ts'
-import { mcpOAuthResourceUri } from '#worker/oauth-provider-options.ts'
 import { OrgAuthorizeError } from '#worker/orgs/authorize-error.ts'
+import { parseMcpOAuthResource } from '#worker/package-mcp-resource.ts'
 import {
 	getOrgBySlug,
 	listOrgsForPerson,
@@ -27,7 +27,7 @@ export type AuthorizeConsentOrg = {
 
 /**
  * Resolve `?org=` on the authorize URL and OAuth resource, then normalize the
- * resource to the canonical `/mcp` audience.
+ * resource to its canonical `/mcp` or `/mcp/@<scope>/<leaf>` audience.
  * Returns null when neither source names an org.
  */
 export async function resolveAuthorizeOrg(input: {
@@ -37,37 +37,81 @@ export async function resolveAuthorizeOrg(input: {
 	authRequest: AuthRequest
 	userId: string
 }): Promise<AuthorizeOrg | null> {
-	const fromAuthorizeUrl = readOrgSlugFromUrl(
-		input.authorizeUrl?.href ?? input.request.url,
-	)
-	let fromResource: string | null = null
+	const effectiveUrl = input.authorizeUrl ?? new URL(input.request.url)
+	const fromAuthorizeUrl = readOrgSlugFromUrl(effectiveUrl.href)
+	const origin = getAppBaseUrl({
+		env: input.env,
+		requestUrl: input.request.url,
+	})
+	const urlResourceParams = effectiveUrl.searchParams.getAll('resource')
+	let fromUrlResource: string | null = null
+	for (const rawParam of urlResourceParams) {
+		const parsed = parseMcpOAuthResource(rawParam, origin)
+		if (!parsed) {
+			throw new OrgAuthorizeError(
+				'Unsupported or malformed OAuth resource URI.',
+			)
+		}
+		if (
+			fromUrlResource &&
+			parsed.orgSlug &&
+			fromUrlResource !== parsed.orgSlug
+		) {
+			throw new OrgAuthorizeError(
+				'Organization on the OAuth resource parameters do not match.',
+			)
+		}
+		if (parsed.orgSlug) fromUrlResource = parsed.orgSlug
+	}
+
+	let fromAuthRequestResource: string | null = null
 	if (typeof input.authRequest.resource === 'string') {
-		const stripped = stripOrgFromResourceUri(input.authRequest.resource)
-		fromResource = stripped.orgSlug
-		input.authRequest.resource = stripped.canonicalResource
-		const origin = getAppBaseUrl({
-			env: input.env,
-			requestUrl: input.request.url,
-		})
-		const canonical = mcpOAuthResourceUri(origin)
-		try {
-			const resourceUrl = new URL(stripped.canonicalResource)
-			const canonicalUrl = new URL(canonical)
-			// Retired connection profiles used `?profile=`; old client URLs may
-			// still carry it, and it must not change the `/mcp` audience.
-			resourceUrl.searchParams.delete('profile')
-			if (
-				resourceUrl.searchParams.size === 0 &&
-				resourceUrl.origin === canonicalUrl.origin &&
-				resourceUrl.pathname.replace(/\/$/, '') ===
-					canonicalUrl.pathname.replace(/\/$/, '')
-			) {
-				input.authRequest.resource = canonical
+		const parsedOnOrigin = parseMcpOAuthResource(
+			input.authRequest.resource,
+			origin,
+		)
+		if (parsedOnOrigin) {
+			fromAuthRequestResource = parsedOnOrigin.orgSlug
+			input.authRequest.resource = parsedOnOrigin.canonicalResource
+		} else if (urlResourceParams.length > 0) {
+			throw new OrgAuthorizeError(
+				'Unsupported or malformed OAuth resource URI.',
+			)
+		} else {
+			// Unit tests with mock helpers can pass `authRequest.resource` using a
+			// fixed test origin without a URL `resource=` query param; try parsing
+			// against the resource's own origin while falling back cleanly.
+			let fallbackParsed = null
+			try {
+				const ownOrigin = new URL(input.authRequest.resource).origin
+				fallbackParsed = parseMcpOAuthResource(
+					input.authRequest.resource,
+					ownOrigin,
+				)
+			} catch {
+				fallbackParsed = null
 			}
-		} catch {
-			// Leave resource unchanged when it is not a URL we can normalize.
+			if (fallbackParsed) {
+				fromAuthRequestResource = fallbackParsed.orgSlug
+				input.authRequest.resource = fallbackParsed.canonicalResource
+			} else {
+				const stripped = stripOrgFromResourceUri(input.authRequest.resource)
+				fromAuthRequestResource = stripped.orgSlug
+				input.authRequest.resource = stripped.canonicalResource
+			}
 		}
 	}
+
+	if (
+		fromUrlResource &&
+		fromAuthRequestResource &&
+		fromUrlResource !== fromAuthRequestResource
+	) {
+		throw new OrgAuthorizeError(
+			'Organization on the authorize URL and OAuth resource do not match.',
+		)
+	}
+	const fromResource = fromAuthRequestResource ?? fromUrlResource
 
 	if (fromAuthorizeUrl && fromResource && fromAuthorizeUrl !== fromResource) {
 		throw new OrgAuthorizeError(
@@ -108,14 +152,16 @@ export async function resolveAccessibleOrgBySlug(input: {
 }
 
 /**
- * Consent / silent-OIDC org: form slug → `?org=` → sole accessible org.
- * When both form and `?org=`/resource name an org, they must agree.
+ * Consent / silent-OIDC org: form slug → `?org=` → optional package scope slug
+ * → sole accessible org. When both form and `?org=`/resource name an org, they
+ * must agree.
  */
 export async function selectConsentOrg(input: {
 	db: D1Database
 	userId: string
 	formSlug: string | null
 	urlOrg: AuthorizeOrg | null
+	preferredScopeSlug?: string | null
 }): Promise<AuthorizeOrg> {
 	const formSlug = input.formSlug ? normalizeOrgSlug(input.formSlug) : null
 	if (formSlug) {
@@ -133,6 +179,15 @@ export async function selectConsentOrg(input: {
 	}
 	if (input.urlOrg) return input.urlOrg
 	const orgs = await listOrgsForPerson(input.db, input.userId)
+	const preferredSlug = input.preferredScopeSlug
+		? normalizeOrgSlug(input.preferredScopeSlug)
+		: null
+	if (preferredSlug) {
+		const matched = orgs.find((org) => org.slug === preferredSlug)
+		if (matched) {
+			return { orgId: matched.id, slug: matched.slug }
+		}
+	}
 	if (orgs.length === 1) {
 		const sole = orgs[0]
 		if (!sole) {

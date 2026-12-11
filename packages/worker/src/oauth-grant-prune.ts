@@ -6,6 +6,10 @@ import {
 	type OAuthGrantHelpers,
 	type OAuthGrantListItem,
 } from '#worker/oauth-grants.ts'
+import {
+	isPackageScopedGrantMetadata,
+	readPackageResourceFromGrantMetadata,
+} from '#worker/package-mcp-binding.ts'
 
 /**
  * Concurrent MCP hosts that share one OAuth client_id (CIMD surfaces such as
@@ -91,15 +95,30 @@ export async function pruneUserClientOAuthGrants(input: {
 	ip?: string
 	maxGrants?: number
 	keepGrantIds?: ReadonlySet<string>
+	/**
+	 * When set, prune only grants bound to this exact package resource URI;
+	 * when null/omitted, prune only `/mcp` (non-package) grants so package
+	 * connections and `/mcp` never prune each other.
+	 */
+	packageResource?: string | null
 }): Promise<{ revoked: number; excess: number }> {
 	// Best-effort: authorize already minted the new grant. A list/revoke
 	// failure must not turn the success redirect into handleAuthorizeRouteException.
 	try {
-		const grants = await listUserOAuthGrantsForClient(
+		const allClientGrants = await listUserOAuthGrantsForClient(
 			input.helpers,
 			input.userId,
 			input.clientId,
 		)
+		const grants = input.packageResource
+			? allClientGrants.filter(
+					(grant) =>
+						readPackageResourceFromGrantMetadata(grant.metadata) ===
+						input.packageResource,
+				)
+			: allClientGrants.filter(
+					(grant) => !isPackageScopedGrantMetadata(grant.metadata),
+				)
 		const selected = selectOAuthGrantsToPrune({
 			grants,
 			maxGrants: input.maxGrants,
