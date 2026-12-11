@@ -73,6 +73,4 @@ export function createProviderErrorMessage(providerId: string) {
 	return `Secret provider "${providerId}" failed to resolve this ref. Check the bound package and service account, then retry.`
 }
 
-export function createSealedSecretProviderExportDeniedMessage() {
-	return 'Sealed secret-provider exports can only run at the fetch boundary. Ordinary execute and kody:@ imports cannot call them or observe resolved values.'
-}
+export { createSealedSecretProviderExportDeniedMessage } from '#worker/secrets/sealed-secret-provider-export.ts'

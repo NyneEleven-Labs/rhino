@@ -1,28 +1,14 @@
-import { normalizePackageInvocationExportName } from '@kody-internal/shared/public-urls.ts'
-import { createSealedSecretProviderExportDeniedMessage } from './errors.ts'
+import {
+	assertNotSealedSecretProviderExport,
+	createSealedSecretProviderExportDeniedMessage,
+	isSealedSecretProviderExport,
+	sealedSecretProviderExportName,
+} from '#worker/secrets/sealed-secret-provider-export.ts'
 
-/**
- * Well-known export the platform invokes in sealed mode. Provider packages
- * must declare this export; ordinary execute / invoke / kody:@ import of it
- * is rejected so `{ value }` never becomes an RPC or import result.
- */
-export const sealedSecretProviderExportName = './secretProvider'
-
-export function isSealedSecretProviderExport(exportName: string) {
-	try {
-		return (
-			normalizePackageInvocationExportName(exportName) ===
-			sealedSecretProviderExportName
-		)
-	} catch {
-		return false
-	}
-}
-
-export function assertNotSealedSecretProviderExport(exportName: string) {
-	if (isSealedSecretProviderExport(exportName)) {
-		throw new Error(createSealedSecretProviderExportDeniedMessage())
-	}
+export {
+	assertNotSealedSecretProviderExport,
+	isSealedSecretProviderExport,
+	sealedSecretProviderExportName,
 }
 
 export function sealedSecretProviderExportDeniedResponse() {
