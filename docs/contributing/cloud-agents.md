@@ -214,7 +214,8 @@ includes `gh issue comment`, `gh issue close`, `gh issue edit --add-label`, and
 review-thread replies.
 
 On this fork, do not follow the kody-bot write path below. File friction on
-`cameron-nye/rhino` with `gh` as
+`NyneEleven-Labs/rhino` (Rhino app) or `NyneEleven-Labs/rhino-factory` (harness
+or factory) with `gh` as
 [rhino-friction](../../.agents/skills/rhino-friction/SKILL.md) describes, and
 shepherd pull requests with
 [rhino-ship-pr](../../.agents/skills/rhino-ship-pr/SKILL.md). Never post to

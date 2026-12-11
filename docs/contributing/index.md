@@ -46,7 +46,7 @@ style, tests, MCP capabilities, and runtime architecture.
   packages** heading)
 - [Writing blog posts](./blog.md) (category, series, frontmatter schema)
 - [Friction log](./friction-log.md) (when/where/how-to-fix policy; on this fork
-  file issues on `cameron-nye/rhino` with
+  file issues on `NyneEleven-Labs/rhino` or `NyneEleven-Labs/rhino-factory` with
   [rhino-friction](../../.agents/skills/rhino-friction/SKILL.md), see
   [Rhino fork](./rhino.md#friction). Upstream factory:
   [@kody/kody-factory](https://kody.codes/@kody/kody-factory))

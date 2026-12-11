@@ -2,9 +2,10 @@
 
 ## Rhino fork
 
-On `cameron-nye/rhino`, agents file with
+On `NyneEleven-Labs/rhino`, agents file with
 [rhino-friction](../../.agents/skills/rhino-friction/SKILL.md) and
-`gh issue create` (or the GitHub issues API) on this repository. Do not call
+`gh issue create` (or the GitHub issues API) on `NyneEleven-Labs/rhino` (Rhino
+app) or `NyneEleven-Labs/rhino-factory` (harness or factory). Do not call
 `@kentcdodds/friction-log`. Do not open issues on `kody-hq/kody` or any other
 Kent repository. Do not post to Discord. The upstream route below applies on
 `kody-hq/kody`.

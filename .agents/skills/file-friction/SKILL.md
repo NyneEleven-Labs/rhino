@@ -1,10 +1,11 @@
 ---
 name: file-friction
 description: >
-  File durable repo or package papercuts. On cameron-nye/rhino, follow
-  rhino-friction and open GitHub issues on this fork only. The upstream
-  friction-log package applies on kody-hq/kody. Use when a session hits leftover
-  friction outside the ship-pr leftover pass.
+  File durable repo or package papercuts. On NyneEleven-Labs/rhino, follow
+  rhino-friction and open GitHub issues on NyneEleven-Labs/rhino or
+  NyneEleven-Labs/rhino-factory only. The upstream friction-log package applies
+  on kody-hq/kody. Use when a session hits leftover friction outside the ship-pr
+  leftover pass.
 ---
 
 # File friction

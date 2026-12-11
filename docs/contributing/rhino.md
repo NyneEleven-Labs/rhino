@@ -49,16 +49,17 @@ purpose.
 | `.github/automerge/test/eligibility.test.js`                              | `node:test` coverage for the policy, including a fake GitHub client that proves the webhook URL is never logged.                                                                                                                                                                                        |
 | `.oxlintrc.json`                                                          | Node globals for `.github/automerge` and an exception so those tests can import `node:test`.                                                                                                                                                                                                            |
 | `tools/ci/rhino-automerge-workflow.node.test.ts`                          | Pins the default-branch checkout, the empty signal workflow, the deploy and preview dispatch contract, and the linked-issue close.                                                                                                                                                                      |
+| `tools/ci/rhino-skills-targets.node.test.ts`                              | Pins the NyneEleven-Labs skill and doc repo targets, scope routing, refuse-other-repos guard, Kent/Discord bans, single `friction` label policy, and `skills-lock.json` hash check.                                                                                                                     |
 | `AGENTS.md`                                                               | Opening pointer to this page. Stays inside the 23-line `agents-md` budget.                                                                                                                                                                                                                              |
 | `docs/contributing/index.md`                                              | Link to this page from the contributing map, including the fork friction route.                                                                                                                                                                                                                         |
-| `.agents/skills/rhino-friction/SKILL.md`                                  | Additive. Agents file friction on `cameron-nye/rhino` with `gh`, labeled `friction`, `friction-skipped`, or `improvement`.                                                                                                                                                                              |
+| `.agents/skills/rhino-friction/SKILL.md`                                  | Additive. Agents file friction on `NyneEleven-Labs/rhino` (app) or `NyneEleven-Labs/rhino-factory` (harness/factory) with `gh`, labeled `friction` or `improvement`.                                                                                                                                    |
 | `.agents/skills/rhino-ship-pr/SKILL.md`                                   | Additive. Agents follow the auto-merge policy (Bugbot is not a gate) and do not call Kent's ship-pr package or Discord.                                                                                                                                                                                 |
 | `.agents/skills/file-friction/SKILL.md`                                   | Guard sends this fork to rhino-friction. Upstream friction-log steps stay below the guard.                                                                                                                                                                                                              |
 | `.agents/skills/ship-pr/SKILL.md`                                         | Guard sends this fork to rhino-ship-pr. Upstream tick stays below the guard.                                                                                                                                                                                                                            |
 | `skills-lock.json`                                                        | ship-pr folder hash after the Rhino guard.                                                                                                                                                                                                                                                              |
 | `packages/cli/.agents/skills/ship-pr/SKILL.md`                            | Guard so the CLI copy of ship-pr does not post to Kent's Discord or repositories.                                                                                                                                                                                                                       |
 | `packages/cli/AGENTS.md`                                                  | Points CLI work at rhino-ship-pr before the upstream ship-pr skill.                                                                                                                                                                                                                                     |
-| `docs/contributing/friction-log.md`                                       | Guard: this fork files friction on `cameron-nye/rhino` and does not call Kent's package.                                                                                                                                                                                                                |
+| `docs/contributing/friction-log.md`                                       | Guard: this fork files friction on `NyneEleven-Labs/rhino` or `NyneEleven-Labs/rhino-factory` and does not call Kent's package.                                                                                                                                                                         |
 | `docs/contributing/cloud-agents.md`                                       | Guard: do not use the kody-bot GitHub write path from this fork.                                                                                                                                                                                                                                        |
 | `README.md`                                                               | Headline, logo alt text, and the opening product paragraphs. License text stays upstream.                                                                                                                                                                                                               |
 | `packages/worker/start/components/site-header.tsx`                        | Header wordmark, in self-hosted Saira Stencil One. Personal-use mode hides marketing nav and points the brand at login or the workspace dashboard.                                                                                                                                                      |
@@ -290,24 +291,25 @@ hosts; see Left as Kody.
 
 ## Friction
 
-Agents in this fork file papercuts as GitHub issues on `cameron-nye/rhino`.
-Follow [rhino-friction](../../.agents/skills/rhino-friction/SKILL.md).
+Agents in this fork file papercuts as GitHub issues on `NyneEleven-Labs/rhino`
+(Rhino app) or `NyneEleven-Labs/rhino-factory` (harness or factory). Follow
+[rhino-friction](../../.agents/skills/rhino-friction/SKILL.md).
 [file-friction](../../.agents/skills/file-friction/SKILL.md) and
 [ship-pr](../../.agents/skills/ship-pr/SKILL.md) stop at a Rhino guard so an
 upstream sync keeps Kent's steps underneath. Ship guidance is
 [rhino-ship-pr](../../.agents/skills/rhino-ship-pr/SKILL.md).
 
-Use `gh issue create` or `POST /repos/cameron-nye/rhino/issues` with the agent's
-own GitHub credentials. Search open `friction` issues first and comment on a
-match. The body states what happened, time lost, how to reproduce, a suggested
-fix, whether a product decision is required, and a short preliminary
-investigation.
+Use `gh issue create` or `POST /repos/<target>/issues` (where `<target>` is
+`NyneEleven-Labs/rhino` or `NyneEleven-Labs/rhino-factory`) with the agent's own
+GitHub credentials. Search open `friction` issues in `<target>` first and
+comment on a match. The body states what happened, time lost, how to reproduce,
+a suggested fix, whether a product decision is required (with a recommendation
+when `yes`), and a short preliminary investigation.
 
-| Label                             | When                                                                                  |
-| --------------------------------- | ------------------------------------------------------------------------------------- |
-| `friction`                        | Durable papercut while working in this fork.                                          |
-| `friction` and `friction-skipped` | The repair needs a product decision from Cameron. The body includes a recommendation. |
-| `improvement`                     | Polish or a code-quality idea. Not a papercut.                                        |
+| Label         | When                                                                                                                 |
+| ------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `friction`    | Durable papercut while working in this fork (friction issues carry only this label, including when Cameron decides). |
+| `improvement` | Polish or a code-quality idea. Not a papercut.                                                                       |
 
 Do not call `@kentcdodds/friction-log`. Do not open issues on `kody-hq/kody` or
 any other Kent repository. Do not post to Discord. If `gh` cannot write, stop.
