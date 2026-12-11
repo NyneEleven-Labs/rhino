@@ -21,6 +21,7 @@ import {
 import { isRecord } from '@kody-internal/shared/is-record.ts'
 import { getAppBaseUrl } from '#worker/app-base-url.ts'
 import { auditDatabaseFromEnv, getRequestIp } from '#worker/audit-log.ts'
+import { reportHandledError } from '#worker/outbound/typed-failure.ts'
 import { buildMcpAuthContextCached } from './mcp-auth-user-context.ts'
 import { evictMcpAuthCache } from '#worker/mcp-auth-cache.ts'
 import {
@@ -39,6 +40,7 @@ import {
 	type McpServerProps,
 } from './mcp/context.ts'
 import type * as StatelessLane from './mcp/stateless-lane.ts'
+import type * as PackageMcpServer from './mcp/package-mcp-server.ts'
 import {
 	classifyMcpProtocolRequest,
 	recordMcpProtocolEvent,
@@ -63,7 +65,15 @@ import {
 	packageMcpResourceUri,
 	type ParsedPackageMcpTarget,
 } from '#worker/package-mcp-resource.ts'
-import { getSavedPackageByName } from '#worker/package-registry/repo.ts'
+import { getSavedPackageById } from '#worker/package-registry/repo.ts'
+import {
+	listPackageMcpTools,
+	type PackageMcpToolManifestEntry,
+} from '#worker/package-registry/manifest.ts'
+import {
+	loadServingPackageManifestBySourceId,
+	type LoadedPackageManifest,
+} from '#worker/package-registry/source.ts'
 import { stampFirstMcpConnected } from '#worker/identity/activation-stamps.ts'
 import { recordInboundMcpConnectionLastUsed } from '#worker/inbound-mcp-connection-last-used.ts'
 import { scheduleKitSubscriberSync } from '#worker/kit/subscriber-sync.ts'
@@ -451,6 +461,78 @@ function jsonRpcMessageNeedsAccountWriteLease(
 	return name !== 'search'
 }
 
+const packageMcpReadOnlyProtocolMethods = new Set([
+	'initialize',
+	'notifications/initialized',
+	'ping',
+	'server/discover',
+	'tools/list',
+])
+
+/**
+ * Write-lease gate classifier for `/mcp/@<scope>/<leaf>`. Only known
+ * read-only protocol methods (`initialize`, `notifications/initialized`,
+ * `ping`, `server/discover`, `tools/list`) and `tools/call` targeting a
+ * currently declared tool with `annotations.readOnlyHint === true` skip the
+ * account write lease (still checking D1 writability). Unclassified requests,
+ * unknown methods, mutating or undeclared `tools/call` requests, and any
+ * batch containing them acquire the account write lease.
+ */
+export function packageMcpParsedBodyNeedsAccountWriteLease(
+	parsedBody: unknown,
+	tools: ReadonlyArray<PackageMcpToolManifestEntry>,
+): boolean {
+	if (parsedBody === undefined) return true
+	let messages: Array<Record<string, unknown>>
+	if (Array.isArray(parsedBody)) {
+		if (
+			parsedBody.length === 0 ||
+			parsedBody.some((entry) => !isRecord(entry))
+		) {
+			return true
+		}
+		messages = parsedBody
+	} else if (isRecord(parsedBody)) {
+		messages = [parsedBody]
+	} else {
+		return true
+	}
+
+	const readOnlyToolNames = new Set(
+		tools
+			.filter((tool) => tool.annotations?.readOnlyHint === true)
+			.map((tool) => tool.name),
+	)
+
+	return messages.some((message) => {
+		const method = message['method']
+		if (typeof method !== 'string') return true
+		if (packageMcpReadOnlyProtocolMethods.has(method)) return false
+		if (method !== 'tools/call') return true
+		const params = isRecord(message['params']) ? message['params'] : null
+		const toolName =
+			typeof params?.['name'] === 'string' ? params['name'] : null
+		return !(toolName !== null && readOnlyToolNames.has(toolName))
+	})
+}
+
+/**
+ * Pure metadata/heartbeat JSON-RPC methods on `/mcp/@<scope>/<leaf>` that may
+ * read from a D1 replica. `tools/call` always stays on D1 primary for
+ * read-your-writes consistency.
+ */
+export function packageMcpParsedBodyReadsOnly(parsedBody: unknown): boolean {
+	const messages = Array.isArray(parsedBody) ? parsedBody : [parsedBody]
+	return (
+		messages.length > 0 &&
+		messages.every((message) => {
+			if (!isRecord(message) || message['id'] === undefined) return false
+			const method = message['method']
+			return typeof method === 'string' && replicaReadMethods.has(method)
+		})
+	)
+}
+
 // The stateless lane pulls in the MCP server SDK; load it on the first MCP
 // request instead of during Worker startup (see startup-budget.md).
 type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown }
@@ -472,6 +554,9 @@ function unsettle<T>(settled: Settled<T>): T {
 const loadStatelessLane: () => Promise<typeof StatelessLane> = isolateMemo(
 	() => import('./mcp/stateless-lane.ts'),
 )
+
+const loadPackageMcpServer: () => Promise<typeof PackageMcpServer> =
+	isolateMemo(() => import('./mcp/package-mcp-server.ts'))
 
 export async function handleMcpRequest({
 	request,
@@ -801,21 +886,24 @@ function mentionsGuestClaimCapability(parsedBody: unknown) {
 }
 
 /**
- * Auth and fail-closed authorization gate for package-scoped MCP endpoints
- * (`/mcp/@<scope>/<leaf>`). Enforces exact package audience, immutable
- * `packageId`/`packageName`/`orgId`/`personId` grant binding, account gates
- * (email verified, not suspended, password_changed_at lockout, not deleting),
- * live org binding, live package identity match at `@<scope>/<leaf>`, and live
- * `package:execute` permission. Returns 501 until Part 3 attaches the MCP
- * JSON-RPC server.
+ * Auth, fail-closed authorization, and isolated MCP Streamable HTTP serving
+ * for package-scoped MCP endpoints (`/mcp/@<scope>/<leaf>`). Enforces exact
+ * package audience, immutable `packageId`/`packageName`/`orgId`/`personId`
+ * grant binding, account gates (email verified, not suspended,
+ * password_changed_at lockout, not deleting), live org binding, live package
+ * resolution by immutable `packageId`, live `package:execute` permission,
+ * serving manifest loading, and account-deletion write-lease gating before
+ * dispatching to the isolated package MCP server.
  */
 export async function handlePackageMcpRequest({
 	request,
 	env,
+	ctx,
 	target,
 }: {
 	request: Request
 	env: Env
+	ctx?: ExecutionContext
 	target: ParsedPackageMcpTarget
 }): Promise<Response> {
 	const url = new URL(request.url)
@@ -949,22 +1037,13 @@ export async function handlePackageMcpRequest({
 		)
 	}
 
-	try {
-		await assertAccountWritableDb(env.APP_DB, personalOrgIdForPerson(mcpUser))
-	} catch (error) {
-		if (error instanceof AccountDeletionInProgressError) {
-			return createAccountDeletingResponse(409)
-		}
-		throw error
-	}
-
-	const livePackage = await getSavedPackageByName(env.APP_DB, {
+	const livePackage = await getSavedPackageById(env.APP_DB, {
 		userId: orgBinding.org.id,
-		name: target.packageName,
+		packageId: packageBinding.packageId,
 	})
 	if (
 		!livePackage ||
-		livePackage.id !== packageBinding.packageId ||
+		livePackage.name !== target.packageName ||
 		livePackage.name !== packageBinding.packageName
 	) {
 		evictMcpAuthCache(token)
@@ -1021,16 +1100,106 @@ export async function handlePackageMcpRequest({
 		)
 	}
 
-	return Response.json(
-		{
-			error: 'not_implemented',
-			error_description: `Package-scoped MCP execution for ${livePackage.name} is not enabled yet.`,
-			package: livePackage.name,
-			resource: expectedResource,
-		},
-		{
-			status: 501,
-			headers: { 'Cache-Control': 'no-store' },
-		},
+	let loadedManifest: LoadedPackageManifest
+	try {
+		loadedManifest = await loadServingPackageManifestBySourceId({
+			env,
+			baseUrl: origin,
+			userId: orgBinding.org.id,
+			sourceId: livePackage.sourceId,
+		})
+	} catch (error) {
+		reportHandledError('package-mcp-manifest-load', error)
+		return Response.json(
+			{
+				error: 'manifest_unavailable',
+				error_description: `Package ${livePackage.name} does not have a published serving manifest.`,
+			},
+			{
+				status: 503,
+				headers: { 'Cache-Control': 'no-store' },
+			},
+		)
+	}
+
+	const tools = listPackageMcpTools(loadedManifest.manifest)
+	const classification = await classifyMcpProtocolRequest(request)
+	const inboundClientId = tokenSummary.grant.clientId?.trim()
+	if (ctx && inboundClientId) {
+		ctx.waitUntil(
+			runOnD1Primary(() =>
+				recordInboundMcpConnectionLastUsed({
+					env,
+					userId: personalOrgId(mcpUser.userId),
+					clientId: inboundClientId,
+				}),
+			).catch((error) => {
+				console.warn('mcp-inbound-connection-last-used-failed', error)
+			}),
+		)
+	}
+
+	const needsWriteLease = packageMcpParsedBodyNeedsAccountWriteLease(
+		classification.parsedBody,
+		tools,
 	)
+
+	try {
+		const servePackageMcp = async () => {
+			if (packageMcpParsedBodyReadsOnly(classification.parsedBody)) {
+				allowReplicaReads(request)
+			}
+			const { handlePackageMcpJsonRpcRequest } = await loadPackageMcpServer()
+			const response = await handlePackageMcpJsonRpcRequest({
+				request,
+				env,
+				ctx,
+				callerContext,
+				savedPackage: livePackage,
+				loadedManifest,
+				tools,
+				...(classification.parsedBody === undefined
+					? {}
+					: { parsedBody: classification.parsedBody }),
+			})
+			return await settleReplicaReadResponse(response)
+		}
+
+		const guestExpiresAt = authContext.context.guestExpiresAt
+		if (
+			guestExpiresAt &&
+			guestPhase(guestExpiresAt) === 'hold' &&
+			needsWriteLease
+		) {
+			const guest = await readGuestAccountByPerson(env.APP_DB, mcpUser.userId)
+			return createGuestErrorResponse(
+				guestErrorPayload({
+					code: 'guest_claim_required',
+					blocked: 'running code and saving changes',
+					claimUrl: guest ? await readGuestClaimUrl(env, origin, guest) : null,
+				}),
+			)
+		}
+
+		if (needsWriteLease) {
+			return await withAccountWriteLease({
+				db: env.APP_DB,
+				stableUserId: personalOrgIdForPerson(mcpUser),
+				holder: `mcp:${request.method} ${url.pathname}`,
+				env,
+				write: servePackageMcp,
+			})
+		}
+
+		await assertAccountWritableDb(env.APP_DB, personalOrgIdForPerson(mcpUser))
+		return await servePackageMcp()
+	} catch (error) {
+		if (error instanceof AccountDeletionInProgressError) {
+			return createAccountDeletingResponse(409)
+		}
+		if (error instanceof AccountWriteLeaseLostError) {
+			return createAccountDeletingResponse(503)
+		}
+		throw error
+	}
 }

@@ -63,6 +63,7 @@ import {
 	expandAsPackageAppAuthority,
 } from '#mcp/secrets/legacy-placeholder-gateway.ts'
 import { reportHandledError } from '#worker/outbound/typed-failure.ts'
+import { McpCallerError } from '#mcp/caller-error.ts'
 export {
 	expandSecretPlaceholders,
 	GatewayCredentialUnavailableError,
@@ -155,6 +156,13 @@ type FetchGatewayProps = {
 		sourceId: string
 		publishedCommit: string | null
 	} | null
+	/**
+	 * When true (isolated package-scoped MCP tool execution), withhold and
+	 * reject all secrets, OAuth integrations, vault providers, sealed tokens,
+	 * and credential clients while keeping outbound-fetch quota and public-host
+	 * SSRF guards active.
+	 */
+	denyAllCredentials?: boolean
 }
 export type { FetchGatewayProps }
 
@@ -389,6 +397,11 @@ async function fetchThroughGateway(
 		const credentialClientToken = input.request.headers.get(
 			credentialClientHeaderName,
 		)
+		if (input.props.denyAllCredentials && credentialClientToken !== null) {
+			throw new McpCallerError(
+				'Credentials and secrets are not available in isolated package-scoped MCP tool execution.',
+			)
+		}
 		const packageStamp =
 			credentialClientToken === null
 				? null

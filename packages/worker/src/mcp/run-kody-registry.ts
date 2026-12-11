@@ -1378,6 +1378,15 @@ export async function runBundledModuleWithRegistry(
 		 * has the execution-contexts flag; with it off the run stays on cloud.
 		 */
 		resolveExecutionRouting?: (() => Promise<AutomationRouting | null>) | null
+		/**
+		 * Isolated package-scoped MCP tool execution for `/mcp/@<scope>/<leaf>`.
+		 * Enforces strict runtime isolation: no capability registry or ambient
+		 * account capabilities, no outbound `kody.mcp` servers, no secrets, no
+		 * OAuth integrations, no vault providers, no credential clients, no
+		 * dynamic or computed `kody:@` package imports, no workflows/events/email,
+		 * and `packageStorage()` strictly limited to this single `packageId`.
+		 */
+		isolatedPackageMcp?: { packageId: string } | null
 	},
 ): Promise<
 	ExecuteResult & {
@@ -1503,10 +1512,35 @@ export async function runBundledModuleWithRegistry(
 		if (!exposeRunId || !runRecordHandle) return timed
 		return { ...timed, runId: runRecordHandle.id }
 	}
+	const isolatedPackageMcpId =
+		options?.isolatedPackageMcp?.packageId?.trim() || null
+	const effectiveOptions = isolatedPackageMcpId
+		? {
+				...options,
+				skipCapabilityRegistry: true,
+				capabilityRegistry: undefined,
+				additionalTools: undefined,
+				emailTools: undefined,
+				workflowTools: undefined,
+				credentialCallMap: null,
+				executionRouting: null,
+				resolveExecutionRouting: null,
+				packageContext: options?.packageContext
+					? {
+							...options.packageContext,
+							packageId: isolatedPackageMcpId,
+						}
+					: {
+							packageId: isolatedPackageMcpId,
+							kodyId: isolatedPackageMcpId,
+						},
+			}
+		: options
 	const executionRoutingActorId = callerContext.request?.actor?.userId ?? null
-	const resolveExecutionRouting = options?.resolveExecutionRouting ?? null
+	const resolveExecutionRouting =
+		effectiveOptions?.resolveExecutionRouting ?? null
 	const executionRouting =
-		options?.executionRouting ??
+		effectiveOptions?.executionRouting ??
 		(resolveExecutionRouting &&
 		executionRoutingActorId &&
 		(await isExecutionContextsEnabledFor(
@@ -1722,6 +1756,7 @@ export async function runBundledModuleWithRegistry(
 				baseUrl: callerContext.baseUrl,
 				userId: ownerIdFromCaller(callerContext),
 				modules: bundle.modules,
+				...(isolatedPackageMcpId ? { denyDynamicPackageImports: true } : {}),
 			})
 		// After every build cache and dynamic-import hydration, so a takedown
 		// reaches warm exports, jobs, and execute within the denylist TTL.
@@ -1749,11 +1784,13 @@ export async function runBundledModuleWithRegistry(
 		}
 		await reportExecutePhaseProgress(reportProgress, 'provider-assembly')
 		const providerAssemblyStartedAtMs = Date.now()
-		const grantedPackageStorageIds = collectPackageStorageGrantIds({
-			packageContext: options?.packageContext ?? null,
-			dependencies: bundle.dependencies ?? [],
-			dynamicDependencyPackageIds,
-		})
+		const grantedPackageStorageIds = isolatedPackageMcpId
+			? new Set([isolatedPackageMcpId])
+			: collectPackageStorageGrantIds({
+					packageContext: effectiveOptions?.packageContext ?? null,
+					dependencies: bundle.dependencies ?? [],
+					dynamicDependencyPackageIds,
+				})
 		const packageApps = await resolvePackageAppRunLocations({
 			env,
 			baseUrl: callerContext.baseUrl,
@@ -1768,49 +1805,56 @@ export async function runBundledModuleWithRegistry(
 		// package id and dynamic-import dependencies. Throws are buffered
 		// until finalize with the host run outcome so caught throws become
 		// `caught` (alert math counts `error` only).
-		staticCallMeterTools = createPackageStaticCallMeterTools({
-			env,
-			userId: ownerIdFromCaller(callerContext) || null,
-			request: callerContext.request,
-			grantedPackageIds: new Set(
-				(bundle.dependencies ?? [])
-					.map((dependency) => dependency.packageId)
-					.filter((packageId): packageId is string => Boolean(packageId)),
-			),
-		})
-		const packageEventTools = callerContext.user?.userId
-			? createLazyRunPackageEventTools({
+		staticCallMeterTools = isolatedPackageMcpId
+			? undefined
+			: createPackageStaticCallMeterTools({
 					env,
-					baseUrl: callerContext.baseUrl,
-					callerContext,
-					runPackageContext: options?.packageContext ?? null,
-					loadedPackageIds: grantedPackageStorageIds,
-					knownPackages: (bundle.dependencies ?? []).flatMap((dependency) =>
-						dependency.packageId
-							? [
-									{
-										packageId: dependency.packageId,
-										kodyId: dependency.kodyId,
-										sourceId: dependency.sourceId,
-									},
-								]
-							: [],
+					userId: ownerIdFromCaller(callerContext) || null,
+					request: callerContext.request,
+					grantedPackageIds: new Set(
+						(bundle.dependencies ?? [])
+							.map((dependency) => dependency.packageId)
+							.filter((packageId): packageId is string => Boolean(packageId)),
 					),
-					parentRunRecord:
-						options?.runRecord ?? runRecordHandle?.context ?? null,
-					packageInvokeDepth: options?.packageInvokeDepth ?? 0,
-					waitUntil: options?.waitUntil,
 				})
-			: undefined
-		const callMap = options?.credentialCallMap ?? null
+		const packageEventTools =
+			!isolatedPackageMcpId && callerContext.user?.userId
+				? createLazyRunPackageEventTools({
+						env,
+						baseUrl: callerContext.baseUrl,
+						callerContext,
+						runPackageContext: effectiveOptions?.packageContext ?? null,
+						loadedPackageIds: grantedPackageStorageIds,
+						knownPackages: (bundle.dependencies ?? []).flatMap((dependency) =>
+							dependency.packageId
+								? [
+										{
+											packageId: dependency.packageId,
+											kodyId: dependency.kodyId,
+											sourceId: dependency.sourceId,
+										},
+									]
+								: [],
+						),
+						parentRunRecord:
+							effectiveOptions?.runRecord ?? runRecordHandle?.context ?? null,
+						packageInvokeDepth: effectiveOptions?.packageInvokeDepth ?? 0,
+						waitUntil: effectiveOptions?.waitUntil,
+					})
+				: undefined
+		const callMap = isolatedPackageMcpId
+			? null
+			: (effectiveOptions?.credentialCallMap ?? null)
 		let pinnedCallMap = callMap?.map ?? null
-		const credentialEntryPackageIds = credentialNeedsEntryPackageIds({
-			packageContext: options?.packageContext ?? null,
-			computedImportCalleePackageId:
-				options?.computedImportCalleePackageId ?? null,
-			dependencies: bundle.dependencies ?? [],
-			dynamicDependencyPackageIds,
-		})
+		const credentialEntryPackageIds = isolatedPackageMcpId
+			? []
+			: credentialNeedsEntryPackageIds({
+					packageContext: effectiveOptions?.packageContext ?? null,
+					computedImportCalleePackageId:
+						effectiveOptions?.computedImportCalleePackageId ?? null,
+					dependencies: bundle.dependencies ?? [],
+					dynamicDependencyPackageIds,
+				})
 		if (callMap && !callMap.checked) {
 			const { warnings, map } = await validateCredentialCallMap({
 				env,
@@ -1823,17 +1867,24 @@ export async function runBundledModuleWithRegistry(
 			if (warnings.length > 0) callMap.onWarnings?.(warnings)
 			pinnedCallMap = map
 		}
-		const credentialClientBinding = newRunCredentialClientBinding()
-		const credentialClientTools = createRunCredentialClientToolOptions({
-			env,
-			callerContext,
-			binding: credentialClientBinding,
-			runPackageId: options?.packageContext?.packageId ?? null,
-			entryPackageIds: credentialEntryPackageIds,
-			callMap: pinnedCallMap,
-			waitUntil: options?.waitUntil,
-		})
-		const packageSecretRefKey = createPackageSecretRefKey()
+		const credentialClientBinding = isolatedPackageMcpId
+			? null
+			: newRunCredentialClientBinding()
+		const credentialClientTools =
+			isolatedPackageMcpId || !credentialClientBinding
+				? undefined
+				: createRunCredentialClientToolOptions({
+						env,
+						callerContext,
+						binding: credentialClientBinding,
+						runPackageId: effectiveOptions?.packageContext?.packageId ?? null,
+						entryPackageIds: credentialEntryPackageIds,
+						callMap: pinnedCallMap,
+						waitUntil: effectiveOptions?.waitUntil,
+					})
+		const packageSecretRefKey = isolatedPackageMcpId
+			? null
+			: createPackageSecretRefKey()
 		const executor = createExecuteExecutor({
 			env,
 			exports: options?.executorExports ?? workerExports,
@@ -1841,7 +1892,9 @@ export async function runBundledModuleWithRegistry(
 			signal: options?.signal,
 			gatewayProps: {
 				baseUrl: callerContext.baseUrl,
-				legacyCredentialPicks: credentialCallMapToJson(pinnedCallMap),
+				legacyCredentialPicks: isolatedPackageMcpId
+					? null
+					: credentialCallMapToJson(pinnedCallMap),
 				userId: ownerIdFromCaller(callerContext) || null,
 				email: entitlementEmailForOwner(
 					callerContext,
@@ -1853,38 +1906,42 @@ export async function runBundledModuleWithRegistry(
 					appId: normalizedStorageContext?.appId ?? null,
 					// Run package id for the nested personal-secret rule (GHSA-5fv3).
 					packageId:
-						options?.packageContext?.packageId ??
+						isolatedPackageMcpId ??
+						effectiveOptions?.packageContext?.packageId ??
 						normalizedStorageContext?.packageId ??
 						null,
 					storageId: normalizedStorageContext?.storageId ?? null,
 				},
-				grantedSecretAuthorityPackageIds: [...grantedPackageStorageIds],
+				grantedSecretAuthorityPackageIds: isolatedPackageMcpId
+					? []
+					: [...grantedPackageStorageIds],
 				packageSecretRefKey,
 				executionId: crypto.randomUUID(),
 				credentialClientBinding: credentialClientTools
 					? credentialClientBinding
 					: null,
+				...(isolatedPackageMcpId ? { denyAllCredentials: true } : {}),
 			},
 			modules: hydratedModules,
 			// Package-context runs are saved-package code; do not count their fetch hosts.
-			rawFetchHostSink: options?.packageContext
+			rawFetchHostSink: effectiveOptions?.packageContext
 				? undefined
-				: options?.rawFetchHostSink,
+				: effectiveOptions?.rawFetchHostSink,
 			recordExecuteUsage:
-				options?.skipExecuteUsage === true
+				effectiveOptions?.skipExecuteUsage === true
 					? false
 					: shouldRecordExecuteUsageForRun({
-							surface: observedRunSurface(options),
-							hasPackageContext: Boolean(options?.packageContext),
+							surface: observedRunSurface(effectiveOptions),
+							hasPackageContext: Boolean(effectiveOptions?.packageContext),
 						}),
 			surface: resolveDynamicWorkerDaySurface({
-				surface: options?.runRecord?.surface,
-				handleSurface: options?.runRecordHandle?.context.surface,
-				runSurface: options?.runSurface,
-				hasPackageContext: Boolean(options?.packageContext),
+				surface: effectiveOptions?.runRecord?.surface,
+				handleSurface: effectiveOptions?.runRecordHandle?.context.surface,
+				runSurface: effectiveOptions?.runSurface,
+				hasPackageContext: Boolean(effectiveOptions?.packageContext),
 			}),
-			packageId: options?.packageContext?.packageId ?? null,
-			executeShape: options?.executeShape,
+			packageId: effectiveOptions?.packageContext?.packageId ?? null,
+			executeShape: effectiveOptions?.executeShape,
 			onWorkerId: runRecordHandle
 				? (workerId) => {
 						runRecordHandle.context = {
@@ -1899,35 +1956,43 @@ export async function runBundledModuleWithRegistry(
 			claimWorkerDay: options?.claimWorkerDay,
 			waitUntil: options?.waitUntil,
 		})
-		const workflowTools =
-			options?.workflowTools ??
-			createWorkflowTools({
-				env,
-				callerContext,
-				packageContext: options?.packageContext ?? null,
-			})
-		const computedPackageImportTools =
-			options?.computedPackageImportTools ??
-			(callerContext.user?.userId
-				? createComputedPackageImportTools({
-						env,
-						baseUrl: callerContext.baseUrl,
-						callerContext,
-						packageContext: options?.packageContext ?? null,
-						packageInvokeDepth: options?.packageInvokeDepth,
-						emailTools: options?.emailTools,
-						workflowTools,
-						additionalTools: options?.additionalTools,
-						skipCapabilityRegistry: options?.skipCapabilityRegistry,
-						capabilityRegistry: options?.capabilityRegistry,
-						waitUntil: options?.waitUntil,
-						signal: options?.signal,
-						executorTimeoutMs: options?.executorTimeoutMs,
-						computedImportDepth: options?.computedImportDepth ?? 0,
-						conversationId: options?.conversationId ?? null,
-						credentialCallMap: pinnedCallMap,
-					})
-				: undefined)
+		const workflowTools = isolatedPackageMcpId
+			? undefined
+			: (effectiveOptions?.workflowTools ??
+				createWorkflowTools({
+					env,
+					callerContext,
+					packageContext: effectiveOptions?.packageContext ?? null,
+				}))
+		const computedPackageImportTools = isolatedPackageMcpId
+			? {
+					callDefault: async ({ specifier }: { specifier: string }) => {
+						throw new McpCallerError(
+							`Computed kody:@ import "${specifier}" is not allowed during isolated package-scoped MCP tool execution.`,
+						)
+					},
+				}
+			: (effectiveOptions?.computedPackageImportTools ??
+				(callerContext.user?.userId
+					? createComputedPackageImportTools({
+							env,
+							baseUrl: callerContext.baseUrl,
+							callerContext,
+							packageContext: effectiveOptions?.packageContext ?? null,
+							packageInvokeDepth: effectiveOptions?.packageInvokeDepth,
+							emailTools: effectiveOptions?.emailTools,
+							workflowTools,
+							additionalTools: effectiveOptions?.additionalTools,
+							skipCapabilityRegistry: effectiveOptions?.skipCapabilityRegistry,
+							capabilityRegistry: effectiveOptions?.capabilityRegistry,
+							waitUntil: effectiveOptions?.waitUntil,
+							signal: effectiveOptions?.signal,
+							executorTimeoutMs: effectiveOptions?.executorTimeoutMs,
+							computedImportDepth: effectiveOptions?.computedImportDepth ?? 0,
+							conversationId: effectiveOptions?.conversationId ?? null,
+							credentialCallMap: pinnedCallMap,
+						})
+					: undefined))
 		// Register the package_storage_* tools whenever the run has a user, even
 		// with an empty grant set: an unauthorized packageStorage() call then
 		// fails with the structured provenance message instead of a bare
@@ -1935,34 +2000,40 @@ export async function runBundledModuleWithRegistry(
 		const packageStorageTools = callerContext.user?.userId
 			? {
 					grantedPackageIds: grantedPackageStorageIds,
-					runPackageId: options?.packageContext?.packageId ?? null,
+					runPackageId:
+						isolatedPackageMcpId ??
+						effectiveOptions?.packageContext?.packageId ??
+						null,
 				}
 			: undefined
-		const packageSecretTools = callerContext.user?.userId
-			? createPackageSecretTools({
-					packageSecretRefKey,
-					env,
-					callerContext,
-					runPackageId: options?.packageContext?.packageId ?? null,
-					grantedPackageIds: grantedPackageStorageIds,
-				})
-			: undefined
+		const packageSecretTools =
+			!isolatedPackageMcpId && callerContext.user?.userId && packageSecretRefKey
+				? createPackageSecretTools({
+						packageSecretRefKey,
+						env,
+						callerContext,
+						runPackageId: effectiveOptions?.packageContext?.packageId ?? null,
+						grantedPackageIds: grantedPackageStorageIds,
+					})
+				: undefined
 		const provider = await buildKodyProvider(env, callerContext, {
 			trackSecretInputValue: (value) => {
 				secretRedactor.track(value)
 			},
-			additionalTools: options?.additionalTools,
+			additionalTools: effectiveOptions?.additionalTools,
 			packageStorageTools,
 			packageSecretTools,
 			credentialClientTools,
-			emailTools: options?.emailTools,
+			emailTools: effectiveOptions?.emailTools,
 			workflowTools,
 			packageEventTools,
-			skipCapabilityRegistry: options?.skipCapabilityRegistry,
-			capabilityRegistry: options?.capabilityRegistry,
+			skipCapabilityRegistry: effectiveOptions?.skipCapabilityRegistry,
+			capabilityRegistry: effectiveOptions?.capabilityRegistry,
 			reportProgress,
 			waitUntil: options?.waitUntil,
-			...(credentialClientTools ? { credentialClientBinding } : {}),
+			...(credentialClientTools && credentialClientBinding
+				? { credentialClientBinding }
+				: {}),
 		})
 		runServerTiming.push({
 			name: 'provider-assembly',
@@ -1976,7 +2047,7 @@ export async function runBundledModuleWithRegistry(
 			packageStorageTools,
 			packageSecretTools,
 			credentialClientTools,
-			emailTools: options?.emailTools,
+			emailTools: effectiveOptions?.emailTools,
 			workflowTools,
 			packageEventTools,
 			computedPackageImportTools,
@@ -2106,7 +2177,7 @@ ${runtimeHelperRuntimePropertySource}
 					operation: () =>
 						executor.execute(wrapped, providers, {
 							params,
-							packageContext: options?.packageContext ?? null,
+							packageContext: effectiveOptions?.packageContext ?? null,
 							packageApps,
 						}),
 					retryableResultError: (executeResult) => executeResult.error ?? null,

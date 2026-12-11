@@ -1248,22 +1248,29 @@ test('strict non-escalation rejects package tokens on /mcp, Open API, /api/me, a
 			'invalid_token',
 		)
 
-		// 6. Package-A token succeeds (501) while pkg-a-id is live, then 401s when pkg-a is
+		// 6. Package-A token succeeds (200 tools/list) while pkg-a-id is live, then 401s when pkg-a is
 		// deleted & recreated with a different packageId.
-		const ok501 = await handlePackageMcpRequest({
+		const okList = await handlePackageMcpRequest({
 			request: new Request(`${appOrigin}/mcp/@alice/pkg-a`, {
 				method: 'POST',
-				headers: { Authorization: `Bearer ${pkgAToken}` },
+				headers: {
+					Authorization: `Bearer ${pkgAToken}`,
+					'Content-Type': 'application/json',
+					Accept: 'application/json, text/event-stream',
+				},
+				body: JSON.stringify({
+					jsonrpc: '2.0',
+					id: 1,
+					method: 'tools/list',
+					params: {},
+				}),
 			}),
 			env: h.env,
 			target: pkgATarget,
 		})
-		expect(ok501.status).toBe(501)
-		await expect(ok501.json()).resolves.toMatchObject({
-			error: 'not_implemented',
-			package: '@alice/pkg-a',
-			resource: pkgAResource,
-		})
+		expect(okList.status).toBe(200)
+		const okListBody = await okList.text()
+		expect(okListBody).toContain('"tool_a"')
 
 		h.sqlite.prepare(`DELETE FROM saved_packages WHERE id = 'pkg-a-id'`).run()
 		await h.seedPackage({
@@ -1326,14 +1333,26 @@ test('package-scoped runtime gates enforce email/suspension/password/org/execute
 		return handlePackageMcpRequest({
 			request: new Request(pkgResource, {
 				method: 'POST',
-				headers: { Authorization: `Bearer ${token}` },
+				headers: {
+					Authorization: `Bearer ${token}`,
+					'Content-Type': 'application/json',
+					Accept: 'application/json, text/event-stream',
+				},
+				body: JSON.stringify({
+					jsonrpc: '2.0',
+					id: 1,
+					method: 'tools/list',
+					params: {},
+				}),
 			}),
 			env: h.env,
 			target,
 		})
 	}
 
-	expect((await callPkg()).status).toBe(501)
+	const okRes = await callPkg()
+	expect(okRes.status).toBe(200)
+	expect(await okRes.text()).toContain('"tool_g"')
 
 	// Unverified email -> 403.
 	h.sqlite
