@@ -1,21 +1,23 @@
 ---
 name: rhino-ship-pr
 description: >
-  Shepherd a cameron-nye/rhino pull request until Validate is green and the
+  Shepherd a NyneEleven-Labs/rhino pull request until Validate is green and the
   factory reviewer has passed the head SHA, then let automerge enable native
-  auto-merge on it. Bugbot is not a gate. File leftover friction on this fork.
-  Use when a pull request in this fork needs to be finished. Never call Kent's
-  ship-pr package or post to Discord.
+  auto-merge on it. Bugbot is not a gate. Route leftover friction through
+  rhino-friction to NyneEleven-Labs/rhino (app) or NyneEleven-Labs/rhino-factory
+  (harness/factory). Use when a pull request in this fork needs to be finished.
+  Never call Kent's ship-pr package or post to Discord.
 ---
 
 # Ship a Rhino pull request
 
-This checkout is `cameron-nye/rhino`. Do not run `kody:@kentcdodds/ship-pr/tick`
-or any other `@kentcdodds/ship-pr`, `@kentcdodds/friction-log`, or
-`@kentcdodds/discord` export. Do not post to Discord. The auto-merge workflow
-sends the pull request notices. Do not open issues or comments on Kent's
-repositories. Leftover papercuts go through
-[rhino-friction](../rhino-friction/SKILL.md).
+This checkout is `NyneEleven-Labs/rhino`. Do not run
+`kody:@kentcdodds/ship-pr/tick` or any other `@kentcdodds/ship-pr`,
+`@kentcdodds/friction-log`, or `@kentcdodds/discord` export. Do not post to
+Discord. The auto-merge workflow sends the pull request notices. Do not open
+issues or comments on Kent's repositories. Leftover papercuts route through
+[rhino-friction](../rhino-friction/SKILL.md) to `NyneEleven-Labs/rhino` (app) or
+`NyneEleven-Labs/rhino-factory` (harness/factory).
 
 Automerge is `.github/workflows/automerge.yml` on the default branch. The policy
 is `.github/automerge/SPEC.md`. It does not check out the pull request and it

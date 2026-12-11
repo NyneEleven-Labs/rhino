@@ -1,10 +1,10 @@
 ---
 name: ship-pr
 description: >
-  Babysit a pull request to done. On cameron-nye/rhino, follow rhino-ship-pr:
-  Bugbot is not a merge gate, file friction on this fork, and do not call
-  @kentcdodds/ship-pr or Discord. Upstream kody-hq/kody still ticks the ship-pr
-  package. Use when a pull request needs to be shepherded to done.
+  Babysit a pull request to done. On NyneEleven-Labs/rhino, follow
+  rhino-ship-pr: Bugbot is not a merge gate, file friction on this fork, and do
+  not call @kentcdodds/ship-pr or Discord. Upstream kody-hq/kody still ticks the
+  ship-pr package. Use when a pull request needs to be shepherded to done.
 ---
 
 # Ship a pull request
