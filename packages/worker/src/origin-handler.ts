@@ -31,6 +31,7 @@ import {
 	createMcpMissingCredentialResponse,
 	handleMcpRequest,
 	handleOriginProtectedResourceMetadataRequest,
+	handlePackageMcpRequest,
 	hasMcpBearerCredential,
 	isBrowserMcpNavigation,
 	mcpCorsHeadersForRequest,
@@ -38,6 +39,15 @@ import {
 	protectedResourceMetadataPath,
 	withMcpCors,
 } from './mcp-auth.ts'
+import {
+	addOAuthDiscoveryCorsHeaders,
+	dispatchMcpOAuthTokenEndpoint,
+	handlePackageMcpPreAuthRequest,
+} from './package-mcp-http.ts'
+import {
+	parsePackageMcpResourcePath,
+	parsePackageMcpTrailingSlashPath,
+} from '#worker/package-mcp-resource.ts'
 import { handleMcpClientIdMetadataRequest } from './mcp-client/client-id-metadata.ts'
 import { handleCliClientIdMetadataRequest } from './cli-client-metadata.ts'
 import {
@@ -199,7 +209,9 @@ const appHandler = withCors({
 		// fallthrough and other same-origin paths that still hit appHandler.
 		if (
 			url.pathname === mcpResourcePath ||
-			url.pathname === `${mcpResourcePath}/`
+			url.pathname === `${mcpResourcePath}/` ||
+			parsePackageMcpResourcePath(url.pathname) !== null ||
+			parsePackageMcpTrailingSlashPath(url.pathname) !== null
 		) {
 			return mcpCorsHeadersForRequest(request)
 		}
@@ -545,32 +557,6 @@ function getOriginOAuthProvider(resource: string) {
 	})
 	oauthProvidersByResource.set(resource, provider)
 	return provider
-}
-
-/**
- * Aligns with @cloudflare/workers-oauth-provider's addCorsHeaders for well-known routes.
- * (See OAuthProviderImpl.fetch in that package.)
- */
-function addOAuthDiscoveryCorsHeaders(
-	response: Response,
-	request: Request,
-): Response {
-	const origin = request.headers.get('Origin')
-	if (!origin) {
-		return response
-	}
-	const headers = new Headers(response.headers)
-	headers.set('Access-Control-Allow-Origin', origin)
-	const vary = headers.get('Vary')
-	headers.set('Vary', vary ? `${vary}, Origin` : 'Origin')
-	headers.set('Access-Control-Allow-Methods', '*')
-	headers.set('Access-Control-Allow-Headers', 'Authorization, *')
-	headers.set('Access-Control-Max-Age', '86400')
-	return new Response(response.body, {
-		status: response.status,
-		statusText: response.statusText,
-		headers,
-	})
 }
 
 function isMcpResourceOwnedPath(pathname: string) {
@@ -1096,12 +1082,25 @@ async function handleOriginAppFetch(
 	if (insecureRedirect) return insecureRedirect
 
 	// The provider only knows the `/mcp` resource, so the origin's own PRM (a
-	// different resource identifier, not an alias) is answered here.
+	// different resource identifier, not an alias) and package-scoped PRMs are
+	// answered here without touching D1 or KV.
 	if (url.pathname === protectedResourceMetadataPath) {
 		return addOAuthDiscoveryCorsHeaders(
 			handleOriginProtectedResourceMetadataRequest(request, appOrigin),
 			request,
 		)
+	}
+	if (
+		url.pathname.startsWith(
+			`${protectedResourceMetadataPath}${mcpResourcePath}/`,
+		)
+	) {
+		const packagePrmResponse = handlePackageMcpPreAuthRequest({
+			request,
+			appOrigin,
+			url,
+		})
+		if (packagePrmResponse) return packagePrmResponse
 	}
 
 	const meHandleRedirect = await handleMeHandleRedirect(request, env, url)
@@ -1141,6 +1140,14 @@ async function handleOriginAppFetch(
 			)
 		}
 	}
+
+	const packagePreAuth = handlePackageMcpPreAuthRequest({
+		request,
+		appOrigin,
+		url,
+	})
+	if (packagePreAuth) return packagePreAuth
+	const packageMcpTarget = parsePackageMcpResourcePath(url.pathname)
 
 	let mcpPeek: McpJsonRpcPeek = { kind: 'unknown' }
 	let mcpPeekCloned = false
@@ -1204,20 +1211,39 @@ async function handleOriginAppFetch(
 					grantType,
 				})
 			}
-			const { response, grantType } = await handleMcpOAuthTokenRequest({
+			return await dispatchMcpOAuthTokenEndpoint({
 				request,
 				env,
-				fetchProvider: (providerRequest) =>
+				ctx,
+				appOrigin,
+				defaultFetchProvider: (providerRequest) =>
 					oauthProvider.fetch(providerRequest, env, ctx),
-			})
-			return enrichOAuthTokenResponse(request, response, env, {
-				grantType,
 			})
 		}
 		if (isMcpResourceOwnedPath(url.pathname) && request.method === 'POST') {
 			const peeked = await peekMcpJsonRpcRequestIds(request)
 			mcpPeek = peeked.peek
 			mcpPeekCloned = peeked.cloned
+		}
+		if (packageMcpTarget) {
+			const response = await (() => {
+				installD1ReplicaReads(env)
+				return runWithDeferredWork(
+					(promise) => ctx.waitUntil(promise),
+					() =>
+						runWithRequestContext(request, () => {
+							beginD1ReplicaReads(request, env, 'mcp')
+							return renderWithReplicaReads(request, (attempt) =>
+								handlePackageMcpRequest({
+									request: attempt,
+									env,
+									target: packageMcpTarget,
+								}),
+							)
+						}),
+				)
+			})()
+			return withMcpCors(request, response)
 		}
 		return await oauthProvider.fetch(request, env, ctx)
 	} catch (error) {

@@ -258,3 +258,65 @@ test('native consent rejects explicit authorize-org conflicts independently of t
 	)
 	expect(request.url).toContain('/_serverFn/oauth?org=gus')
 })
+
+test('resolveAuthorizeOrg canonicalizes package-scoped resources, rejects malformed ones, and selectConsentOrg honors preferredScopeSlug', async () => {
+	const db = await createDb()
+	const ada = testStableUserIdFromEmail('ada@example.com')
+	const gus = testStableUserIdFromEmail('gus@example.com')
+	await provisionPersonalOrg(db, {
+		stableUserId: ada,
+		username: 'ada',
+		createdAt: '2026-01-02T00:00:00.000Z',
+	})
+	await provisionPersonalOrg(db, {
+		stableUserId: gus,
+		username: 'gus',
+		createdAt: '2026-01-02T00:00:00.000Z',
+	})
+	await db
+		.prepare(
+			`INSERT INTO org_memberships (user_id, org_id, role, created_at)
+			 VALUES (?, ?, 'member', ?)`,
+		)
+		.bind(ada, gus, '2026-01-02T00:00:00.000Z')
+		.run()
+
+	const pkgAuthRequest = authRequest(
+		'https://kody.codes/mcp/@gus/demo-pkg?org=gus&profile=legacy',
+	)
+	const resolved = await resolveAuthorizeOrg({
+		env: { APP_DB: db } as Env,
+		request: new Request(
+			'https://kody.codes/oauth/authorize?resource=https%3A%2F%2Fkody.codes%2Fmcp%2F%40gus%2Fdemo-pkg%3Forg%3Dgus%26profile%3Dlegacy',
+		),
+		authRequest: pkgAuthRequest,
+		userId: ada,
+	})
+	expect(resolved).toEqual({ orgId: gus, slug: 'gus' })
+	expect(pkgAuthRequest.resource).toBe('https://kody.codes/mcp/@gus/demo-pkg')
+
+	await expect(
+		resolveAuthorizeOrg({
+			env: { APP_DB: db } as Env,
+			request: new Request(
+				'https://kody.codes/oauth/authorize?resource=https%3A%2F%2Fkody.codes%2Fnot-mcp',
+			),
+			authRequest: authRequest('https://kody.codes/not-mcp'),
+			userId: ada,
+		}),
+	).rejects.toSatisfy(
+		(error: unknown) =>
+			isOrgAuthorizeError(error) &&
+			error.message.includes('Unsupported or malformed OAuth resource URI'),
+	)
+
+	expect(
+		await selectConsentOrg({
+			db,
+			userId: ada,
+			formSlug: null,
+			urlOrg: null,
+			preferredScopeSlug: 'gus',
+		}),
+	).toEqual({ orgId: gus, slug: 'gus' })
+})

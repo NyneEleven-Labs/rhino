@@ -72,7 +72,10 @@ export function OAuthAuthorizeSignedOutChoices(props: {
 	disabled: boolean
 	tryingOut: boolean
 	onTryItOut: () => void
+	allowGuest?: boolean
+	packageName?: string | null
 }) {
+	const allowGuest = props.allowGuest !== false
 	return (
 		<section css={choicesCss} data-testid="oauth-authorize-choices">
 			<Button
@@ -93,33 +96,45 @@ export function OAuthAuthorizeSignedOutChoices(props: {
 			>
 				Sign up
 			</Button>
-			<div role="separator" css={dividerCss}>
-				<span>or</span>
-			</div>
-			<div css={tryBoxCss}>
-				<Button
-					type="button"
-					data-testid="oauth-authorize-try-it-out"
-					disabled={props.disabled}
-					onClick={props.onTryItOut}
-					variant="secondary"
-					size="md"
-					css={tryButtonCss}
+			{allowGuest ? (
+				<>
+					<div role="separator" css={dividerCss}>
+						<span>or</span>
+					</div>
+					<div css={tryBoxCss}>
+						<Button
+							type="button"
+							data-testid="oauth-authorize-try-it-out"
+							disabled={props.disabled}
+							onClick={props.onTryItOut}
+							variant="secondary"
+							size="md"
+							css={tryButtonCss}
+						>
+							{props.tryingOut ? 'Setting up...' : 'Try it out'}
+						</Button>
+						<p css={tryLineCss}>
+							No account needed. Full access for 24 hours, then claim it to keep
+							everything.
+						</p>
+					</div>
+					<p css={mutedLineCss}>
+						<span css={inlineIconCss}>{renderIcon('message')}</span>
+						<span>
+							When you're ready to keep it, just tell {props.clientLabel} to
+							claim your account.
+						</span>
+					</p>
+				</>
+			) : (
+				<p
+					css={mutedLineCss}
+					data-testid="oauth-authorize-package-signin-required"
 				>
-					{props.tryingOut ? 'Setting up...' : 'Try it out'}
-				</Button>
-				<p css={tryLineCss}>
-					No account needed. Full access for 24 hours, then claim it to keep
-					everything.
+					Connecting to {props.packageName ?? 'this package'} requires signing
+					in to an account with access to it.
 				</p>
-			</div>
-			<p css={mutedLineCss}>
-				<span css={inlineIconCss}>{renderIcon('message')}</span>
-				<span>
-					When you're ready to keep it, just tell {props.clientLabel} to claim
-					your account.
-				</span>
-			</p>
+			)}
 		</section>
 	)
 }

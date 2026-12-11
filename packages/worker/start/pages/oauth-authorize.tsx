@@ -32,6 +32,7 @@ import {
 } from '#client/public-form-protection.ts'
 import { resolveAuthorizeEmailVerified } from '#client/routes/oauth-authorize-email-verified.ts'
 import {
+	formatPackageMcpToolHints,
 	oauthAuthorizeActionsDisabled,
 	oauthAuthorizeApproveAriaLabel,
 	oauthAuthorizeConsentDecision,
@@ -56,7 +57,10 @@ import {
 	oauthAuthorizeFetchStatusLabel,
 	type OAuthAuthorizeClientFailure,
 } from '#universal/oauth-authorize-client-failure.ts'
-import type { OAuthAuthorizeLoaderData } from '#universal/loader-data.ts'
+import type {
+	OAuthAuthorizeLoaderData,
+	OAuthAuthorizePackageScope,
+} from '#universal/loader-data.ts'
 import { normalizeRedirectTo } from '#universal/safe-redirect.ts'
 import {
 	cardCss,
@@ -243,20 +247,94 @@ function renderOauthAuthorizeGrant(input: {
 	clientLabel: string
 	scopes: ReadonlyArray<string>
 	selectedOrgSlug: string | null
+	packageScope: OAuthAuthorizePackageScope | null
 }) {
+	const { packageScope } = input
 	return (
 		<section data-testid="oauth-authorize-grant" css={cardCss}>
 			<h2 css={sectionTitleCss}>
-				{oauthAuthorizeGrantHeading(input.selectedOrgSlug)}
+				{oauthAuthorizeGrantHeading(
+					input.selectedOrgSlug,
+					packageScope?.packageName ?? null,
+				)}
 			</h2>
-			<p css={descriptionCss}>
-				Approving lets {input.clientLabel} use everything in this Kody
-				{input.selectedOrgSlug
-					? ` organization @${input.selectedOrgSlug}`
-					: ' account'}
-				: packages, memories, credentials, email, connected services, and
-				anything else your assistant can do.
-			</p>
+			{packageScope ? (
+				<>
+					<p css={descriptionCss}>
+						Approving gives {input.clientLabel} access only to{' '}
+						<code>{packageScope.packageName}</code>&apos;s declared MCP tools
+						{input.selectedOrgSlug ? ` in @${input.selectedOrgSlug}` : ''}. It
+						does not grant full account access, <code>execute</code>,{' '}
+						<code>api</code>, secrets, or other packages.
+					</p>
+					{packageScope.tools === null ? (
+						<p css={descriptionCss}>
+							Sign in to review the declared MCP tools for{' '}
+							<code>{packageScope.packageName}</code>.
+						</p>
+					) : (
+						<ul
+							data-testid="oauth-authorize-package-tools"
+							css={{
+								...listCss,
+								display: 'grid',
+								gap: spacing.xs,
+								margin: 0,
+								padding: 0,
+								listStyle: 'none',
+							}}
+						>
+							{packageScope.tools.map((tool) => {
+								const hints = formatPackageMcpToolHints(tool.annotations)
+								return (
+									<li
+										key={tool.name}
+										css={{
+											padding: spacing.sm,
+											borderRadius: radius.md,
+											border: `1px solid ${colors.border}`,
+											backgroundColor: colors.surface,
+											display: 'grid',
+											gap: spacing.xs,
+										}}
+									>
+										<div
+											css={{
+												display: 'flex',
+												flexWrap: 'wrap',
+												alignItems: 'baseline',
+												gap: spacing.xs,
+											}}
+										>
+											<code css={codeCss}>{tool.name}</code>
+											{tool.title && tool.title !== tool.name ? (
+												<span>{tool.title}</span>
+											) : null}
+											{hints.map((hint) => (
+												<span key={hint} css={packageToolHintCss}>
+													{hint}
+												</span>
+											))}
+										</div>
+										{tool.description ? (
+											<p css={descriptionCss}>{tool.description}</p>
+										) : null}
+									</li>
+								)
+							})}
+						</ul>
+					)}
+				</>
+			) : (
+				<p css={descriptionCss}>
+					Approving lets {input.clientLabel} use everything in this Kody
+					{input.selectedOrgSlug
+						? ` organization @${input.selectedOrgSlug}`
+						: ' account'}
+					: packages, memories, credentials, email, connected services, and
+					anything else your assistant can do.
+				</p>
+			)}
 			{input.scopes.length > 0 ? (
 				<details
 					data-testid="oauth-authorize-oidc-scopes"
@@ -783,6 +861,11 @@ export function OAuthAuthorizeRoute({
 			? 'Kody CLI'
 			: (info?.client?.name ?? 'Unknown client')
 	const scopes = info?.scopes ?? []
+	const packageScope = info?.packageScope ?? null
+	const requiredPackageOrgReason =
+		packageScope && requiredOrgSlug
+			? `This package-scoped connection targets ${packageScope.packageName} in @${requiredOrgSlug}.`
+			: null
 	const sessionEmail = session?.email ?? ''
 	const sessionDisplayName = getSessionDisplayName(session)
 	const isSessionReady = true
@@ -812,6 +895,7 @@ export function OAuthAuthorizeRoute({
 		selectedOrgSlug: displayedOrgSlug,
 		signedIn: isLoggedIn,
 		requiredOrgSlug,
+		requiredReason: requiredPackageOrgReason,
 	})
 	const actionsDisabled =
 		orgField.kind === 'missing' ||
@@ -855,7 +939,14 @@ export function OAuthAuthorizeRoute({
 
 	return (
 		<section css={pageCss}>
-			<OAuthAuthorizeConnectionHeader clientLabel={clientLabel} />
+			<OAuthAuthorizeConnectionHeader
+				clientLabel={clientLabel}
+				heading={
+					packageScope
+						? `${clientLabel} wants to connect to ${packageScope.packageName}`
+						: undefined
+				}
+			/>
 			{accessLead && status !== 'ready' ? (
 				<p css={{ ...pageDescriptionCss, textAlign: 'center' }}>{accessLead}</p>
 			) : null}
@@ -864,6 +955,7 @@ export function OAuthAuthorizeRoute({
 						clientLabel,
 						scopes,
 						selectedOrgSlug: displayedOrgSlug,
+						packageScope,
 					})
 				: null}
 			{isLoggedIn ? (
@@ -976,6 +1068,8 @@ export function OAuthAuthorizeRoute({
 					disabled={!formReady || Boolean(submittingDecision)}
 					tryingOut={submittingDecision === 'guest'}
 					onTryItOut={() => void submitDecision('guest')}
+					allowGuest={!packageScope}
+					packageName={packageScope?.packageName ?? null}
 				/>
 			) : null}
 			{showAuthorizeForm ? (
@@ -1011,6 +1105,7 @@ export function OAuthAuthorizeRoute({
 						selectedOrgSlug={displayedOrgSlug}
 						signedIn={isLoggedIn}
 						requiredOrgSlug={requiredOrgSlug}
+						requiredReason={requiredPackageOrgReason}
 						onChange={setPickedOrgSlug}
 					/>
 					<Honeypot />
@@ -1153,6 +1248,14 @@ const codeCss = {
 	fontFamily: typography.fontFamilyMono,
 	fontSize: typography.fontSize.sm,
 	overflowWrap: 'anywhere' as const,
+}
+const packageToolHintCss = {
+	padding: `0 ${spacing.xs}`,
+	borderRadius: radius.sm,
+	border: `1px solid ${colors.border}`,
+	backgroundColor: colors.background,
+	color: colors.textMuted,
+	fontSize: typography.fontSize.xs,
 }
 const commandCss = {
 	margin: 0,

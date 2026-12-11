@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest'
 import {
+	formatPackageMcpToolHints,
 	oauthAuthorizeActionsDisabled,
 	oauthAuthorizeApproveAriaLabel,
 	oauthAuthorizeConsentFormAttrs,
@@ -78,6 +79,21 @@ test('consent org field hides the picker for a sole org and requires a pick when
 	expect(oauthAuthorizeGrantHeading('acme')).toBe(
 		'This agent gets full access in @acme',
 	)
+	expect(oauthAuthorizeGrantHeading(null, '@acme/weather')).toBe(
+		'This agent only gets access to @acme/weather',
+	)
+	expect(oauthAuthorizeGrantHeading('acme', '@acme/weather')).toBe(
+		'This agent only gets access to @acme/weather in @acme',
+	)
+	expect(
+		formatPackageMcpToolHints({
+			readOnlyHint: true,
+			destructiveHint: false,
+			idempotentHint: true,
+			openWorldHint: true,
+		}),
+	).toEqual(['Read-only', 'Idempotent', 'External access'])
+	expect(formatPackageMcpToolHints(null)).toEqual([])
 	expect(
 		oauthAuthorizeOrgField({
 			orgs: [{ slug: 'ada', displayName: 'Ada', role: 'owner' }],

@@ -49,6 +49,7 @@ export type RefreshFamilyAction = { kind: RefreshFamilyActionKind }
 export type RefreshFamilyGrantIds = {
 	currentRefreshTokenHash?: string
 	previousRefreshTokenHash?: string
+	resource?: string
 }
 
 export type RefreshFamilySnapshot = {
@@ -66,6 +67,7 @@ export type RefreshFamilySnapshot = {
 type StoredGrantRecord = {
 	refreshTokenId?: string
 	previousRefreshTokenId?: string
+	resource?: string
 }
 
 type TokenResponseBody = {
@@ -201,6 +203,7 @@ function rememberRefreshFamily(
 			currentRefreshTokenHash: snapshot.currentRefreshTokenHash,
 			previousRefreshTokenHash:
 				presentedHash ?? existing?.grant.previousRefreshTokenHash,
+			resource: snapshot.resource ?? existing?.grant.resource,
 		},
 		replays,
 	})
@@ -296,6 +299,8 @@ export async function handleMcpOAuthTokenRequest(input: {
 	request: Request
 	env: Env
 	fetchProvider: (request: Request) => Promise<Response>
+	requestedResource?: string | null
+	requestedResourceInvalid?: boolean
 }) {
 	const formData = await input.request
 		.clone()
@@ -317,6 +322,8 @@ async function routeMcpOAuthTokenRequest(
 		request: Request
 		env: Env
 		fetchProvider: (request: Request) => Promise<Response>
+		requestedResource?: string | null
+		requestedResourceInvalid?: boolean
 	},
 	formData: FormData | null,
 ) {
@@ -328,6 +335,8 @@ async function routeMcpOAuthTokenRequest(
 			const reuseResponse = await tryRefreshFamilyReuse({
 				env: input.env,
 				formData,
+				requestedResource: input.requestedResource,
+				requestedResourceInvalid: input.requestedResourceInvalid,
 			})
 			if (reuseResponse) {
 				return {
@@ -348,6 +357,8 @@ async function completeMcpOAuthTokenRequest(
 		request: Request
 		env: Env
 		fetchProvider: (request: Request) => Promise<Response>
+		requestedResource?: string | null
+		requestedResourceInvalid?: boolean
 	},
 	formData: FormData | null,
 	grantType: string | null,
@@ -356,6 +367,8 @@ async function completeMcpOAuthTokenRequest(
 		const reuseResponse = await tryRefreshFamilyReuse({
 			env: input.env,
 			formData,
+			requestedResource: input.requestedResource,
+			requestedResourceInvalid: input.requestedResourceInvalid,
 		})
 		if (reuseResponse) {
 			return {
@@ -389,7 +402,39 @@ function readFormString(value: FormDataEntryValue | null | undefined) {
 	return typeof value === 'string' && value.length > 0 ? value : null
 }
 
-async function tryRefreshFamilyReuse(input: { env: Env; formData: FormData }) {
+function resolveRequestedResourceFromForm(
+	formData: FormData,
+): { ok: true; resource: string | null } | { ok: false } {
+	const rawValues = formData
+		.getAll('resource')
+		.filter((value): value is string => typeof value === 'string')
+		.map((value) => value.trim())
+		.filter((value) => value.length > 0)
+	if (rawValues.length === 0) {
+		return { ok: true, resource: null }
+	}
+	const distinct = [...new Set(rawValues)]
+	if (distinct.length > 1) {
+		return { ok: false }
+	}
+	return { ok: true, resource: distinct[0] ?? null }
+}
+
+async function tryRefreshFamilyReuse(input: {
+	env: Env
+	formData: FormData
+	requestedResource?: string | null
+	requestedResourceInvalid?: boolean
+}) {
+	if (input.requestedResourceInvalid) return null
+	let effectiveRequestedResource: string | null
+	if (input.requestedResource !== undefined) {
+		effectiveRequestedResource = input.requestedResource
+	} else {
+		const parsedFormResource = resolveRequestedResourceFromForm(input.formData)
+		if (!parsedFormResource.ok) return null
+		effectiveRequestedResource = parsedFormResource.resource
+	}
 	const presented = readFormString(input.formData.get('refresh_token'))
 	if (!presented) return null
 	const parsed = parseOAuthRefreshToken(presented)
@@ -425,6 +470,13 @@ async function tryRefreshFamilyReuse(input: { env: Env; formData: FormData }) {
 		kvSnapshot,
 		kvReplay,
 	})
+	if (effectiveRequestedResource) {
+		const knownResource =
+			grant?.resource ?? replay?.resource ?? snapshot?.resource ?? null
+		if (!knownResource || knownResource !== effectiveRequestedResource) {
+			return null
+		}
+	}
 	const action = decideRefreshFamilyAction({
 		presentedHash,
 		grant,
@@ -433,9 +485,23 @@ async function tryRefreshFamilyReuse(input: { env: Env; formData: FormData }) {
 	})
 	switch (action.kind) {
 		case 'return-replay':
-			return replay ? createFamilyTokenResponse(replay) : null
+			if (
+				!replay ||
+				(effectiveRequestedResource &&
+					replay.resource !== effectiveRequestedResource)
+			) {
+				return null
+			}
+			return createFamilyTokenResponse(replay)
 		case 'return-snapshot':
-			return snapshot ? createFamilyTokenResponse(snapshot) : null
+			if (
+				!snapshot ||
+				(effectiveRequestedResource &&
+					snapshot.resource !== effectiveRequestedResource)
+			) {
+				return null
+			}
+			return createFamilyTokenResponse(snapshot)
 		case 'pass-through':
 			return null
 		default: {
@@ -530,6 +596,10 @@ async function readGrantRefreshIds(
 		previousRefreshTokenHash:
 			typeof grant.previousRefreshTokenId === 'string'
 				? grant.previousRefreshTokenId
+				: undefined,
+		resource:
+			typeof grant.resource === 'string' && grant.resource.length > 0
+				? grant.resource
 				: undefined,
 	}
 }
@@ -660,7 +730,7 @@ function createFamilyTokenResponse(snapshot: RefreshFamilySnapshot) {
 	})
 }
 
-function addOAuthTokenCorsHeaders(response: Response, request: Request) {
+export function addOAuthTokenCorsHeaders(response: Response, request: Request) {
 	const origin = request.headers.get('Origin')
 	if (!origin) return response
 	const headers = new Headers(response.headers)

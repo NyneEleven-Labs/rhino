@@ -3327,6 +3327,26 @@ export type OAuthAuthorizeConsentOrg = {
 	role: string | null
 }
 
+export type OAuthAuthorizePackageTool = {
+	name: string
+	title: string | null
+	description: string
+	annotations: {
+		title?: string
+		readOnlyHint?: boolean
+		destructiveHint?: boolean
+		idempotentHint?: boolean
+		openWorldHint?: boolean
+	} | null
+}
+
+export type OAuthAuthorizePackageScope = {
+	packageName: string
+	resource: string
+	/** Non-null once signed in and package access + kody.mcpTools resolve. */
+	tools: Array<OAuthAuthorizePackageTool> | null
+}
+
 export type OAuthAuthorizeLoaderData =
 	| {
 			ok: true
@@ -3343,6 +3363,8 @@ export type OAuthAuthorizeLoaderData =
 			 * use that org. Null when the person may choose among several.
 			 */
 			requiredOrgSlug: string | null
+			/** Present when authorizing a package-scoped MCP endpoint (`/mcp/@scope/leaf`). */
+			packageScope?: OAuthAuthorizePackageScope | null
 	  }
 	| {
 			ok: false

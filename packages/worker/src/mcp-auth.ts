@@ -49,6 +49,21 @@ import {
 } from './mcp/sse-response-guard.ts'
 import { mcpOauthScopes } from '#worker/mcp-oauth-scopes.ts'
 import { mcpOAuthResourceUri } from '#worker/oauth-provider-options.ts'
+import { resolveOAuthHelpers } from '#worker/oauth-helpers.ts'
+import {
+	checkPermission,
+	computeEffectivePermissions,
+	packageResource,
+} from '#worker/authorization/authorize.ts'
+import {
+	isPackageScopedGrantProps,
+	readPackageGrantBinding,
+} from '#worker/package-mcp-binding.ts'
+import {
+	packageMcpResourceUri,
+	type ParsedPackageMcpTarget,
+} from '#worker/package-mcp-resource.ts'
+import { getSavedPackageByName } from '#worker/package-registry/repo.ts'
 import { stampFirstMcpConnected } from '#worker/identity/activation-stamps.ts'
 import { recordInboundMcpConnectionLastUsed } from '#worker/inbound-mcp-connection-last-used.ts'
 import { scheduleKitSubscriberSync } from '#worker/kit/subscriber-sync.ts'
@@ -80,12 +95,15 @@ type OAuthExecutionContext = ExecutionContext & {
 }
 
 /**
- * RFC 9728 path-aware PRM URL for `<origin>/mcp`
- * (`/.well-known/oauth-protected-resource/mcp`). This is the document the
- * `/mcp` challenge names and the only one whose `resource` is a token audience.
+ * RFC 9728 path-aware PRM URL for `<origin><resourcePath>` (defaults to
+ * `/.well-known/oauth-protected-resource/mcp`, or
+ * `/.well-known/oauth-protected-resource/mcp/@<scope>/<leaf>`).
  */
-export function mcpProtectedResourceMetadataUrl(origin: string) {
-	return `${origin}${protectedResourceMetadataPath}${mcpResourcePath}`
+export function mcpProtectedResourceMetadataUrl(
+	origin: string,
+	resourcePath = mcpResourcePath,
+) {
+	return `${origin}${protectedResourceMetadataPath}${resourcePath}`
 }
 
 /**
@@ -147,8 +165,12 @@ export const mcpInvalidTokenDescription =
 
 type McpUnauthorizedKind = 'missing_credential' | 'invalid_token'
 
-function buildWwwAuthenticateHeader(origin: string, kind: McpUnauthorizedKind) {
-	const resourceMetadata = mcpProtectedResourceMetadataUrl(origin)
+function buildWwwAuthenticateHeader(
+	origin: string,
+	kind: McpUnauthorizedKind,
+	resourcePath = mcpResourcePath,
+) {
+	const resourceMetadata = mcpProtectedResourceMetadataUrl(origin, resourcePath)
 	const scope =
 		mcpOauthScopes.length > 0 ? `, scope="${mcpOauthScopes.join(' ')}"` : ''
 	const resourceAndScope = `resource_metadata="${resourceMetadata}"${scope}`
@@ -196,7 +218,11 @@ export function hasMcpBearerCredential(request: Request) {
 	return readBearerToken(request.headers.get('Authorization')) !== null
 }
 
-function createUnauthorizedResponse(origin: string, kind: McpUnauthorizedKind) {
+function createUnauthorizedResponse(
+	origin: string,
+	kind: McpUnauthorizedKind,
+	resourcePath = mcpResourcePath,
+) {
 	// Keep a JSON body in addition to WWW-Authenticate. Some remote MCP clients
 	// (notably Gemini custom connected apps) treat an empty 401 as a hard
 	// connectivity failure and never start OAuth discovery / DCR. The library's
@@ -205,13 +231,20 @@ function createUnauthorizedResponse(origin: string, kind: McpUnauthorizedKind) {
 	return Response.json(createUnauthorizedBody(kind), {
 		status: 401,
 		headers: {
-			'WWW-Authenticate': buildWwwAuthenticateHeader(origin, kind),
+			'WWW-Authenticate': buildWwwAuthenticateHeader(
+				origin,
+				kind,
+				resourcePath,
+			),
 		},
 	})
 }
 
-export function createMcpMissingCredentialResponse(origin: string) {
-	return createUnauthorizedResponse(origin, 'missing_credential')
+export function createMcpMissingCredentialResponse(
+	origin: string,
+	resourcePath = mcpResourcePath,
+) {
+	return createUnauthorizedResponse(origin, 'missing_credential', resourcePath)
 }
 
 function acceptsMediaType(accept: string, mediaType: string) {
@@ -231,10 +264,19 @@ export function isBrowserMcpNavigation(request: Request) {
 	)
 }
 
-export function createMcpBrowserLandingResponse(request: Request) {
+export function createMcpBrowserLandingResponse(
+	request: Request,
+	packageName?: string,
+) {
 	const onboardingUrl = new URL('/onboarding', request.url).toString()
+	const heading = packageName
+		? `This endpoint is for AI agents connecting to ${packageName}`
+		: 'This endpoint is for AI agents'
+	const description = packageName
+		? `You’ve reached Rhino’s package-scoped MCP endpoint for ${packageName}. AI agents use this address to connect to that package’s declared tools, so there isn’t anything to browse here.`
+		: 'You’ve reached Rhino’s MCP endpoint. AI agents use this address to connect to Rhino, so there isn’t anything to browse here.'
 	return new Response(
-		`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Rhino MCP endpoint</title></head><body><main style="font-family:system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1rem"><p style="font-size:.8rem;letter-spacing:.08em;text-transform:uppercase;color:#57606a">Rhino secure connection</p><h1>This endpoint is for AI agents</h1><p>You’ve reached Rhino’s MCP endpoint. AI agents use this address to connect to Rhino, so there isn’t anything to browse here.</p><p><a href="${onboardingUrl}">Follow the guide to connect your agent</a></p></main></body></html>`,
+		`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Rhino MCP endpoint</title></head><body><main style="font-family:system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1rem"><p style="font-size:.8rem;letter-spacing:.08em;text-transform:uppercase;color:#57606a">Rhino secure connection</p><h1>${heading}</h1><p>${description}</p><p><a href="${onboardingUrl}">Follow the guide to connect your agent</a></p></main></body></html>`,
 		{
 			headers: {
 				'Cache-Control': 'no-store',
@@ -312,15 +354,24 @@ function createAccountDeletingResponse(status: 409 | 503) {
 	)
 }
 
+function audienceMatchesResource(
+	audience: string | Array<string> | undefined,
+	expectedResource: string,
+) {
+	if (!audience) return false
+	if (typeof audience === 'string') return audience === expectedResource
+	return (
+		Array.isArray(audience) &&
+		audience.length > 0 &&
+		audience.every((value) => value === expectedResource)
+	)
+}
+
 function audienceMatches(
 	audience: string | Array<string> | undefined,
 	origin: string,
 ) {
-	if (!audience) return false
-	const allowed = Array.isArray(audience) ? audience : [audience]
-	const resource = mcpOAuthResourceUri(origin)
-	// v1 audiences are exact against resourceMetadata.resource (`<origin>/mcp`).
-	return allowed.some((value) => value === resource)
+	return audienceMatchesResource(audience, mcpOAuthResourceUri(origin))
 }
 
 function tokenHasRequiredMcpScopes(scope: ReadonlyArray<string>) {
@@ -330,14 +381,14 @@ function tokenHasRequiredMcpScopes(scope: ReadonlyArray<string>) {
 function resourceAuthFromTokenSummary(
 	token: string,
 	summary: TokenSummary,
-	origin: string,
+	expectedResource: string,
 ): OAuthResourceAuth {
 	return {
 		token,
 		audience:
 			typeof summary.audience === 'string'
 				? summary.audience
-				: mcpOAuthResourceUri(origin),
+				: expectedResource,
 		expiresAt: summary.expiresAt,
 		scope: [...(summary.scope ?? summary.grant.scope ?? [])],
 		userId: summary.userId,
@@ -506,13 +557,24 @@ export async function handleMcpRequest({
 		const scopes = tokenSummary.scope ?? tokenSummary.grant.scope ?? []
 		if (!tokenHasRequiredMcpScopes(scopes)) {
 			return insufficientScope(
-				resourceAuthFromTokenSummary(token, tokenSummary, origin),
+				resourceAuthFromTokenSummary(
+					token,
+					tokenSummary,
+					mcpOAuthResourceUri(origin),
+				),
 				mcpOauthScopes,
 			)
 		}
 	}
 
 	const grantProps = tokenSummary.grant.props ?? null
+	if (
+		!audienceMatches(tokenSummary.audience, origin) ||
+		isPackageScopedGrantProps(grantProps)
+	) {
+		evictMcpAuthCache(accessToken)
+		return createUnauthorizedResponse(origin, 'invalid_token')
+	}
 	// The user row, the org access epochs and (on a cache miss) the grant's
 	// org binding and roles are read in one D1 batch (one transaction, one
 	// round trip; see mcp-auth-cache.ts) and the provider-lane token re-unwrap
@@ -735,5 +797,240 @@ function mentionsGuestClaimCapability(parsedBody: unknown) {
 	return (
 		text.includes(guestClaimCapabilityName) ||
 		text.includes(guestClaimFinishCapabilityName)
+	)
+}
+
+/**
+ * Auth and fail-closed authorization gate for package-scoped MCP endpoints
+ * (`/mcp/@<scope>/<leaf>`). Enforces exact package audience, immutable
+ * `packageId`/`packageName`/`orgId`/`personId` grant binding, account gates
+ * (email verified, not suspended, password_changed_at lockout, not deleting),
+ * live org binding, live package identity match at `@<scope>/<leaf>`, and live
+ * `package:execute` permission. Returns 501 until Part 3 attaches the MCP
+ * JSON-RPC server.
+ */
+export async function handlePackageMcpRequest({
+	request,
+	env,
+	target,
+}: {
+	request: Request
+	env: Env
+	target: ParsedPackageMcpTarget
+}): Promise<Response> {
+	const url = new URL(request.url)
+	const origin = getAppBaseUrl({
+		env,
+		requestUrl: url,
+	})
+	const expectedResource = packageMcpResourceUri(origin, target)
+	const recordRejection = async (
+		reason: McpAuthDenialReason,
+		email?: string,
+	) => {
+		await recordMcpAuthDenial({
+			db: auditDatabaseFromEnv(env),
+			action: 'mcp_token_rejected',
+			reason,
+			email,
+			ip: getRequestIp(request),
+			path: url.pathname,
+		})
+	}
+
+	if (isBrowserMcpNavigation(request)) {
+		return createMcpBrowserLandingResponse(request, target.packageName)
+	}
+
+	const token = readBearerToken(request.headers.get('Authorization'))
+	if (token === null) {
+		return createUnauthorizedResponse(
+			origin,
+			'missing_credential',
+			target.resourcePath,
+		)
+	}
+
+	const helpers = await resolveOAuthHelpers<OAuthHelpers>(env as OAuthEnv, {
+		requestUrl: request.url,
+		resource: expectedResource,
+	})
+	if (!helpers) {
+		return createUnauthorizedResponse(
+			origin,
+			'invalid_token',
+			target.resourcePath,
+		)
+	}
+
+	const tokenSummary = await helpers.unwrapToken(token)
+	if (!tokenSummary) {
+		evictMcpAuthCache(token)
+		return createUnauthorizedResponse(
+			origin,
+			'invalid_token',
+			target.resourcePath,
+		)
+	}
+
+	const grantProps = tokenSummary.grant.props ?? null
+	const packageBinding = readPackageGrantBinding(grantProps)
+	if (
+		!audienceMatchesResource(tokenSummary.audience, expectedResource) ||
+		!packageBinding ||
+		packageBinding.packageResource !== expectedResource ||
+		packageBinding.packageName !== target.packageName
+	) {
+		evictMcpAuthCache(token)
+		return createUnauthorizedResponse(
+			origin,
+			'invalid_token',
+			target.resourcePath,
+		)
+	}
+
+	const scopes = tokenSummary.scope ?? tokenSummary.grant.scope ?? []
+	if (!tokenHasRequiredMcpScopes(scopes)) {
+		return insufficientScope(
+			resourceAuthFromTokenSummary(token, tokenSummary, expectedResource),
+			mcpOauthScopes,
+		)
+	}
+
+	const authContext = await buildMcpAuthContextCached(env, {
+		grantProps,
+		accessToken: token,
+	})
+	if (!authContext) {
+		evictMcpAuthCache(token)
+		await recordRejection('unidentified_grant')
+		return createEmailVerificationRequiredResponse(origin)
+	}
+	const { user: mcpUser } = authContext.context
+	if (!authContext.context.emailVerified) {
+		evictMcpAuthCache(token)
+		await recordRejection('email_unverified', mcpUser.email)
+		return createEmailVerificationRequiredResponse(origin)
+	}
+	if (authContext.context.suspended) {
+		evictMcpAuthCache(token)
+		await recordRejection('account_suspended', mcpUser.email)
+		return createAccountSuspendedResponse()
+	}
+
+	if (
+		isCredentialInvalidatedByStoredPasswordChange({
+			issuedAtMs: tokenSummary.createdAt * 1000,
+			storedPasswordChangedAt: authContext.context.passwordChangedAt,
+		})
+	) {
+		evictMcpAuthCache(token)
+		await recordRejection('password_changed', mcpUser.email)
+		return createUnauthorizedResponse(
+			origin,
+			'invalid_token',
+			target.resourcePath,
+		)
+	}
+
+	const { orgBinding } = authContext
+	if (
+		!orgBinding ||
+		grantHasRetiredConnectionProfile(grantProps) ||
+		orgBinding.org.id !== packageBinding.orgId ||
+		mcpUser.userId !== packageBinding.personId
+	) {
+		evictMcpAuthCache(token)
+		await recordRejection('denied', mcpUser.email)
+		return createUnauthorizedResponse(
+			origin,
+			'invalid_token',
+			target.resourcePath,
+		)
+	}
+
+	try {
+		await assertAccountWritableDb(env.APP_DB, personalOrgIdForPerson(mcpUser))
+	} catch (error) {
+		if (error instanceof AccountDeletionInProgressError) {
+			return createAccountDeletingResponse(409)
+		}
+		throw error
+	}
+
+	const livePackage = await getSavedPackageByName(env.APP_DB, {
+		userId: orgBinding.org.id,
+		name: target.packageName,
+	})
+	if (
+		!livePackage ||
+		livePackage.id !== packageBinding.packageId ||
+		livePackage.name !== packageBinding.packageName
+	) {
+		evictMcpAuthCache(token)
+		await recordRejection('denied', mcpUser.email)
+		return createUnauthorizedResponse(
+			origin,
+			'invalid_token',
+			target.resourcePath,
+		)
+	}
+
+	const callerContext = createMcpCallerContext({
+		baseUrl: origin,
+		source: { kind: 'mcp-oauth' },
+		executionOrigin: 'interactive',
+		user: mcpUser,
+		oauthClientId: tokenSummary.grant.clientId,
+		orgBinding,
+	})
+	if (!callerContext.request) {
+		evictMcpAuthCache(token)
+		await recordRejection('unidentified_grant', mcpUser.email)
+		return createUnauthorizedResponse(
+			origin,
+			'invalid_token',
+			target.resourcePath,
+		)
+	}
+
+	const access = await computeEffectivePermissions({
+		env,
+		request: callerContext.request,
+	})
+	const decision = checkPermission(
+		access,
+		'package:execute',
+		packageResource({
+			id: livePackage.id,
+			userId: livePackage.userId,
+			label: livePackage.name,
+		}),
+	)
+	if (!decision.allowed) {
+		await recordRejection('permission', mcpUser.email)
+		return Response.json(
+			{
+				error: 'forbidden',
+				error_description: decision.error.message,
+			},
+			{
+				status: 403,
+				headers: { 'Cache-Control': 'no-store' },
+			},
+		)
+	}
+
+	return Response.json(
+		{
+			error: 'not_implemented',
+			error_description: `Package-scoped MCP execution for ${livePackage.name} is not enabled yet.`,
+			package: livePackage.name,
+			resource: expectedResource,
+		},
+		{
+			status: 501,
+			headers: { 'Cache-Control': 'no-store' },
+		},
 	)
 }

@@ -26,30 +26,15 @@ export type SharedOAuthProviderOptions = Omit<
 
 /**
  * Canonical RFC 8707 / RFC 9728 resource URI for one app origin (`<origin>/mcp`).
- * v1 pins grants and access-token audiences to this exact value.
+ * v1 pins grants and access-token audiences to this exact value unless a
+ * package-scoped resource `<origin>/mcp/@<scope>/<leaf>` is requested.
  */
 export function mcpOAuthResourceUri(origin: string) {
 	return `${origin}${mcpOAuthApiRoute}`
 }
 
-/**
- * Every `OAuthProvider` option except the request handlers, shared by the
- * origin `fetch` wrapper (`origin-handler.ts`) and the handler-less
- * `getOAuthApi` fallback (`oauth-helpers.ts`) so grant, token, and client
- * storage semantics (endpoints, scopes, TTLs, CIMD, resource) cannot drift
- * between the two. This module must not import the provider at runtime: it
- * sits on the platform/runtime startup path and the provider is deferred
- * there.
- *
- * `resource` is per origin (production, preview, and local each mint tokens
- * for their own `<origin>/mcp`). Callers build one provider options object
- * per resource URI.
- */
-export function createSharedOAuthProviderOptions(
-	resource: string,
-): SharedOAuthProviderOptions {
+function createCommonOAuthServerOptions() {
 	return {
-		apiRoute: mcpOAuthApiRoute,
 		authorizeEndpoint: oauthPaths.authorize,
 		tokenEndpoint: oauthPaths.token,
 		clientRegistrationEndpoint: oauthPaths.register,
@@ -84,17 +69,6 @@ export function createSharedOAuthProviderOptions(
 		// the defaults). Access tokens stay at the 1-hour default.
 		refreshTokenTTL: undefined,
 		clientRegistrationTTL: undefined,
-		// v1 requires a canonical resource. It becomes every token's audience and
-		// the RFC 9728 `resource` field. Per-origin providers keep preview/local
-		// hosts aligned with the URL clients actually connect to.
-		resourceMetadata: {
-			resource,
-		},
-		// Resource baseline (RFC 9728 `scopes_supported` / 401 `scope`). Same
-		// OIDC trio as `scopesSupported`; capability scopes stay out (ADR 0049).
-		// Advertised, not enforced — the MCP handler uses `insufficientScope()`
-		// when a presented token lacks these.
-		requiredScopes: mcpOauthScopes,
 		// Provider default onError console.warns every structured OAuth error, which
 		// trips test console guards and used to discard refresh failure reasons.
 		// Report token/refresh failures (code + internal category/reason + client id
@@ -116,5 +90,70 @@ export function createSharedOAuthProviderOptions(
 		// v1.2 removed allowPlainPKCE / allowImplicitFlow (S256 + auth code only).
 		// App-layer getPkceValidationError remains defense in depth. See
 		// docs/contributing/security.md.
+	} satisfies Omit<
+		WorkersOAuthProvider.OAuthAuthorizationServerOptions<Env>,
+		'issuer' | 'resources' | 'defaultResource' | 'legacyGrantResource'
+	>
+}
+
+/**
+ * Every `OAuthProvider` option except the request handlers, shared by the
+ * origin `fetch` wrapper (`origin-handler.ts`) and the handler-less
+ * `getOAuthApi` fallback (`oauth-helpers.ts`) so grant, token, and client
+ * storage semantics (endpoints, scopes, TTLs, CIMD, resource) cannot drift
+ * between the two. This module must not import the provider at runtime: it
+ * sits on the platform/runtime startup path and the provider is deferred
+ * there.
+ *
+ * `resource` is per origin (and per package endpoint for `/mcp/@scope/leaf`).
+ * Callers build one provider options object per canonical resource URI.
+ */
+export function createSharedOAuthProviderOptions(
+	resource: string,
+	apiRoute?: string,
+): SharedOAuthProviderOptions {
+	let resolvedApiRoute = apiRoute
+	if (!resolvedApiRoute) {
+		try {
+			resolvedApiRoute = new URL(resource).pathname || mcpOAuthApiRoute
+		} catch {
+			resolvedApiRoute = mcpOAuthApiRoute
+		}
+	}
+	return {
+		...createCommonOAuthServerOptions(),
+		apiRoute: resolvedApiRoute,
+		// Canonical resource. It becomes every token's audience and the RFC 9728
+		// `resource` field. Per-origin providers keep preview/local hosts aligned
+		// with the URL clients actually connect to.
+		resourceMetadata: {
+			resource,
+		},
+		// Resource baseline (RFC 9728 `scopes_supported` / 401 `scope`). Same
+		// OIDC trio as `scopesSupported`; capability scopes stay out (ADR 0049).
+		// Advertised, not enforced — the MCP handler uses `insufficientScope()`
+		// when a presented token lacks these.
+		requiredScopes: mcpOauthScopes,
+	}
+}
+
+/**
+ * Multi-resource `OAuthAuthorizationServer` options used when serving
+ * `/oauth/token` for package-scoped MCP grants while preserving
+ * pre-existing and omitted-resource `<origin>/mcp` clients.
+ * Permanent: stored grants from before resource-bound issuance still exist.
+ */
+export function createSharedOAuthAuthorizationServerOptions(input: {
+	issuer: string
+	resources: ReadonlyArray<string>
+	defaultResource: string
+	legacyGrantResource: string
+}): WorkersOAuthProvider.OAuthAuthorizationServerOptions<Env> {
+	return {
+		...createCommonOAuthServerOptions(),
+		issuer: input.issuer,
+		resources: input.resources,
+		defaultResource: input.defaultResource,
+		legacyGrantResource: input.legacyGrantResource,
 	}
 }

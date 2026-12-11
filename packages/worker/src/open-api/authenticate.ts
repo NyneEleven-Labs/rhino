@@ -44,6 +44,7 @@ import {
 } from './context.ts'
 import { ApiError } from './errors.ts'
 import { grantHasRetiredConnectionProfile } from '#worker/orgs/oauth-grant.ts'
+import { isPackageScopedGrantProps } from '#worker/package-mcp-binding.ts'
 import {
 	ecpRunHeader,
 	ecpSignatureHeader,
@@ -130,8 +131,9 @@ function mcpOauthAudienceMatches(
 ) {
 	if (!audience) return false
 	const allowed = Array.isArray(audience) ? audience : [audience]
+	if (allowed.length === 0) return false
 	const resourcePath = `${appOrigin}/mcp`
-	return allowed.some((value) => value === appOrigin || value === resourcePath)
+	return allowed.every((value) => value === appOrigin || value === resourcePath)
 }
 
 /**
@@ -308,7 +310,8 @@ async function authenticateWithMcpOauth(input: {
 	if (
 		!tokenSummary ||
 		!mcpOauthAudienceMatches(tokenSummary.audience, input.appOrigin) ||
-		tokenSummary.grant.clientId !== expectedCliClientId
+		tokenSummary.grant.clientId !== expectedCliClientId ||
+		isPackageScopedGrantProps(tokenSummary.grant.props)
 	) {
 		throw unauthorized('Invalid API token.', true)
 	}
