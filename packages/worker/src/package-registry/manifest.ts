@@ -1,5 +1,8 @@
 import { getErrorMessage } from '@kody-internal/shared/error-message.ts'
-import { listJsonSchemaSubsetProblems } from '@kody-internal/shared/json-schema-subset.ts'
+import {
+	listJsonSchemaSubsetProblems,
+	type JsonSchemaSubset,
+} from '@kody-internal/shared/json-schema-subset.ts'
 import {
 	getPackageAppHostLabelLengthError,
 	isPackageAppHostLabelReservedPackageLeaf,
@@ -22,14 +25,20 @@ import {
 	type ResolveLocalValue,
 } from './export-value-types.ts'
 import {
+	createSealedSecretProviderExportDeniedMessage,
+	isSealedSecretProviderExport,
+} from '#worker/secrets/sealed-secret-provider-export.ts'
+import {
 	authoredPackageJsonSchema,
 	packageCredentialsSchema,
 	packageMachineNeedsSchema,
+	packageMcpToolsSchema,
 	packageAppVisitorNeedKeyPattern,
 	webhookDefaultRateLimitPerMinute,
 	type AuthoredPackageJson,
 	type PackageAppAnonymousRealtimeMode,
 	type PackageExportTarget,
+	type PackageMcpToolAnnotations,
 	type PackageWebhookChallenge,
 } from './types.ts'
 
@@ -145,6 +154,7 @@ export function parseAuthoredPackageJson(input: {
 	const invalidCredentialSlots =
 		input.mode === 'published' ? splitPublishedCredentials(parsed) : null
 	if (input.mode === 'published') dropInvalidPublishedMachineNeeds(parsed)
+	if (input.mode === 'published') dropInvalidPublishedMcpTools(parsed)
 	const result = authoredPackageJsonSchema.safeParse(parsed)
 	if (!result.success) {
 		const formatted = z.prettifyError(result.error)
@@ -228,6 +238,16 @@ export function parseAuthoredPackageJson(input: {
 		manifest: authored,
 		manifestPath: input.manifestPath,
 	})
+	const mcpToolsExportError = findPackageMcpToolsExportError(authored)
+	if (mcpToolsExportError) {
+		if ((input.mode ?? 'authoring') === 'published') {
+			delete authored.kody.mcpTools
+		} else {
+			throw new Error(
+				`Invalid ${input.manifestPath ?? packageManifestPath}:\n${mcpToolsExportError}`,
+			)
+		}
+	}
 
 	return authored
 }
@@ -350,6 +370,16 @@ function dropInvalidPublishedMachineNeeds(parsed: unknown) {
 	}
 }
 
+// Publishes before `kody.mcpTools` existed kept the key unvalidated and never
+// honored it, so a snapshot whose value is not valid loads as undeclared.
+function dropInvalidPublishedMcpTools(parsed: unknown) {
+	if (!isPlainRecord(parsed) || !isPlainRecord(parsed.kody)) return
+	if (!('mcpTools' in parsed.kody)) return
+	if (!packageMcpToolsSchema.safeParse(parsed.kody.mcpTools).success) {
+		delete parsed.kody.mcpTools
+	}
+}
+
 // Retired once schedules are inert at snapshot load; authoring still rejects them via packageJobScheduleSchema.
 function dropRetiredOnceJobs(parsed: unknown): unknown {
 	if (!isPlainRecord(parsed) || !isPlainRecord(parsed.kody)) return parsed
@@ -394,6 +424,78 @@ function assertPackageWebhooks(input: {
 			)
 		}
 	}
+}
+
+function canonicalizePackageWorkspacePath(path: string): string {
+	const segments: Array<string> = []
+	for (const segment of path.trim().replaceAll('\\', '/').split('/')) {
+		if (!segment || segment === '.') continue
+		if (segment === '..') {
+			segments.pop()
+			continue
+		}
+		segments.push(segment)
+	}
+	return segments.join('/')
+}
+
+function readRuntimeTargetPaths(target: PackageExportTarget): Array<string> {
+	if (typeof target === 'string') {
+		return [target]
+	}
+	const paths: Array<string> = []
+	if (target.import !== undefined) paths.push(target.import)
+	if (target.default !== undefined) paths.push(target.default)
+	return paths
+}
+
+function collectSealedSecretProviderRuntimePaths(
+	manifest: AuthoredPackageJson,
+): Set<string> {
+	const paths = new Set<string>()
+	for (const [exportKey, target] of Object.entries(manifest.exports)) {
+		if (!isSealedSecretProviderExport(exportKey)) continue
+		for (const runtimePath of readRuntimeTargetPaths(target)) {
+			paths.add(canonicalizePackageWorkspacePath(runtimePath))
+		}
+	}
+	return paths
+}
+
+function findPackageMcpToolsExportError(
+	manifest: AuthoredPackageJson,
+): string | null {
+	const mcpTools = manifest.kody.mcpTools
+	if (!mcpTools) return null
+	const sealedRuntimePaths = collectSealedSecretProviderRuntimePaths(manifest)
+	for (const [toolName, tool] of Object.entries(mcpTools)) {
+		const trimmedExport = tool.export.trim()
+		if (!trimmedExport) {
+			return `kody.mcpTools.${toolName} export must not be empty.`
+		}
+		const normalizedExportKey = normalizePackageExportKey(trimmedExport)
+		if (isSealedSecretProviderExport(normalizedExportKey)) {
+			return `kody.mcpTools.${toolName} export "${tool.export}" is invalid: ${createSealedSecretProviderExportDeniedMessage()}`
+		}
+		const target = Object.hasOwn(manifest.exports, normalizedExportKey)
+			? manifest.exports[normalizedExportKey]
+			: undefined
+		if (!target) {
+			return `kody.mcpTools.${toolName} export "${tool.export}" is invalid: Package "${manifest.kody.id}" does not define export "${normalizedExportKey}".`
+		}
+		const runtimePaths = readRuntimeTargetPaths(target)
+		if (runtimePaths.length === 0) {
+			return `kody.mcpTools.${toolName} export "${tool.export}" is invalid: Package "${manifest.kody.id}" export "${normalizedExportKey}" does not define a runtime target.`
+		}
+		if (
+			runtimePaths.some((runtimePath) =>
+				sealedRuntimePaths.has(canonicalizePackageWorkspacePath(runtimePath)),
+			)
+		) {
+			return `kody.mcpTools.${toolName} export "${tool.export}" is invalid: ${createSealedSecretProviderExportDeniedMessage()}`
+		}
+	}
+	return null
 }
 
 export function normalizePackageWorkspacePath(path: string) {
@@ -626,6 +728,66 @@ export function listPackageEmittedEvents(manifest: AuthoredPackageJson) {
 		.sort((left, right) => left.topic.localeCompare(right.topic))
 }
 
+export type PackageMcpToolManifestEntry = {
+	name: string
+	exportName: string
+	description: string
+	title?: string
+	inputSchema: JsonSchemaSubset
+	annotations?: PackageMcpToolAnnotations
+}
+
+function normalizePackageMcpToolAnnotations(
+	annotations: PackageMcpToolAnnotations | undefined,
+): PackageMcpToolAnnotations | undefined {
+	if (!annotations) return undefined
+	const title = annotations.title?.trim()
+	const normalized: PackageMcpToolAnnotations = {
+		...(title ? { title } : {}),
+		...(annotations.readOnlyHint !== undefined
+			? { readOnlyHint: annotations.readOnlyHint }
+			: {}),
+		...(annotations.destructiveHint !== undefined
+			? { destructiveHint: annotations.destructiveHint }
+			: {}),
+		...(annotations.idempotentHint !== undefined
+			? { idempotentHint: annotations.idempotentHint }
+			: {}),
+		...(annotations.openWorldHint !== undefined
+			? { openWorldHint: annotations.openWorldHint }
+			: {}),
+	}
+	return Object.keys(normalized).length > 0 ? normalized : undefined
+}
+
+export function listPackageMcpTools(
+	manifest: AuthoredPackageJson,
+): Array<PackageMcpToolManifestEntry> {
+	return Object.entries(manifest.kody.mcpTools ?? {})
+		.map(([name, tool]) => {
+			const title = tool.title?.trim()
+			const annotations = normalizePackageMcpToolAnnotations(tool.annotations)
+			return {
+				name,
+				exportName: normalizePackageExportKey(tool.export),
+				description: tool.description.trim(),
+				...(title ? { title } : {}),
+				inputSchema: structuredClone(tool.inputSchema),
+				...(annotations ? { annotations } : {}),
+			}
+		})
+		.sort((left, right) => left.name.localeCompare(right.name))
+}
+
+export function getPackageMcpTool(
+	manifest: AuthoredPackageJson,
+	toolName: string,
+): PackageMcpToolManifestEntry | null {
+	return (
+		listPackageMcpTools(manifest).find((tool) => tool.name === toolName) ?? null
+	)
+}
+
 export function getPackageTags(manifest: AuthoredPackageJson) {
 	return [...(manifest.kody.tags ?? [])]
 }
@@ -681,6 +843,7 @@ export type PackageSearchProjection = {
 		payloadSchema?: Record<string, unknown> | null
 		mcp?: true
 	}>
+	mcpTools?: Array<PackageMcpToolManifestEntry>
 	webhooks: Array<PackageWebhookManifestEntry>
 }
 
@@ -1873,6 +2036,7 @@ export function buildPackageSearchProjection(
 			.sort((left, right) => left.name.localeCompare(right.name)),
 		subscriptions: listPackageSubscriptions(manifest),
 		emits: listPackageEmittedEvents(manifest),
+		mcpTools: listPackageMcpTools(manifest),
 		webhooks: listPackageWebhooks(manifest),
 	}
 }
@@ -1932,6 +2096,16 @@ export function buildPackageSearchDocument(
 			.filter((value) => value.length > 0)
 			.join(' '),
 	)
+	const mcpToolLines = (projection.mcpTools ?? []).map((tool) =>
+		[
+			`mcp-tool:${tool.name}`,
+			tool.exportName,
+			tool.title ?? '',
+			tool.description,
+		]
+			.filter((value) => value.length > 0)
+			.join(' '),
+	)
 	const exportLines = projection.exports.map((exportDetail) => {
 		const functions = Array.isArray(exportDetail.functions)
 			? exportDetail.functions
@@ -1971,6 +2145,7 @@ export function buildPackageSearchDocument(
 		subscriptionLines.join('\n'),
 		emitsLines.join('\n'),
 		webhookLines.join('\n'),
+		mcpToolLines.join('\n'),
 		projection.appEntry
 			? `app ${projection.appEntry}`
 			: projection.hasApp

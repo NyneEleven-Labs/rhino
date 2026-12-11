@@ -1,4 +1,8 @@
 import {
+	listJsonSchemaSubsetProblems,
+	type JsonSchemaSubset,
+} from '@kody-internal/shared/json-schema-subset.ts'
+import {
 	parsePackageJobSchedule,
 	type PackageJobSchedule as SharedPackageJobSchedule,
 } from '@kody-internal/shared/jobs/package-job-schedule.ts'
@@ -872,6 +876,117 @@ export type PackageEmittedEventDefinition = z.infer<
 	typeof packageEmittedEventDefinitionSchema
 >
 
+export const packageMcpToolNameMaxLength = 128
+
+export const packageMcpToolNamePattern =
+	/^(?!__proto__$|prototype$|constructor$)[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+export const packageMcpToolsMaxCount = 64
+
+export const packageMcpToolDescriptionMaxLength = 2_000
+
+export const packageMcpToolTitleMaxLength = 200
+
+export const packageMcpToolAnnotationsSchema = z.strictObject({
+	title: z.string().trim().min(1).max(packageMcpToolTitleMaxLength).optional(),
+	readOnlyHint: z.boolean().optional(),
+	destructiveHint: z.boolean().optional(),
+	idempotentHint: z.boolean().optional(),
+	openWorldHint: z.boolean().optional(),
+})
+
+export type PackageMcpToolAnnotations = z.infer<
+	typeof packageMcpToolAnnotationsSchema
+>
+
+const packageMcpToolInputSchema = z
+	.unknown()
+	.transform((value, ctx): JsonSchemaSubset => {
+		if (!isPlainObject(value)) {
+			ctx.addIssue({
+				code: 'custom',
+				message: 'inputSchema must be a JSON object schema.',
+			})
+			return z.NEVER
+		}
+		if (value['type'] !== 'object') {
+			ctx.addIssue({
+				code: 'custom',
+				message:
+					'inputSchema must declare "type": "object" (MCP tool inputs are JSON objects).',
+			})
+			return z.NEVER
+		}
+		const problems = listJsonSchemaSubsetProblems(value)
+		if (problems.length > 0) {
+			ctx.addIssue({
+				code: 'custom',
+				message: `inputSchema is not a supported JSON Schema subset:\n${problems.join('\n')}`,
+			})
+			return z.NEVER
+		}
+		return value
+	})
+
+export const packageMcpToolDefinitionSchema = z.strictObject({
+	export: z.string().trim().min(1),
+	description: z.string().trim().min(1).max(packageMcpToolDescriptionMaxLength),
+	title: z.string().trim().min(1).max(packageMcpToolTitleMaxLength).optional(),
+	inputSchema: packageMcpToolInputSchema,
+	annotations: packageMcpToolAnnotationsSchema.optional(),
+})
+
+export type PackageMcpToolDefinition = z.infer<
+	typeof packageMcpToolDefinitionSchema
+>
+
+export const packageMcpToolsSchema = z
+	.unknown()
+	.transform((value, ctx): Record<string, PackageMcpToolDefinition> => {
+		if (!isPlainObject(value)) {
+			ctx.addIssue({
+				code: 'custom',
+				message: 'kody.mcpTools must be an object map keyed by MCP tool name.',
+			})
+			return z.NEVER
+		}
+		const entries = Object.entries(value)
+		let hasError = false
+		if (entries.length > packageMcpToolsMaxCount) {
+			ctx.addIssue({
+				code: 'custom',
+				message: `kody.mcpTools can declare at most ${packageMcpToolsMaxCount} tools.`,
+			})
+			hasError = true
+		}
+		const normalized: Array<[string, PackageMcpToolDefinition]> = []
+		for (const [name, rawTool] of entries) {
+			if (!packageMcpToolNamePattern.test(name)) {
+				ctx.addIssue({
+					code: 'custom',
+					path: [name],
+					message: `kody.mcpTools key ${JSON.stringify(name)} must be a valid MCP tool identifier (1-${packageMcpToolNameMaxLength} characters: starts with a letter or digit, uses letters, digits, ".", "_", or "-", and must not be a prototype property name).`,
+				})
+				hasError = true
+			}
+			const parsedTool = packageMcpToolDefinitionSchema.safeParse(rawTool)
+			if (!parsedTool.success) {
+				hasError = true
+				for (const issue of parsedTool.error.issues) {
+					ctx.addIssue({
+						code: 'custom',
+						path: [name, ...issue.path],
+						message: issue.message,
+					})
+				}
+			} else {
+				normalized.push([name, parsedTool.data])
+			}
+		}
+		if (hasError) return z.NEVER
+		return Object.fromEntries(normalized)
+	})
+
 const packageExportConditionSchema = z
 	.object({
 		import: z.string().min(1).optional(),
@@ -1185,6 +1300,7 @@ export const authoredPackageKodySchema = z.object({
 	emits: z
 		.record(z.string().min(1), packageEmittedEventDefinitionSchema)
 		.optional(),
+	mcpTools: packageMcpToolsSchema.optional(),
 	app: packageAppDefinitionSchema.optional(),
 	jobs: z.record(z.string().min(1), packageJobDefinitionSchema).optional(),
 	webhooks: packageWebhooksSchema.optional(),
