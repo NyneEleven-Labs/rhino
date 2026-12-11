@@ -159,6 +159,12 @@ export async function hydrateKodyRuntimeModules(input: {
 	baseUrl: string
 	userId: string
 	modules: WorkerLoaderModules
+	/**
+	 * When true (isolated package-scoped MCP execution), refuse any literal
+	 * dynamic `import("kody:@...")` so execution stays confined to the bound
+	 * package's own bundle.
+	 */
+	denyDynamicPackageImports?: boolean
 }): Promise<HydratedKodyRuntimeModules> {
 	const modules = await refreshKodyRuntimeModules(input.modules)
 	const installedArtifacts = new Map<string, string>()
@@ -174,6 +180,11 @@ export async function hydrateKodyRuntimeModules(input: {
 		let installedDynamicImport = false
 		const dynamicImportEntries =
 			collectDynamicPackageImportsFromModules(modules)
+		if (input.denyDynamicPackageImports && dynamicImportEntries.length > 0) {
+			throw new Error(
+				`Dynamic kody:@ package import "${dynamicImportEntries[0]!.specifier}" is not allowed during isolated package-scoped MCP tool execution.`,
+			)
+		}
 		const unresolvedSpecifiers = [
 			...new Set(
 				dynamicImportEntries

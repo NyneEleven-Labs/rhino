@@ -1237,6 +1237,7 @@ async function handleOriginAppFetch(
 								handlePackageMcpRequest({
 									request: attempt,
 									env,
+									ctx,
 									target: packageMcpTarget,
 								}),
 							)

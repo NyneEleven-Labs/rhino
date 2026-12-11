@@ -110,6 +110,9 @@ export async function expandAsPackageAppAuthority(input: {
 	env: Pick<Env, 'APP_DB' | 'SECRET_STORE_KEY'>
 	waitUntil?: (promise: Promise<unknown>) => void
 }) {
+	if (input.props.denyAllCredentials) {
+		return await expandSecretPlaceholders(input)
+	}
 	const authority = input.props.packageAppAuthority
 	if (!authority) return await expandSecretPlaceholders(input)
 	const runsAs = await loadPackageAppRunsAs({
@@ -431,6 +434,11 @@ export async function expandSecretPlaceholders(input: {
 					source.fillSite,
 				)
 			}
+		}
+		if (batchProps.denyAllCredentials && placementsByPlaceholder.size > 0) {
+			throw new McpCallerError(
+				'Secrets, OAuth integrations, and vault credentials are not available in isolated package-scoped MCP tool execution.',
+			)
 		}
 		const basicAuthPlaceholders = dedupeBasicAuthSecretPlaceholders(
 			texts.flatMap((value) => parseBasicAuthSecretPlaceholders(value)),
