@@ -25,6 +25,10 @@ host-gated via `KODY_ECP_TRUST_TEST_ROOT` for `*.workers.dev` / `localhost`.
 Stock `@kodycodes/cli` without this pin rejects Rhino-signed keysets
 (fail-closed).
 
+The fork CLI release build (`tools/cli-fork-release.ts`) fails when the built
+bundle omits `root-rhino-1` or its public key, so a release without this pin
+cannot ship.
+
 ## Lifecycle
 
 1. Root signs key-set documents (prefix `kody-ecp-keys/1`).
