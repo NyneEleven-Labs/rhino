@@ -18,10 +18,15 @@ import { test } from 'node:test'
 const configHome = mkdtempSync(join(tmpdir(), 'kody-auto-update-'))
 process.env.XDG_CONFIG_HOME = configHome
 delete process.env.KODY_DAEMON_AUTO_UPDATE
+delete process.env.RHINO_CLI_RELEASE_TOKEN
+delete process.env.GH_TOKEN
 
 const update = await import('../src/execution-context/auto-update.js')
 const fsAccess = await import('../src/execution-context/fs-access.js')
 const lock = await import('../src/execution-context/runner-lock.js')
+
+const testReleaseToken = 'test-rhino-release-token'
+const testReleaseEnv = { RHINO_CLI_RELEASE_TOKEN: testReleaseToken }
 
 function tarEntry(name: string, content: string) {
 	const data = Buffer.from(content)
@@ -46,12 +51,20 @@ function tarEntry(name: string, content: string) {
 	])
 }
 
-function cliTarball(version: string, files: Record<string, string> = {}) {
+function cliTarball(
+	version: string,
+	files: Record<string, string> = {},
+	manifestExtra: Record<string, unknown> = {},
+) {
 	return gzipSync(
 		Buffer.concat([
 			tarEntry(
 				'package/package.json',
-				JSON.stringify({ name: '@kodycodes/cli', version }),
+				JSON.stringify({
+					name: '@kodycodes/cli',
+					version,
+					...manifestExtra,
+				}),
 			),
 			tarEntry('package/dist/bin.js', `console.log('${version}')\n`),
 			...Object.entries(files).map(([name, text]) => tarEntry(name, text)),
@@ -60,32 +73,94 @@ function cliTarball(version: string, files: Record<string, string> = {}) {
 	)
 }
 
-const integrityOf = (bytes: Buffer) =>
-	`sha512-${createHash('sha512').update(bytes).digest('base64')}`
+const sha256Of = (bytes: Buffer) =>
+	createHash('sha256').update(bytes).digest('hex')
 
-function registry(input: {
+function githubReleases(input: {
 	version: string
 	tarball?: Buffer
-	integrity?: string
+	checksumText?: string
+	checksumStatus?: number
+	expectedToken?: string
 	counts?: { meta: number; tarball: number }
 }) {
 	const tarball = input.tarball ?? cliTarball(input.version)
-	return (async (url: string | URL) => {
+	const tarballName = `kodycodes-cli-${input.version}.tgz`
+	const checksumName = `${tarballName}.sha256`
+	const checksumText =
+		input.checksumText ?? `${sha256Of(tarball)}  ${tarballName}\n`
+	const expectedToken = input.expectedToken ?? testReleaseToken
+	const apiOrigin = 'https://api.github.com'
+	const blobOrigin = 'https://objects.githubusercontent.com'
+	return (async (url: string | URL, init?: RequestInit) => {
 		const href = String(url)
-		if (href.endsWith('/@kodycodes%2Fcli/latest')) {
+		const headers = new Headers(init?.headers)
+		if (href.startsWith(apiOrigin)) {
+			assert.equal(
+				headers.get('authorization'),
+				`Bearer ${expectedToken}`,
+				`expected bearer auth on ${href}`,
+			)
+		} else {
+			assert.equal(
+				headers.get('authorization'),
+				null,
+				`must not send bearer auth off GitHub API origin (${href})`,
+			)
+		}
+		if (
+			href === `${apiOrigin}/repos/NyneEleven-Labs/rhino/releases?per_page=100`
+		) {
 			if (input.counts) input.counts.meta += 1
-			return Response.json({
-				name: '@kodycodes/cli',
-				version: input.version,
-				dist: {
-					tarball: `https://registry.npmjs.org/@kodycodes/cli/-/cli-${input.version}.tgz`,
-					integrity: input.integrity ?? integrityOf(tarball),
+			return Response.json([
+				{
+					tag_name: `cli-v${input.version}`,
+					draft: false,
+					prerelease: false,
+					assets: [
+						{
+							name: tarballName,
+							url: `${apiOrigin}/repos/NyneEleven-Labs/rhino/releases/assets/1001`,
+						},
+						{
+							name: checksumName,
+							url: `${apiOrigin}/repos/NyneEleven-Labs/rhino/releases/assets/1002`,
+						},
+					],
+				},
+			])
+		}
+		if (
+			href === `${apiOrigin}/repos/NyneEleven-Labs/rhino/releases/assets/1001`
+		) {
+			assert.equal(headers.get('accept'), 'application/octet-stream')
+			return new Response(null, {
+				status: 302,
+				headers: {
+					location: `${blobOrigin}/assets/${tarballName}?sig=signed`,
 				},
 			})
 		}
-		if (href.endsWith(`cli-${input.version}.tgz`)) {
+		if (href === `${blobOrigin}/assets/${tarballName}?sig=signed`) {
 			if (input.counts) input.counts.tarball += 1
 			return new Response(tarball)
+		}
+		if (
+			href === `${apiOrigin}/repos/NyneEleven-Labs/rhino/releases/assets/1002`
+		) {
+			assert.equal(headers.get('accept'), 'application/octet-stream')
+			return new Response(null, {
+				status: 302,
+				headers: {
+					location: `${blobOrigin}/assets/${checksumName}?sig=signed`,
+				},
+			})
+		}
+		if (href === `${blobOrigin}/assets/${checksumName}?sig=signed`) {
+			if (input.checksumStatus && input.checksumStatus !== 200) {
+				return new Response('error', { status: input.checksumStatus })
+			}
+			return new Response(checksumText)
 		}
 		return new Response('not found', { status: 404 })
 	}) as typeof fetch
@@ -142,7 +217,8 @@ test('an update check installs the verified newer version and marks it current',
 		selfVersion: '3.11.0',
 		enabled: true,
 		store,
-		fetchFn: registry({ version: '3.16.1' }),
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '3.16.1' }),
 		deps,
 	})
 	assert.equal(result.kind, 'ready')
@@ -163,7 +239,8 @@ test('an update check installs the verified newer version and marks it current',
 		selfVersion: '3.12.0',
 		enabled: true,
 		store,
-		fetchFn: registry({ version: '3.16.1', counts }),
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '3.16.1', counts }),
 		deps,
 	})
 	assert.equal(again.kind, 'ready')
@@ -178,7 +255,8 @@ test('never downgrades: an older or equal latest leaves the daemon alone', async
 			selfVersion: '3.11.0',
 			enabled: true,
 			store,
-			fetchFn: registry({ version, counts }),
+			env: testReleaseEnv,
+			fetchFn: githubReleases({ version, counts }),
 			deps,
 		})
 		assert.deepEqual(result, { kind: 'up-to-date', latest: version })
@@ -190,7 +268,8 @@ test('never downgrades: an older or equal latest leaves the daemon alone', async
 		selfVersion: '3.0.0',
 		enabled: true,
 		store,
-		fetchFn: registry({ version: '3.5.0' }),
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '3.5.0' }),
 		deps,
 	})
 	assert.equal(
@@ -202,7 +281,8 @@ test('never downgrades: an older or equal latest leaves the daemon alone', async
 		selfVersion: '3.6.0',
 		enabled: true,
 		store,
-		fetchFn: registry({ version: '3.9.0' }),
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '3.9.0' }),
 		deps,
 	})
 	const older = cliTarball('3.6.0')
@@ -210,8 +290,9 @@ test('never downgrades: an older or equal latest leaves the daemon alone', async
 		store,
 		published: {
 			version: '3.6.0',
-			tarball: 'https://registry.npmjs.org/x.tgz',
-			integrity: integrityOf(older),
+			tarball:
+				'https://api.github.com/repos/NyneEleven-Labs/rhino/releases/assets/360',
+			integrity: `sha256:${sha256Of(older)}`,
 		},
 		tarball: older,
 		deps,
@@ -226,15 +307,16 @@ test('a failed update keeps the old version and backs off', async () => {
 		selfVersion: '3.11.0',
 		enabled: true,
 		store,
-		fetchFn: registry({
+		env: testReleaseEnv,
+		fetchFn: githubReleases({
 			version: '3.16.1',
-			integrity: `sha512-${Buffer.alloc(64).toString('base64')}`,
+			checksumText: `${'0'.repeat(64)}  kodycodes-cli-3.16.1.tgz\n`,
 			counts,
 		}),
 		deps,
 	})
 	assert.equal(bad.kind, 'failed')
-	assert.match((bad as { error: string }).error, /integrity mismatch/)
+	assert.match((bad as { error: string }).error, /SHA-256 checksum mismatch/)
 	assert.equal(update.readCurrent(store), null)
 	const state = update.readUpdateState(store)
 	assert.equal(state.failures?.['3.16.1']?.count, 1)
@@ -243,7 +325,8 @@ test('a failed update keeps the old version and backs off', async () => {
 		selfVersion: '3.11.0',
 		enabled: true,
 		store,
-		fetchFn: registry({ version: '3.16.1', counts }),
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '3.16.1', counts }),
 		deps,
 	})
 	assert.equal(retry.kind, 'backoff')
@@ -254,7 +337,8 @@ test('a failed update keeps the old version and backs off', async () => {
 		selfVersion: '3.11.0',
 		enabled: true,
 		store,
-		fetchFn: registry({ version: '3.16.1' }),
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '3.16.1' }),
 		deps: { ...deps, smokeTest: () => ({ ok: false, output: 'boom' }) },
 		now: () => later,
 	})
@@ -301,7 +385,8 @@ test('the off switch is stored in the local policy and wins everywhere', async (
 		selfVersion: '1.0.0',
 		enabled: false,
 		store: freshStore(),
-		fetchFn: registry({ version: '2.0.0', counts }),
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '2.0.0', counts }),
 	})
 	assert.deepEqual(result, { kind: 'disabled' })
 	assert.deepEqual(counts, { meta: 0, tarball: 0 })
@@ -329,7 +414,8 @@ test('the updater waits for runs and background commands before relaunching', as
 				resolve(current.version)
 			},
 			store,
-			fetchFn: registry({ version: '3.16.1' }),
+			env: testReleaseEnv,
+			fetchFn: githubReleases({ version: '3.16.1' }),
 			deps,
 			firstDelayMs: 0,
 			idlePollMs: 20,
@@ -362,7 +448,8 @@ test('the updater waits for runs and background commands before relaunching', as
 			called = true
 		},
 		store: freshStore(),
-		fetchFn: registry({ version: '3.16.1' }),
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '3.16.1' }),
 		firstDelayMs: 0,
 	})
 	assert.deepEqual(await disabled.checkNow(), { kind: 'disabled' })
@@ -383,7 +470,8 @@ test('the supervisor relaunches onto newer versions and falls back when one cras
 		selfVersion: '3.11.0',
 		enabled: true,
 		store,
-		fetchFn: registry({ version: '3.16.1' }),
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '3.16.1' }),
 		deps,
 	})
 	const first = update.readCurrent(store)!
@@ -499,7 +587,8 @@ test('a startup refusal (lock held, offline) does not count against the version'
 		selfVersion: '3.11.0',
 		enabled: true,
 		store,
-		fetchFn: registry({ version: '3.16.1' }),
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '3.16.1' }),
 		deps,
 	})
 	const first = update.readCurrent(store)!
@@ -537,7 +626,8 @@ test('a failing check is logged and retried instead of stopping the updater', as
 		onReady: () => {},
 		// A store path that cannot be created makes the check throw.
 		store: join(writeBlocker(), 'store'),
-		fetchFn: registry({ version: '3.16.1' }),
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '3.16.1' }),
 		deps,
 		firstDelayMs: 0,
 		intervalMs: 20,
@@ -569,7 +659,8 @@ test('the idle deadline forces the update and says so', async () => {
 				resolve()
 			},
 			store,
-			fetchFn: registry({ version: '3.16.1' }),
+			env: testReleaseEnv,
+			fetchFn: githubReleases({ version: '3.16.1' }),
 			deps,
 			firstDelayMs: 0,
 			idlePollMs: 5,
@@ -676,7 +767,8 @@ test('the updater logs a check that found nothing newer, once, and a skipped bad
 		log: (line) => lines.push(line),
 		onReady: () => {},
 		store,
-		fetchFn: registry({ version: '3.11.0' }),
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '3.11.0' }),
 		deps,
 		firstDelayMs: 3_600_000,
 	})
@@ -685,7 +777,9 @@ test('the updater logs a check that found nothing newer, once, and a skipped bad
 	updater.stop()
 	assert.equal(
 		lines.filter((line) =>
-			line.includes('checked npm; kody 3.11.0 is current (latest is 3.11.0)'),
+			line.includes(
+				'checked Rhino GitHub Releases; kody 3.11.0 is current (latest is 3.11.0)',
+			),
 		).length,
 		1,
 		lines.join('\n'),
@@ -703,7 +797,8 @@ test('the updater logs a check that found nothing newer, once, and a skipped bad
 		log: (line) => skipped.push(line),
 		onReady: () => {},
 		store,
-		fetchFn: registry({ version: '3.12.0' }),
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '3.12.0' }),
 		deps,
 		firstDelayMs: 3_600_000,
 	})
@@ -717,4 +812,201 @@ test('the updater logs a check that found nothing newer, once, and a skipped bad
 		skipped.join('\n'),
 		/kody 3\.12\.0 failed to start on this machine before, so it is skipped/,
 	)
+})
+
+test('upgrades from 0.0.0-semantically-released to 4.0.<n>, never downgrades, and reuses hoisted esbuild@0.28.2', async () => {
+	assert.equal(update.isNewer('4.0.42', '0.0.0-semantically-released'), true)
+	assert.equal(update.isNewer('4.0.41', '4.0.42'), false)
+	assert.equal(update.isNewer('3.85.1', '4.0.42'), false)
+
+	const workspaceRoot = mkdtempSync(join(tmpdir(), 'kody-hoisted-esbuild-'))
+	const esbuildDir = join(workspaceRoot, 'node_modules', 'esbuild')
+	const cliDir = join(workspaceRoot, 'packages', 'cli')
+	mkdirSync(join(esbuildDir, 'bin'), { recursive: true })
+	mkdirSync(join(cliDir, 'dist'), { recursive: true })
+	writeFileSync(
+		join(esbuildDir, 'package.json'),
+		JSON.stringify({ name: 'esbuild', version: '0.28.2' }),
+	)
+	writeFileSync(join(esbuildDir, 'bin', 'esbuild'), 'stub')
+	writeFileSync(
+		join(cliDir, 'package.json'),
+		JSON.stringify({
+			name: '@kodycodes/cli',
+			version: '0.0.0-semantically-released',
+			dependencies: { esbuild: '^0.28.2' },
+		}),
+	)
+	writeFileSync(join(cliDir, 'dist', 'bin.js'), '')
+
+	const tarball = cliTarball(
+		'4.0.42',
+		{},
+		{ dependencies: { esbuild: '^0.28.2' } },
+	)
+	const store = freshStore()
+	const result = await update.checkForUpdate({
+		selfVersion: '0.0.0-semantically-released',
+		enabled: true,
+		store,
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '4.0.42', tarball }),
+		deps: {
+			smokeTest: smokeOk,
+			runningEntry: join(cliDir, 'dist', 'bin.js'),
+			npmInstall: () =>
+				assert.fail(
+					'npmInstall must not run when hoisted esbuild@0.28.2 satisfies ^0.28.2',
+				),
+		},
+	})
+	assert.equal(result.kind, 'ready')
+	assert.equal(update.readCurrent(store)?.version, '4.0.42')
+	const copiedEsbuild = JSON.parse(
+		readFileSync(
+			join(
+				store,
+				'versions',
+				'4.0.42',
+				'node_modules',
+				'esbuild',
+				'package.json',
+			),
+			'utf8',
+		),
+	) as { version: string }
+	assert.equal(copiedEsbuild.version, '0.28.2')
+
+	const counts = { meta: 0, tarball: 0 }
+	const noDowngrade = await update.checkForUpdate({
+		selfVersion: '4.0.42',
+		enabled: true,
+		store,
+		env: testReleaseEnv,
+		fetchFn: githubReleases({ version: '4.0.41', counts }),
+		deps,
+	})
+	assert.deepEqual(noDowngrade, { kind: 'up-to-date', latest: '4.0.41' })
+	assert.equal(counts.tarball, 0)
+})
+
+test('missing, malformed, or mismatched SHA-256 fails closed before extraction', async () => {
+	for (const scenario of [
+		{
+			name: 'missing checksum asset',
+			checksumStatus: 404,
+			expectTarballFetch: false,
+		},
+		{
+			name: 'malformed checksum asset',
+			checksumText: 'not-a-valid-sha256\n',
+			expectTarballFetch: false,
+		},
+		{
+			name: 'mismatched checksum digest',
+			checksumText: `${'a'.repeat(64)}  kodycodes-cli-4.0.50.tgz\n`,
+			expectTarballFetch: true,
+		},
+	]) {
+		const store = freshStore()
+		const counts = { meta: 0, tarball: 0 }
+		const result = await update.checkForUpdate({
+			selfVersion: '4.0.1',
+			enabled: true,
+			store,
+			env: testReleaseEnv,
+			fetchFn: githubReleases({
+				version: '4.0.50',
+				...(scenario.checksumStatus
+					? { checksumStatus: scenario.checksumStatus }
+					: {}),
+				...(scenario.checksumText
+					? { checksumText: scenario.checksumText }
+					: {}),
+				counts,
+			}),
+			deps,
+		})
+		assert.equal(result.kind, 'failed', scenario.name)
+		assert.equal(update.readCurrent(store), null, scenario.name)
+		assert.equal(
+			existsSync(join(store, 'versions', '4.0.50')),
+			false,
+			scenario.name,
+		)
+		assert.equal(
+			counts.tarball,
+			scenario.expectTarballFetch ? 1 : 0,
+			scenario.name,
+		)
+	}
+})
+
+test('tokens never appear in daemon logs, errors, or persisted update-state.json', async () => {
+	const secretToken = 'ghp_SecretTokenValue1234567890abcdef'
+	const store = freshStore()
+	const lines: Array<string> = []
+	const throwingFetch = (async () => {
+		throw new Error(
+			`network error using Bearer ${secretToken} and raw ${secretToken}`,
+		)
+	}) as typeof fetch
+
+	const checkResult = await update.checkForUpdate({
+		selfVersion: '4.0.1',
+		enabled: true,
+		store,
+		env: { RHINO_CLI_RELEASE_TOKEN: secretToken },
+		fetchFn: throwingFetch,
+		deps,
+	})
+	assert.equal(checkResult.kind, 'failed')
+	assert.doesNotMatch(
+		(checkResult as { error: string }).error,
+		new RegExp(secretToken),
+	)
+
+	const updater = update.startDaemonUpdater({
+		selfVersion: '4.0.1',
+		setting: async () => ({ enabled: true, source: 'default' }),
+		busy: () => ({ runs: 0, background: 0 }),
+		log: (line) => lines.push(line),
+		onReady: () => {},
+		store,
+		env: { RHINO_CLI_RELEASE_TOKEN: secretToken },
+		fetchFn: (async (url: string | URL) => {
+			if (String(url).includes('/releases?')) {
+				return Response.json([
+					{
+						tag_name: 'cli-v4.0.60',
+						draft: false,
+						prerelease: false,
+						assets: [
+							{
+								name: 'kodycodes-cli-4.0.60.tgz',
+								url: 'https://api.github.com/repos/NyneEleven-Labs/rhino/releases/assets/1',
+							},
+							{
+								name: 'kodycodes-cli-4.0.60.tgz.sha256',
+								url: 'https://api.github.com/repos/NyneEleven-Labs/rhino/releases/assets/2',
+							},
+						],
+					},
+				])
+			}
+			throw new Error(`download failed with token=${secretToken}`)
+		}) as typeof fetch,
+		deps,
+		firstDelayMs: 3_600_000,
+	})
+	const second = await updater.checkNow()
+	updater.stop()
+	assert.equal(second.kind, 'failed')
+	assert.doesNotMatch(
+		(second as { error: string }).error,
+		new RegExp(secretToken),
+	)
+	assert.doesNotMatch(lines.join('\n'), new RegExp(secretToken))
+	const persistedState = readFileSync(join(store, 'update-state.json'), 'utf8')
+	assert.doesNotMatch(persistedState, new RegExp(secretToken))
 })

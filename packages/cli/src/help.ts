@@ -121,7 +121,7 @@ Usage:
   context's server grant (\`kody context grant allow\`, needs Contribute
   or Manage on the context, same as executionContextUpdate). \`kody update\`
   installs the latest CLI and restarts services after runs in flight finish.
-  Every daemon also auto-updates: it checks npm on start and every ~4h,
+  Every daemon also auto-updates: it checks Rhino GitHub Releases on start and every ~4h,
   installs the verified new version, and relaunches once runs and background
   commands finish. \`kody daemon auto-update off\` turns it off on this machine.
 

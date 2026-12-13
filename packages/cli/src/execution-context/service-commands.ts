@@ -10,9 +10,27 @@ import { killProcessTree } from '../process-tree.js'
 import { describeHolder, lockPathFor, runnerLockHolder } from './runner-lock.js'
 import { daemonHealth } from './health.js'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import {
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	readdirSync,
+	rmSync,
+	writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
+import {
+	downloadVerifiedForkCliRelease,
+	fetchLatestForkCliRelease,
+	prepareNpmLaunch,
+	resolveGitHubReleaseToken,
+	rhinoReleaseRepo,
+	sanitizeReleaseError,
+	type GhAuthTokenRunner,
+} from './rhino-releases.js'
 import {
 	contextDir,
 	contextsDir,
@@ -57,6 +75,17 @@ import {
 } from './service-env.js'
 import { validateServiceEnvKey } from './service-env-keys.js'
 
+type UpdateCommandOverrides = {
+	env?: NodeJS.ProcessEnv
+	apiOrigin?: string
+	repo?: string
+	tempRoot?: string
+	npmPath?: string
+	runGhAuthToken?: GhAuthTokenRunner
+	spawnSyncFn?: typeof spawnSync
+	exists?: (path: string) => boolean
+}
+
 export type ServiceCommandEnv = {
 	apiUrl: string
 	clientVersion: string
@@ -74,6 +103,8 @@ export type ServiceCommandEnv = {
 	tmpDir?: string | null
 	/** How long install waits for the service to report it is up. */
 	startupWaitMs?: number
+	fetchFn?: typeof fetch
+	update?: UpdateCommandOverrides
 }
 
 export function terminalConfirm() {
@@ -430,7 +461,7 @@ function formatAutoUpdateLine(
 ) {
 	const lines = [
 		status.enabled
-			? `  Auto-update: on. The daemon checks npm every ~4h and moves onto new versions after runs finish (off: kody daemon auto-update off).`
+			? `  Auto-update: on. The daemon checks Rhino GitHub Releases every ~4h and moves onto new versions after runs finish (off: kody daemon auto-update off).`
 			: `  Auto-update: off${status.source === 'env' ? ' (KODY_DAEMON_AUTO_UPDATE)' : ''}. Turn it on with: kody daemon auto-update on`,
 	]
 	if (status.lastCheckAt) {
@@ -990,28 +1021,88 @@ export async function offerUninstallAfterRevoke(
 }
 
 /**
- * `kody update`: install the latest CLI globally, then let the new CLI
+ * `kody update`: download and SHA-256-verify the latest fork CLI release from
+ * Rhino GitHub Releases, install that tarball globally, then let the new CLI
  * repair each installed service, which restarts it after runs in flight
  * finish.
  */
 export async function runUpdate(env: ServiceCommandEnv) {
 	const how = ephemeral(env)
+	const repo = env.update?.repo ?? rhinoReleaseRepo
 	if (how) {
 		env.write(
-			`This kody runs from ${how}, which always fetches the latest version. For a background service, install it globally:\n  npm install -g @kodycodes/cli\n`,
+			`This kody runs from ${how}. For a Rhino background service, install a verified @kodycodes/cli tarball from ${repo} GitHub Releases globally (e.g. npm install -g ./kodycodes-cli-<version>.tgz).\n`,
 		)
 		return 0
 	}
-	env.write('Installing the latest @kodycodes/cli globally...\n')
-	const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-	const installed = spawnSync(npm, ['install', '-g', '@kodycodes/cli@latest'], {
-		stdio: 'inherit',
-		shell: process.platform === 'win32',
-	})
-	if (installed.status !== 0) {
-		throw new Error(
-			`npm install -g @kodycodes/cli@latest failed${installed.error ? ` (${installed.error.message})` : ''}. Fix the npm error above and run \`kody update\` again.`,
+	const updateEnv = env.update?.env ?? process.env
+	const platform = env.platform ?? process.platform
+	const spawnSyncImpl = env.update?.spawnSyncFn ?? spawnSync
+	const nodePath = env.nodePath ?? process.execPath
+	env.write(
+		`Checking Rhino GitHub Releases (${repo}) for the latest @kodycodes/cli...\n`,
+	)
+	let token = ''
+	let verified: Awaited<ReturnType<typeof downloadVerifiedForkCliRelease>>
+	try {
+		const resolved = await resolveGitHubReleaseToken({
+			env: updateEnv,
+			platform,
+			...(env.update?.runGhAuthToken
+				? { runGhAuthToken: env.update.runGhAuthToken }
+				: {}),
+		})
+		token = resolved.token
+		const release = await fetchLatestForkCliRelease({
+			token,
+			repo,
+			...(env.fetchFn ? { fetchFn: env.fetchFn } : {}),
+			...(env.update?.apiOrigin ? { apiOrigin: env.update.apiOrigin } : {}),
+		})
+		env.write(
+			`Downloading and verifying @kodycodes/cli ${release.version} from Rhino GitHub Releases...\n`,
 		)
+		verified = await downloadVerifiedForkCliRelease({
+			release,
+			token,
+			...(env.fetchFn ? { fetchFn: env.fetchFn } : {}),
+			...(env.update?.apiOrigin ? { apiOrigin: env.update.apiOrigin } : {}),
+		})
+	} catch (error) {
+		throw new Error(sanitizeReleaseError(error, token))
+	}
+	const tempDir = mkdtempSync(
+		join(env.update?.tempRoot ?? tmpdir(), 'kody-update-'),
+	)
+	const tarballPath = join(tempDir, verified.tarballName)
+	try {
+		writeFileSync(tarballPath, verified.tarball)
+		env.write(
+			`Installing verified @kodycodes/cli ${verified.version} globally...\n`,
+		)
+		const launch = prepareNpmLaunch({
+			args: ['install', '-g', tarballPath],
+			...(env.update?.npmPath ? { npmPath: env.update.npmPath } : {}),
+			allowFallbackName: true,
+			env: updateEnv,
+			platform,
+			execPath: nodePath,
+			...(env.update?.exists ? { exists: env.update.exists } : {}),
+		})!
+		const installed = spawnSyncImpl(launch.file, launch.argv, {
+			stdio: 'inherit',
+			...(launch.verbatim ? { windowsVerbatimArguments: true } : {}),
+		})
+		if (installed.status !== 0) {
+			throw new Error(
+				sanitizeReleaseError(
+					`npm install -g ${tarballPath} failed${installed.error ? ` (${installed.error.message})` : ''}. Fix the npm error above and run \`kody update\` again.`,
+					token,
+				),
+			)
+		}
+	} finally {
+		rmSync(tempDir, { recursive: true, force: true })
 	}
 	const manager = serviceManagerFor(env.platform)
 	const services = manager
@@ -1023,8 +1114,8 @@ export async function runUpdate(env: ServiceCommandEnv) {
 		: []
 	let restarted = 0
 	for (const ecid of services) {
-		const repaired = spawnSync(
-			process.execPath,
+		const repaired = spawnSyncImpl(
+			nodePath,
 			[
 				program(env).entry,
 				'daemon',
@@ -1043,11 +1134,17 @@ export async function runUpdate(env: ServiceCommandEnv) {
 				`Could not restart the service for ${ecid}. Check it with: kody daemon status --context ${ecid}\n`,
 			)
 	}
-	const version = spawnSync(process.execPath, [program(env).entry, 'version'], {
-		encoding: 'utf8',
-	}).stdout.trim()
+	const versionResult = spawnSyncImpl(
+		nodePath,
+		[program(env).entry, 'version'],
+		{
+			encoding: 'utf8',
+		},
+	)
+	const version =
+		typeof versionResult.stdout === 'string' ? versionResult.stdout.trim() : ''
 	env.write(
-		`kody is now ${version || 'up to date'}.${restarted === 0 ? '' : ` Restarted ${restarted} service(s) onto it.`}\n`,
+		`kody is now ${version || verified.version}.${restarted === 0 ? '' : ` Restarted ${restarted} service(s) onto it.`}\n`,
 	)
 	return restarted === services.length ? 0 : 1
 }

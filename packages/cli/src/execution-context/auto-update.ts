@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import {
 	cpSync,
 	existsSync,
@@ -13,22 +13,30 @@ import {
 } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { delimiter, dirname, isAbsolute, join, normalize, sep } from 'node:path'
+import { dirname, isAbsolute, join, normalize, sep } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import semver from 'semver'
 import { killProcessTree } from '../process-tree.js'
 import { cliConfigDir } from '../store.js'
+import {
+	downloadVerifiedForkCliRelease,
+	fetchLatestForkCliRelease,
+	prepareNpmLaunch,
+	resolveGitHubReleaseToken,
+	sanitizeReleaseError,
+	type GhAuthTokenRunner,
+} from './rhino-releases.js'
 
 /**
- * Daemon auto-update: every few hours (and on start) the daemon asks npm for
- * the newest @kodycodes/cli, installs a verified copy into a Kody-managed
- * store, and relaunches onto it once runs in flight are done. The store is
- * shared by every daemon on this machine (services, terminals, the desktop
- * app), so they all converge on the same version.
+ * Daemon auto-update: every few hours (and on start) the daemon checks
+ * Rhino GitHub Releases (`NyneEleven-Labs/rhino`) for the newest
+ * @kodycodes/cli, verifies its SHA-256 digest, installs a copy into a
+ * Kody-managed store, and relaunches onto it once runs in flight are done.
+ * The store is shared by every daemon on this machine (services, terminals,
+ * the desktop app), so they all converge on the same version.
  */
 
 const packageName = '@kodycodes/cli'
-const registryUrl = 'https://registry.npmjs.org'
 /** A daemon exits with this to ask its supervisor to relaunch it (newer CLI). */
 export const relaunchExitCode = 75
 /**
@@ -45,7 +53,6 @@ const checkIntervalMs = 4 * 60 * 60_000
 const checkJitterMs = 30 * 60_000
 /** A newer version waits at most this long for runs and background commands. */
 const maxIdleWaitMs = 24 * 60 * 60_000
-const maxTarballBytes = 64 * 1024 * 1024
 /** A relaunched daemon that exits on its own within this window failed to start. */
 const healthyAfterMs = 60_000
 
@@ -260,72 +267,12 @@ export function autoUpdateSetting(
 	return { enabled: true, source: 'default' }
 }
 
-// --- registry -----------------------------------------------------------
+// --- release metadata ---------------------------------------------------
 
 export type PublishedVersion = {
 	version: string
 	tarball: string
 	integrity: string
-}
-
-/** The `latest` dist-tag, checked for a sha512 integrity and an npm-hosted tarball. */
-async function fetchLatestVersion(input: {
-	fetchFn?: typeof fetch
-	registry?: string
-	timeoutMs?: number
-}): Promise<PublishedVersion> {
-	const registry = (input.registry ?? registryUrl).replace(/\/$/, '')
-	const response = await (input.fetchFn ?? fetch)(
-		`${registry}/${packageName.replace('/', '%2F')}/latest`,
-		{
-			headers: { accept: 'application/json' },
-			signal: AbortSignal.timeout(input.timeoutMs ?? 30_000),
-		},
-	)
-	if (!response.ok) throw new Error(`npm registry answered ${response.status}`)
-	const body = (await response.json()) as {
-		name?: unknown
-		version?: unknown
-		dist?: { tarball?: unknown; integrity?: unknown }
-	}
-	if (body.name !== packageName) throw new Error('npm returned another package')
-	if (typeof body.version !== 'string' || !semver.valid(body.version)) {
-		throw new Error('npm returned no valid version')
-	}
-	const integrity = body.dist?.integrity
-	const tarball = body.dist?.tarball
-	if (typeof integrity !== 'string' || !integrity.startsWith('sha512-')) {
-		throw new Error(`npm lists no sha512 integrity for ${body.version}`)
-	}
-	if (
-		typeof tarball !== 'string' ||
-		new URL(tarball).origin !== new URL(registry).origin
-	) {
-		throw new Error(`npm lists an unexpected tarball URL for ${body.version}`)
-	}
-	return { version: body.version, tarball, integrity }
-}
-
-/** Downloads the tarball and checks it against the registry's sha512 integrity. */
-async function downloadVerified(input: {
-	published: PublishedVersion
-	fetchFn?: typeof fetch
-}) {
-	const response = await (input.fetchFn ?? fetch)(input.published.tarball, {
-		signal: AbortSignal.timeout(5 * 60_000),
-	})
-	if (!response.ok)
-		throw new Error(`tarball download answered ${response.status}`)
-	const bytes = Buffer.from(await response.arrayBuffer())
-	if (bytes.byteLength > maxTarballBytes)
-		throw new Error('tarball is too large')
-	const actual = `sha512-${createHash('sha512').update(bytes).digest('base64')}`
-	if (actual !== input.published.integrity) {
-		throw new Error(
-			`integrity mismatch for ${input.published.version}: npm lists ${input.published.integrity}, the download is ${actual}`,
-		)
-	}
-	return bytes
 }
 
 // --- tarball ------------------------------------------------------------
@@ -468,23 +415,6 @@ function linkDependenciesFrom(input: {
 	}
 }
 
-/** npm next to node, on PATH, or in the usual install folders. */
-function findNpm(env: NodeJS.ProcessEnv = process.env) {
-	const bin = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-	const dirs = [
-		...(process.versions.electron ? [] : [dirname(process.execPath)]),
-		...(env.PATH ?? '').split(delimiter),
-		'/opt/homebrew/bin',
-		'/usr/local/bin',
-		'/usr/bin',
-	].filter(Boolean)
-	for (const dir of dirs) {
-		const candidate = join(dir, bin)
-		if (existsSync(candidate)) return candidate
-	}
-	return null
-}
-
 type StepResult = { ok: boolean; output: string }
 
 export type InstallDeps = {
@@ -502,7 +432,13 @@ export type InstallDeps = {
 function runStep(
 	command: string,
 	args: Array<string>,
-	options: { timeoutMs: number; env?: NodeJS.ProcessEnv; shell?: boolean },
+	options: {
+		timeoutMs: number
+		env?: NodeJS.ProcessEnv
+		windowsVerbatimArguments?: boolean
+		windowsHide?: boolean
+		spawnFn?: typeof spawn
+	},
 ) {
 	return new Promise<{ code: number | null; output: string }>((resolve) => {
 		let output = ''
@@ -513,10 +449,13 @@ function runStep(
 			clearTimeout(timer)
 			resolve({ code, output: `${output}${extra}` })
 		}
-		const child = spawn(command, args, {
+		const child = (options.spawnFn ?? spawn)(command, args, {
 			stdio: ['ignore', 'pipe', 'pipe'],
 			...(options.env ? { env: options.env } : {}),
-			...(options.shell ? { shell: true } : {}),
+			...(options.windowsVerbatimArguments
+				? { windowsVerbatimArguments: true }
+				: {}),
+			...(options.windowsHide ? { windowsHide: true } : {}),
 		})
 		const append = (chunk: Buffer) => {
 			output = `${output}${chunk.toString('utf8')}`.slice(-8000)
@@ -545,20 +484,18 @@ async function defaultSmokeTest(entry: string) {
 	return { ok: result.code === 0, output: result.output }
 }
 
-async function defaultNpmInstall(input: {
+export async function defaultNpmInstall(input: {
 	prefix: string
 	tarballPath: string
+	env?: NodeJS.ProcessEnv
+	platform?: NodeJS.Platform
+	npmPath?: string
+	execPath?: string
+	exists?: (path: string) => boolean
+	spawnFn?: typeof spawn
 }) {
-	const npm = findNpm()
-	if (!npm) {
-		return {
-			ok: false,
-			output: 'npm was not found to install its dependencies',
-		}
-	}
-	const result = await runStep(
-		npm,
-		[
+	const launch = prepareNpmLaunch({
+		args: [
 			'install',
 			'--prefix',
 			input.prefix,
@@ -569,8 +506,26 @@ async function defaultNpmInstall(input: {
 			'--omit=dev',
 			input.tarballPath,
 		],
-		{ timeoutMs: 10 * 60_000, shell: process.platform === 'win32' },
-	)
+		allowFallbackName: false,
+		...(input.npmPath ? { npmPath: input.npmPath } : {}),
+		...(input.env ? { env: input.env } : {}),
+		...(input.platform ? { platform: input.platform } : {}),
+		...(input.execPath ? { execPath: input.execPath } : {}),
+		...(input.exists ? { exists: input.exists } : {}),
+	})
+	if (!launch) {
+		return {
+			ok: false,
+			output: 'npm was not found to install its dependencies',
+		}
+	}
+	const result = await runStep(launch.file, launch.argv, {
+		timeoutMs: 10 * 60_000,
+		windowsVerbatimArguments: launch.verbatim,
+		windowsHide: true,
+		...(input.env ? { env: input.env } : {}),
+		...(input.spawnFn ? { spawnFn: input.spawnFn } : {}),
+	})
 	return { ok: result.code === 0, output: result.output.slice(-2000) }
 }
 
@@ -751,7 +706,10 @@ export async function checkForUpdate(input: {
 	enabled: boolean
 	store?: string
 	fetchFn?: typeof fetch
-	registry?: string
+	apiOrigin?: string
+	repo?: string
+	env?: NodeJS.ProcessEnv
+	runGhAuthToken?: GhAuthTokenRunner
 	deps?: InstallDeps
 	now?: () => number
 }): Promise<CheckResult> {
@@ -763,14 +721,22 @@ export async function checkForUpdate(input: {
 		store,
 	})
 	if (installed) return { kind: 'ready', current: installed }
-	let published: PublishedVersion
+	let token = ''
+	let release: Awaited<ReturnType<typeof fetchLatestForkCliRelease>>
 	try {
-		published = await fetchLatestVersion({
+		const resolved = await resolveGitHubReleaseToken({
+			...(input.env ? { env: input.env } : {}),
+			...(input.runGhAuthToken ? { runGhAuthToken: input.runGhAuthToken } : {}),
+		})
+		token = resolved.token
+		release = await fetchLatestForkCliRelease({
+			token,
 			...(input.fetchFn ? { fetchFn: input.fetchFn } : {}),
-			...(input.registry ? { registry: input.registry } : {}),
+			...(input.apiOrigin ? { apiOrigin: input.apiOrigin } : {}),
+			...(input.repo ? { repo: input.repo } : {}),
 		})
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error)
+		const message = sanitizeReleaseError(error, token)
 		updateState(store, (state) => ({
 			...state,
 			lastCheckAt: new Date(now()).toISOString(),
@@ -781,56 +747,62 @@ export async function checkForUpdate(input: {
 	updateState(store, (state) => ({
 		...state,
 		lastCheckAt: new Date(now()).toISOString(),
-		lastLatest: published.version,
+		lastLatest: release.version,
 		lastError: null,
 	}))
-	if (!isNewer(published.version, input.selfVersion)) {
-		return { kind: 'up-to-date', latest: published.version }
+	if (!isNewer(release.version, input.selfVersion)) {
+		return { kind: 'up-to-date', latest: release.version }
 	}
 	const state = readUpdateState(store)
-	if (state.bad?.includes(published.version)) {
-		return { kind: 'up-to-date', latest: published.version, skippedBad: true }
+	if (state.bad?.includes(release.version)) {
+		return { kind: 'up-to-date', latest: release.version, skippedBad: true }
 	}
-	const failure = state.failures?.[published.version]
+	const failure = state.failures?.[release.version]
 	if (failure && Date.parse(failure.nextAttemptAt) > now()) {
 		return {
 			kind: 'backoff',
-			version: published.version,
+			version: release.version,
 			until: failure.nextAttemptAt,
 		}
 	}
 	const result = await withStoreLock(store, async (): Promise<CheckResult> => {
 		try {
-			const tarball = await downloadVerified({
-				published,
+			const verified = await downloadVerifiedForkCliRelease({
+				release,
+				token,
+				...(input.apiOrigin ? { apiOrigin: input.apiOrigin } : {}),
 				...(input.fetchFn ? { fetchFn: input.fetchFn } : {}),
 			})
 			const current = await installVersion({
 				store,
-				published,
-				tarball,
+				published: {
+					version: verified.version,
+					tarball: release.tarballUrl,
+					integrity: verified.integrity,
+				},
+				tarball: verified.tarball,
 				...(input.deps ? { deps: input.deps } : {}),
 			})
 			updateState(store, (s) => {
-				const { [published.version]: _, ...failures } = s.failures ?? {}
+				const { [release.version]: _, ...failures } = s.failures ?? {}
 				return { ...s, failures }
 			})
 			recordEvent(store, {
 				at: new Date(now()).toISOString(),
 				from: input.selfVersion,
-				to: published.version,
+				to: release.version,
 				outcome: 'installed',
 			})
 			return { kind: 'ready', current }
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error)
+			const message = sanitizeReleaseError(error, token)
 			const count = (failure?.count ?? 0) + 1
 			updateState(store, (s) => ({
 				...s,
 				lastError: message,
 				failures: {
 					...s.failures,
-					[published.version]: {
+					[release.version]: {
 						count,
 						nextAttemptAt: new Date(now() + backoffMs(count)).toISOString(),
 						error: message,
@@ -840,11 +812,11 @@ export async function checkForUpdate(input: {
 			recordEvent(store, {
 				at: new Date(now()).toISOString(),
 				from: input.selfVersion,
-				to: published.version,
+				to: release.version,
 				outcome: 'failed',
 				detail: message.slice(0, 500),
 			})
-			return { kind: 'failed', version: published.version, error: message }
+			return { kind: 'failed', version: release.version, error: message }
 		}
 	})
 	return result ?? { kind: 'busy' }
@@ -965,6 +937,10 @@ export function startDaemonUpdater(input: {
 	onReady: (current: CurrentVersion, forced: boolean) => void
 	store?: string
 	fetchFn?: typeof fetch
+	apiOrigin?: string
+	repo?: string
+	env?: NodeJS.ProcessEnv
+	runGhAuthToken?: GhAuthTokenRunner
 	deps?: InstallDeps
 	idlePollMs?: number
 	maxIdleWaitMs?: number
@@ -1030,6 +1006,10 @@ export function startDaemonUpdater(input: {
 			enabled: setting.enabled,
 			...(input.store ? { store: input.store } : {}),
 			...(input.fetchFn ? { fetchFn: input.fetchFn } : {}),
+			...(input.apiOrigin ? { apiOrigin: input.apiOrigin } : {}),
+			...(input.repo ? { repo: input.repo } : {}),
+			...(input.env ? { env: input.env } : {}),
+			...(input.runGhAuthToken ? { runGhAuthToken: input.runGhAuthToken } : {}),
 			...(input.deps ? { deps: input.deps } : {}),
 		})
 		const line =
@@ -1042,7 +1022,7 @@ export function startDaemonUpdater(input: {
 						: result.kind === 'up-to-date' && result.skippedBad
 							? `Auto-update: kody ${result.latest} failed to start on this machine before, so it is skipped. Staying on ${input.selfVersion} until a newer release.`
 							: result.kind === 'up-to-date'
-								? `Auto-update: checked npm; kody ${input.selfVersion} is current (latest is ${result.latest}).`
+								? `Auto-update: checked Rhino GitHub Releases; kody ${input.selfVersion} is current (latest is ${result.latest}).`
 								: ''
 		if (line && line !== reported) input.log(line)
 		reported = line
@@ -1058,7 +1038,7 @@ export function startDaemonUpdater(input: {
 			result = await running
 		} catch (error) {
 			input.log(
-				`Auto-update: check failed: ${error instanceof Error ? error.message : String(error)}. Staying on ${input.selfVersion}; retrying later.`,
+				`Auto-update: check failed: ${sanitizeReleaseError(error)}. Staying on ${input.selfVersion}; retrying later.`,
 			)
 			schedule(input.intervalMs ?? nextCheckDelay(false))
 			return

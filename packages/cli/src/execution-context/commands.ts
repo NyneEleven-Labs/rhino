@@ -236,6 +236,7 @@ async function runCommand(
 		...(input.values.json ? { json: true } : {}),
 		...(input.values.yes ? { yes: true } : {}),
 		confirm: input.values.json ? null : terminalConfirm(),
+		...(input.fetchFn ? { fetchFn: input.fetchFn } : {}),
 		...input.service,
 	}
 	// Remove when: nothing still passes --max-concurrent to `kody daemon`:
