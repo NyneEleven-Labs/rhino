@@ -328,6 +328,19 @@ The floor is `0.35.5` for:
 
 The upper bound `<1.0.0` keeps the override within the same major version.
 
+### `ws` → `>=8.23.0 <9.0.0`
+
+Keeps the transitive `ws` copy (via `miniflare` and `@cloudflare/vite-plugin`)
+at or above the current advisory floor. Upstream `miniflare` and
+`@cloudflare/vite-plugin` pin `ws@8.21.0` exactly, so this override cannot be
+removed until they depend on `ws@>=8.23.0`.
+
+- [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr) —
+  memory exhaustion DoS via unbounded automatic pong responses
+  (`>=8.0.0, <8.23.0`)
+
+The upper bound `<9.0.0` keeps the override within the same major version.
+
 ### `fflate` (under `satori`) → `>=0.7.5 <0.8.0`
 
 `satori` pins `fflate` to exactly `0.7.3` (in `satori@0.33.5` and still in the

@@ -153,6 +153,10 @@ purpose.
 | `.github/workflows/weekly-site-perf.yml`                                  | Weekly site perf runs only on `kody-hq/kody`.                                                                                                                                                                                                                                                           |
 | `.github/workflows/latency-bench.yml`                                     | Weekly latency bench runs only on `kody-hq/kody`.                                                                                                                                                                                                                                                       |
 | `.github/workflows/publish-cli.yml`                                       | CLI publish runs only on `kody-hq/kody`.                                                                                                                                                                                                                                                                |
+| `.github/workflows/release-cli-fork.yml`                                  | Additive. Publishes `@kodycodes/cli` `4.0.<run number>` tarballs and SHA-256 files as GitHub Releases on `NyneEleven-Labs/rhino`.                                                                                                                                                                       |
+| `tools/cli-fork-release.ts`                                               | Additive. Stamps, builds, packs, and verifies the fork CLI release, including the `root-rhino-1` build gate.                                                                                                                                                                                            |
+| `tools/cli-fork-release.node.test.ts`                                     | Pins version stamping, checksum, trust-root gate, workflow, and `esbuild` range checks for that release.                                                                                                                                                                                                |
+| `packages/cli/package.json`                                               | `esbuild` range matches the workspace's hoisted `^0.28.2`.                                                                                                                                                                                                                                              |
 | `.github/workflows/publish-mcp-registry.yml`                              | MCP registry publish runs only on `kody-hq/kody`.                                                                                                                                                                                                                                                       |
 | `.github/workflows/desktop-release.yml`                                   | Desktop release runs only on `kody-hq/kody`. It publishes signed builds to `kody-hq/kody-desktop`.                                                                                                                                                                                                      |
 | `packages/desktop/kody-mark.cjs`                                          | Loopback desktop sign-in mark is the Rhino jet. Filename stays.                                                                                                                                                                                                                                         |
@@ -570,6 +574,32 @@ audit bump and preview sweep:
 - Desktop release (`desktop-release.yml`). It publishes signed builds to
   `kody-hq/kody-desktop`. Unsigned desktop binary builds on pull requests stay
   on.
+
+### Fork CLI releases
+
+Upstream publishes `@kodycodes/cli` to npm from `kody-hq/kody`. This fork
+publishes it as GitHub Release assets on `NyneEleven-Labs/rhino` instead, from
+`.github/workflows/release-cli-fork.yml`. Every push to `main` (and a manual
+dispatch) runs `tools/cli-fork-release.ts`, which:
+
+- stamps `packages/cli/package.json` with plain semver `4.0.<run number>` for
+  the build and restores the committed manifest afterward (the committed version
+  stays `0.0.0-semantically-released`, which never ships)
+- builds the CLI and fails unless the bundle pins `root-rhino-1` with public key
+  `zFFzSb9rgMac1PfrrP_LvBOPMEx87-wlB1iCwUXbZq8` (see
+  [Rhino ECP signing and trust](./rhino-ecp-trust.md))
+- fails unless `kody version` prints exactly the stamped version
+- packs `kodycodes-cli-4.0.<run number>.tgz` and writes
+  `kodycodes-cli-4.0.<run number>.tgz.sha256` (`<64-hex>  <filename>`), then
+  verifies the packed name, version, and digest
+
+The workflow attaches both files to a non-draft, non-prerelease release tagged
+`cli-v4.0.<run number>`, with `contents: write` only. Runs queue on one
+concurrency group. Nothing publishes to npm.
+
+`packages/cli/package.json` declares `esbuild` at `^0.28.2`, the same range as
+the root `package.json`, so the hoisted `esbuild@0.28.2` satisfies it and an
+installed CLI reuses it.
 
 Job-level `if` cannot read `secrets` (GitHub rejects the workflow). These checks
 live where the secrets context is allowed, and an empty secret skips the work

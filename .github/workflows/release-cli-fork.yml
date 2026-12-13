@@ -1,0 +1,62 @@
+name: 📦 Release CLI (Rhino)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Overlapping pushes queue so two runs never create the same release.
+concurrency:
+  group: release-cli-fork
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # Upstream publishes @kodycodes/cli to npm from kody-hq/kody. This fork
+    # publishes tarballs as GitHub Release assets instead.
+    if: github.repository == 'NyneEleven-Labs/rhino'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 📦 Checkout
+        uses: actions/checkout@v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: 🧰 Setup
+        uses: ./.github/actions/setup-validate
+
+      # Stamps 4.0.<run number>, builds, checks the root-rhino-1 pin, packs the
+      # tarball and its SHA-256 file, and verifies both. The committed manifest
+      # is restored afterward.
+      - name: 🏗️ Build and verify the CLI release
+        id: build
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run:
+          node tools/cli-fork-release.ts --run-number "$RUN_NUMBER" --out
+          release-assets
+
+      - name: 🚀 Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.build.outputs.version }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tarball="release-assets/kodycodes-cli-${VERSION}.tgz"
+          checksum="${tarball}.sha256"
+          test -f "$tarball"
+          test -f "$checksum"
+          if gh release view "cli-v${VERSION}" > /dev/null 2>&1; then
+            gh release upload "cli-v${VERSION}" "$tarball" "$checksum" --clobber
+          else
+            gh release create "cli-v${VERSION}" "$tarball" "$checksum" \
+              --target "$TARGET_SHA" \
+              --title "@kodycodes/cli ${VERSION}" \
+              --notes "Rhino fork build of @kodycodes/cli ${VERSION} from ${TARGET_SHA}. Verify the tarball against the attached .sha256 file."
+          fi
