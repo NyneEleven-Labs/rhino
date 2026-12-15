@@ -946,6 +946,7 @@ jobs:
           # Worker by hand; this fork copies the GitHub Actions secrets.
           TURNSTILE_SITE_KEY: ${{ secrets.TURNSTILE_SITE_KEY }}
           TURNSTILE_SECRET_KEY: ${{ secrets.TURNSTILE_SECRET_KEY }}
+          RHINO_CLI_RELEASE_TOKEN: ${{ secrets.RHINO_CLI_RELEASE_TOKEN }}
         run: >
           node tools/ci/sync-worker-secrets.ts --env production --config
           "$WRANGLER_CONFIG" --set-from-env COOKIE_SECRET
@@ -970,6 +971,7 @@ jobs:
           --set-from-env-optional CLOUDFLARE_OBSERVABILITY_READ_TOKEN
           --set-from-env-optional PACKAGE_APP_TICKET_KEYS --set-from-env
           TURNSTILE_SITE_KEY --set-from-env TURNSTILE_SECRET_KEY
+          --set-from-env-optional RHINO_CLI_RELEASE_TOKEN
 
       # Runtime-lane secret allowlist (ADR 0016): only the secrets the
       # package runtime lane actually reads. COOKIE_SECRET/SECRET_STORE_KEY
@@ -1057,6 +1059,7 @@ jobs:
           CLOUDFLARE_OBSERVABILITY_READ_TOKEN:
             ${{ secrets.CLOUDFLARE_OBSERVABILITY_READ_TOKEN }}
           ECP_FRAME_SIGNING_KEYS: ${{ secrets.ECP_FRAME_SIGNING_KEYS }}
+          RHINO_CLI_RELEASE_TOKEN: ${{ secrets.RHINO_CLI_RELEASE_TOKEN }}
         run: >
           node tools/ci/sync-worker-secrets.ts
           ${PLATFORM_SECRET_MODE:+$PLATFORM_SECRET_MODE} --env "" --name
@@ -1079,7 +1082,8 @@ jobs:
           OIDC_SIGNING_PRIVATE_KEY_PEM --set-from-env OIDC_SIGNING_KEY_ID
           --set-from-env-optional CLOUDFLARE_CUSTOM_HOSTNAMES_API_TOKEN
           --set-from-env-optional CLOUDFLARE_OBSERVABILITY_READ_TOKEN
-          --set-from-env-optional ECP_FRAME_SIGNING_KEYS
+          --set-from-env-optional ECP_FRAME_SIGNING_KEYS --set-from-env-optional
+          RHINO_CLI_RELEASE_TOKEN
 
       - name: 🗄️ Apply D1 Migrations
         env:
@@ -1863,7 +1867,9 @@ jobs:
             toJSON(secrets.OIDC_SIGNING_PRIVATE_KEY_PEM) }},
             "PACKAGE_APP_TICKET_KEYS": ${{
             toJSON(secrets.PACKAGE_APP_TICKET_KEYS) }}, "PACKAGE_APP_ZONE_ID":
-            ${{ toJSON(secrets.PACKAGE_APP_ZONE_ID) }}, "SECRET_STORE_KEY": ${{
+            ${{ toJSON(secrets.PACKAGE_APP_ZONE_ID) }},
+            "RHINO_CLI_RELEASE_TOKEN": ${{
+            toJSON(secrets.RHINO_CLI_RELEASE_TOKEN) }}, "SECRET_STORE_KEY": ${{
             toJSON(secrets.SECRET_STORE_KEY) }}, "SENTRY_AUTH_TOKEN": ${{
             toJSON(secrets.SENTRY_AUTH_TOKEN) }}, "SENTRY_DSN": ${{
             toJSON(secrets.SENTRY_DSN) }}, "STATUS_INCIDENT_EVENT_SECRET": ${{

@@ -257,7 +257,7 @@ export async function formatContexts(
 		),
 		getChain(db, caller),
 		rows.some((row) => row.client_version)
-			? latestCliVersion()
+			? latestCliVersion(caller.env)
 			: Promise.resolve(null),
 	])
 	const inChain = new Set(
