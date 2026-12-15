@@ -85,3 +85,34 @@ test('production origin secret sync requires Turnstile keys', () => {
 		'TURNSTILE_SECRET_KEY: ${{ secrets.TURNSTILE_SECRET_KEY }}',
 	)
 })
+
+test('production origin and platform sync optional RHINO_CLI_RELEASE_TOKEN while runtime omits it', () => {
+	const text = readFileSync(workflowPath, 'utf8')
+	const deploy = splitJobs(text).find((job) => job.name === 'deploy')
+	expect(deploy).toBeTruthy()
+	const body = deploy?.body ?? ''
+	const originStart = body.indexOf('🔐 Sync Cloudflare Secrets (bulk)')
+	const runtimeStart = body.indexOf(
+		'🔐 Sync Cloudflare Secrets to runtime worker (bulk)',
+	)
+	const platformStart = body.indexOf(
+		'🔐 Sync Cloudflare Secrets to platform worker (bulk)',
+	)
+	const migrationsStart = body.indexOf('🗄️ Apply D1 Migrations')
+	expect(originStart).toBeGreaterThan(-1)
+	expect(runtimeStart).toBeGreaterThan(originStart)
+	expect(platformStart).toBeGreaterThan(runtimeStart)
+	expect(migrationsStart).toBeGreaterThan(platformStart)
+
+	const originSync = body.slice(originStart, runtimeStart)
+	const runtimeSync = body.slice(runtimeStart, platformStart)
+	const platformSync = body.slice(platformStart, migrationsStart)
+
+	for (const sync of [originSync, platformSync]) {
+		expect(sync).toContain(
+			'RHINO_CLI_RELEASE_TOKEN: ${{ secrets.RHINO_CLI_RELEASE_TOKEN }}',
+		)
+		expect(sync).toMatch(/--set-from-env-optional\s+RHINO_CLI_RELEASE_TOKEN\b/)
+	}
+	expect(runtimeSync).not.toContain('RHINO_CLI_RELEASE_TOKEN')
+})

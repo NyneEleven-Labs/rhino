@@ -456,6 +456,10 @@ export const EnvSchema = object({
 	// Dedicated canary OAuth access token for the hourly authenticated MCP
 	// execute fallback. Timestamp-only fleet heartbeat never stores this.
 	MCP_EXECUTE_HEALTH_CANARY_ACCESS_TOKEN: optionalNonEmptyStringSchema,
+	// Optional GitHub token used server-side by latestCliVersion() to query
+	// private NyneEleven-Labs/rhino GitHub Releases so client.outdated tracks
+	// fork releases. Returns null cleanly when unset or blank.
+	RHINO_CLI_RELEASE_TOKEN: optionalNonEmptyStringSchema,
 })
 
 export type AppEnv = InferOutput<typeof EnvSchema>
