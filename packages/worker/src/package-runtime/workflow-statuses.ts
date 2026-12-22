@@ -51,3 +51,23 @@ export function isDeadTerminalWorkflowStatus(
 		(deadTerminalWorkflowStatusValues as ReadonlyArray<string>).includes(status)
 	)
 }
+
+/**
+ * Cloudflare Workflows can report `'running'` while
+ * `DynamicCallableWorkflowBase` is sleeping on `step.sleepUntil(runAt)`.
+ * Normalize that premature `'running'` status to `'waiting'` until `runAt`
+ * arrives, without masking terminal or paused statuses.
+ */
+export function normalizeWorkflowEngineStatusForRunAt(input: {
+	status: string | undefined
+	runAt: string
+	nowMs?: number
+}): string | undefined {
+	if (input.status !== 'running') return input.status
+	const runAtMs = Date.parse(input.runAt)
+	const nowMs = input.nowMs ?? Date.now()
+	if (Number.isFinite(runAtMs) && runAtMs > nowMs) {
+		return 'waiting'
+	}
+	return input.status
+}
