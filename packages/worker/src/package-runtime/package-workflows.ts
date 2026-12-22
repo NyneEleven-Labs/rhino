@@ -115,6 +115,7 @@ import { UserCodeError } from '#worker/user-code-error.ts'
 import { inlineWorkflowNameFallback } from '#universal/workflow-display.ts'
 import {
 	activeWorkflowStatusValues,
+	normalizeWorkflowEngineStatusForRunAt,
 	terminalWorkflowStatusValues,
 	type WorkflowRunStatus,
 	terminalInlineWorkflowErrorPrefix,
@@ -1507,12 +1508,16 @@ export async function createDynamicCallableWorkflow(input: {
 	)
 	const existing = await getExistingWorkflowInstance(workflowBinding, id)
 	if (existing) {
+		const existingStatus = normalizeWorkflowEngineStatusForRunAt({
+			status: existing.status,
+			runAt: payload.runAt,
+		})
 		await projectWorkflowRun({
 			env,
 			userId: input.userId,
 			id,
 			payload,
-			status: existing.status ?? null,
+			status: existingStatus ?? null,
 		})
 		if (idempotencyKeyInput) {
 			const projectedRun = await findWorkflowRunByIdempotencyKey({
@@ -1523,7 +1528,10 @@ export async function createDynamicCallableWorkflow(input: {
 			})
 			if (projectedRun) return createWorkflowCreateResultFromRow(projectedRun)
 		}
-		return createWorkflowCreateResult({ summary: existing, payload })
+		return createWorkflowCreateResult({
+			summary: { ...existing, status: existingStatus },
+			payload,
+		})
 	}
 
 	const reservationProjection = buildWorkflowProjectionUpsert({
@@ -1579,12 +1587,16 @@ export async function createDynamicCallableWorkflow(input: {
 		if (isDuplicateWorkflowInstanceError(error)) {
 			const concurrent = await getExistingWorkflowInstance(workflowBinding, id)
 			if (concurrent) {
+				const concurrentStatus = normalizeWorkflowEngineStatusForRunAt({
+					status: concurrent.status,
+					runAt: payload.runAt,
+				})
 				await projectWorkflowRun({
 					env,
 					userId: input.userId,
 					id,
 					payload,
-					status: concurrent.status ?? null,
+					status: concurrentStatus ?? null,
 				})
 				if (idempotencyKeyInput) {
 					const projectedRun = await findWorkflowRunByIdempotencyKey({
@@ -1598,7 +1610,7 @@ export async function createDynamicCallableWorkflow(input: {
 					}
 				}
 				return createWorkflowCreateResult({
-					summary: concurrent,
+					summary: { ...concurrent, status: concurrentStatus },
 					payload,
 				})
 			}
@@ -1615,13 +1627,17 @@ export async function createDynamicCallableWorkflow(input: {
 		createdAt: reservation.projection.createdAt,
 	})
 	const summary = await readWorkflowInstanceSummary(instance)
-	if (summary.status) {
+	const summaryStatus = normalizeWorkflowEngineStatusForRunAt({
+		status: summary.status,
+		runAt: payload.runAt,
+	})
+	if (summaryStatus) {
 		await projectWorkflowRun({
 			env,
 			userId: input.userId,
 			id,
 			payload,
-			status: summary.status,
+			status: summaryStatus,
 			createdAt: reservation.projection.createdAt,
 		})
 	}
@@ -1634,7 +1650,10 @@ export async function createDynamicCallableWorkflow(input: {
 		})
 		if (projectedRun) return createWorkflowCreateResultFromRow(projectedRun)
 	}
-	return createWorkflowCreateResult({ summary, payload })
+	return createWorkflowCreateResult({
+		summary: { ...summary, status: summaryStatus },
+		payload,
+	})
 }
 
 export type CancelWorkflowRunResult =
@@ -2039,9 +2058,16 @@ async function refreshListedWorkflowRunStatuses(input: {
 				throw error
 			}
 			const summary = await readWorkflowInstanceSummary(instance)
-			if (!summary.status || !knownWorkflowStatuses.has(summary.status)) return
-			if (summary.status === row.status) return
-			row.status = summary.status as WorkflowRunStatus
+			const normalizedStatus = normalizeWorkflowEngineStatusForRunAt({
+				status: summary.status,
+				runAt: row.runAt,
+				nowMs: now.getTime(),
+			})
+			if (!normalizedStatus || !knownWorkflowStatuses.has(normalizedStatus)) {
+				return
+			}
+			if (normalizedStatus === row.status) return
+			row.status = normalizedStatus as WorkflowRunStatus
 			row.updatedAt = now.toISOString()
 			if (terminalWorkflowStatuses.has(row.status) && !row.completedAt) {
 				row.completedAt = row.updatedAt

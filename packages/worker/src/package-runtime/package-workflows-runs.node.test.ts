@@ -7,7 +7,10 @@ import type * as RunKodyRegistry from '#mcp/run-kody-registry.ts'
 import type * as RunRecordsServiceModule from '#worker/run-records/service.ts'
 import { isEntitlementLimitError } from '#worker/entitlements/errors.ts'
 import { planLimits } from '#universal/plans.ts'
-import { activeWorkflowStatusValues } from '#worker/package-runtime/workflow-statuses.ts'
+import {
+	activeWorkflowStatusValues,
+	normalizeWorkflowEngineStatusForRunAt,
+} from '#worker/package-runtime/workflow-statuses.ts'
 import { creatingWorkflowProjectionStatus } from '#worker/run-records/workflow-projection.ts'
 import { runRecordMaxResultSnapshotBytes } from '#worker/run-records/types.ts'
 import { durablePublishWorkflowCode } from '#worker/package-runtime/durable-publish-result.ts'
@@ -1343,4 +1346,183 @@ test('durable publish failures keep platform attribution and report current publ
 		status: 'error',
 		error: { name: 'Error', message },
 	})
+})
+
+test('normalizeWorkflowEngineStatusForRunAt normalizes premature running before runAt without masking terminal or paused statuses', () => {
+	const runAt = '2026-12-22T00:50:52.204Z'
+	const runAtMs = Date.parse(runAt)
+
+	expect(
+		normalizeWorkflowEngineStatusForRunAt({
+			status: 'running',
+			runAt,
+			nowMs: runAtMs - 1,
+		}),
+	).toBe('waiting')
+	expect(
+		normalizeWorkflowEngineStatusForRunAt({
+			status: 'running',
+			runAt,
+			nowMs: runAtMs,
+		}),
+	).toBe('running')
+	expect(
+		normalizeWorkflowEngineStatusForRunAt({
+			status: 'running',
+			runAt,
+			nowMs: runAtMs + 1_000,
+		}),
+	).toBe('running')
+
+	for (const status of [
+		'queued',
+		'waiting',
+		'paused',
+		'waitingForPause',
+		'complete',
+		'errored',
+		'terminated',
+		'cancelled',
+		undefined,
+	] as const) {
+		expect(
+			normalizeWorkflowEngineStatusForRunAt({
+				status,
+				runAt,
+				nowMs: runAtMs - 60_000,
+			}),
+		).toBe(status)
+	}
+
+	expect(
+		normalizeWorkflowEngineStatusForRunAt({
+			status: 'running',
+			runAt: 'not-a-date',
+			nowMs: runAtMs - 60_000,
+		}),
+	).toBe('running')
+})
+
+test('future-scheduled workflows do not project running while sleeping on runAt', async () => {
+	runRecordMocks.resetProjections()
+	const email = 'future-runat@example.com'
+	const userId = testStableUserIdFromEmail(email)
+	const ownerId = ownerIdFromStored(userId)
+	const statusesById = new Map<string, string>()
+	const create = vi.fn(async (input: WorkflowInstanceCreateOptions) => {
+		const id = input.id ?? 'dynwf-generated'
+		statusesById.set(id, 'running')
+		return {
+			id,
+			status: async () => ({ status: statusesById.get(id) ?? 'running' }),
+			terminate: vi.fn(async () => {}),
+		}
+	})
+	const get = vi.fn(async (id: string) => {
+		if (!statusesById.has(id)) {
+			throw new Error('workflow instance does not exist')
+		}
+		return {
+			id,
+			status: async () => ({ status: statusesById.get(id) ?? 'running' }),
+			terminate: vi.fn(async () => {}),
+		}
+	})
+	const env = createWorkflowEnv(
+		{
+			workflow: { create, get } as unknown as Workflow,
+		},
+		createWorkflowRunsDatabase({
+			users: [{ email, plan: 'pro', stable_user_id: userId }],
+		}),
+	)
+	const queueInline = (body: Record<string, unknown>) =>
+		createDynamicCallableWorkflow({
+			env,
+			userId: ownerId,
+			userEmail: email,
+			lineage: sessionRequestLineage(userId),
+			body: { code: inlineCode, ...body } as never,
+		})
+	const findUserRun = (id: string) =>
+		runRecordMocks.listForUser(userId).find((row) => row.id === id)
+	const futureRunAt = '2026-12-22T00:50:52.204Z'
+
+	vi.useFakeTimers()
+	try {
+		vi.setSystemTime(new Date('2026-12-22T00:38:54.675Z'))
+		const withKey = await queueInline({
+			runAt: futureRunAt,
+			idempotencyKey: 'future-runat-with-key',
+		})
+		const withoutKey = await queueInline({
+			runAt: futureRunAt,
+		})
+
+		expect(withKey.status).toBe('waiting')
+		expect(withoutKey.status).toBe('waiting')
+		expect(findUserRun(withKey.id)?.status).toBe('waiting')
+		expect(findUserRun(withoutKey.id)?.status).toBe('waiting')
+
+		// Still before runAt (and past the status refresh TTL): engine reports
+		// running while sleeping on step.sleepUntil(runAt), so refresh keeps waiting.
+		vi.setSystemTime(new Date('2026-12-22T00:40:20.324Z'))
+		const beforeRunAt = await listWorkflowRunsForUser({
+			env,
+			userId: ownerId,
+		})
+		expect(beforeRunAt.map((row) => row.status)).toEqual(['waiting', 'waiting'])
+		expect(
+			await listWorkflowRunsForUser({
+				env,
+				userId: ownerId,
+				filter: { status: 'running' },
+			}),
+		).toEqual([])
+		expect(
+			(
+				await listWorkflowRunsForUser({
+					env,
+					userId: ownerId,
+					filter: { status: 'waiting' },
+				})
+			)
+				.map((row) => row.id)
+				.sort(),
+		).toEqual([withKey.id, withoutKey.id].sort())
+
+		// Terminal and paused statuses before runAt still project immediately.
+		statusesById.set(withoutKey.id, 'cancelled')
+		const pausedRun = await queueInline({
+			runAt: futureRunAt,
+			idempotencyKey: 'future-runat-paused',
+		})
+		statusesById.set(pausedRun.id, 'paused')
+		vi.setSystemTime(new Date('2026-12-22T00:45:00.000Z'))
+		const refreshedBeforeRunAt = await listWorkflowRunsForUser({
+			env,
+			userId: ownerId,
+		})
+		const byIdBeforeRunAt = new Map(
+			refreshedBeforeRunAt.map((row) => [row.id, row]),
+		)
+		expect(byIdBeforeRunAt.get(withoutKey.id)).toMatchObject({
+			status: 'cancelled',
+			completedAt: '2026-12-22T00:45:00.000Z',
+		})
+		expect(byIdBeforeRunAt.get(pausedRun.id)?.status).toBe('paused')
+		expect(byIdBeforeRunAt.get(withKey.id)?.status).toBe('waiting')
+
+		// Once nowMs >= runAt, engine 'running' is projected as 'running'.
+		vi.setSystemTime(new Date(futureRunAt))
+		const atRunAt = await listWorkflowRunsForUser({
+			env,
+			userId: ownerId,
+		})
+		const byIdAtRunAt = new Map(atRunAt.map((row) => [row.id, row]))
+		expect(byIdAtRunAt.get(withKey.id)?.status).toBe('running')
+		expect(findUserRun(withKey.id)?.status).toBe('running')
+	} finally {
+		vi.useRealTimers()
+	}
 })
