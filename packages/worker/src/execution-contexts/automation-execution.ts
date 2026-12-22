@@ -247,6 +247,7 @@ export async function runAutomationOnContext(input: {
 		}
 		case 'queued': {
 			const expiresAt = new Date(routed.expiresAt).toISOString()
+			const contextId = routed.contextId ?? routed.metadata.id
 			return {
 				kind: 'done',
 				result: {
@@ -264,6 +265,7 @@ export async function runAutomationOnContext(input: {
 					state: 'queued',
 					runId: routed.runId,
 					context: routed.contextName,
+					...(contextId ? { contextId } : {}),
 					expiresAt,
 				},
 				metadata: routed.metadata,
