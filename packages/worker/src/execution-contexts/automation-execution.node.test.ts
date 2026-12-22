@@ -1,4 +1,7 @@
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
+import type { McpCallerContext } from '@kody-internal/shared/chat.ts'
+import type { RunRecordHandle } from '#worker/run-records/types.ts'
+import { runAutomationOnContext } from './automation-execution.ts'
 import {
 	automationExecutionSchema,
 	automationQueueDefaultMinutes,
@@ -11,6 +14,17 @@ import {
 	automationTargetId,
 	packageExportSpecifier,
 } from './automation-settings.ts'
+
+const routeExecuteMock = vi.hoisted(() => vi.fn())
+
+vi.mock('./flag.ts', () => ({
+	isExecutionContextsEnabledFor: async () => true,
+}))
+
+vi.mock('./routing.ts', async (original) => ({
+	...(await original<object>()),
+	routeExecute: routeExecuteMock,
+}))
 
 test('execution setting mirrors execute routing rules', () => {
 	expect(
@@ -68,4 +82,52 @@ test('maps declared handler paths to importable package exports', () => {
 	expect(packageExportSpecifier('@me/pkg', './sync')).toBe('kody:@me/pkg/sync')
 	expect(packageExportSpecifier('@me/pkg', '.')).toBe('kody:@me/pkg')
 	expect(automationTargetId({ kind: 'job', jobId: 'job-1' })).toBe('job-1')
+})
+
+test('runAutomationOnContext forwards contextId on queued deferred runs', async () => {
+	const expiresAt = Date.UTC(2026, 11, 22, 4, 0, 0)
+	routeExecuteMock.mockResolvedValueOnce({
+		kind: 'queued',
+		runId: 'run_1',
+		contextId: 'ec_123',
+		contextName: 'ryzen-pilot',
+		expiresAt,
+		metadata: {
+			id: 'ec_123',
+			name: 'ryzen-pilot',
+			yours: true,
+			attempts: [{ target: 'ec_123', name: 'ryzen-pilot', outcome: 'queued' }],
+			fellBackToCloud: false,
+		},
+	})
+
+	const outcome = await runAutomationOnContext({
+		env: { APP_DB: {} } as Env,
+		callerContext: {
+			baseUrl: 'https://kody.example',
+			request: {
+				actor: { userId: 'usr_1', username: 'cam' },
+				org: { id: 'org_1', slug: 'acme' },
+				credential: { kind: 'session', scopes: null, profileId: null },
+			},
+		} as unknown as McpCallerContext,
+		routing: {
+			setting: { context: 'ryzen-pilot', whenOffline: 'queue' },
+			contextCode: 'export default () => {}',
+		},
+		runRecord: { id: 'run_1' } as RunRecordHandle,
+		params: {},
+		waitMs: 5_000,
+	})
+
+	expect(outcome).toMatchObject({
+		kind: 'done',
+		deferred: {
+			state: 'queued',
+			runId: 'run_1',
+			context: 'ryzen-pilot',
+			contextId: 'ec_123',
+			expiresAt: new Date(expiresAt).toISOString(),
+		},
+	})
 })
