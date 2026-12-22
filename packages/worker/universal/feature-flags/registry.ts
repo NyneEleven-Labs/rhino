@@ -166,7 +166,7 @@ export const featureFlagDefinitions = [
 		key: 'repo-push-queue',
 		removeWhen:
 			'Two clean weeks on the queue by git_push error_rate; remove the isolate-local proxy with this flag.',
-		reviewBy: '2026-12-15',
+		reviewBy: '2027-01-15',
 		defaultEnabled: true,
 		description:
 			'Per-repo Durable Object write queue for plain-repo git pushes (git-receive-pack): pushes land in the kody-push-queue Worker (RepoPushQueueV1) and reach Artifacts one at a time in FIFO order, with a 90s per-push budget and a clean 503 + Retry-After instead of a raw busy error. Evaluated per repo: repo allowlist (adminFeatureFlagRepoOverride), then the repo owner override, then the global switch with percentage rollout bucketed by repo, then the audience gate on the repo owner. On for everyone; off repos keep the isolate-local wait-and-retry proxy, which is removed (with this flag) after two clean weeks on the queue. Every push records an observe-only git_push usage event (path, outcome, Durable Object wall time, wait, queue depth, attempts) and an exposure for the repo owner; read queue cost with adminRepoPushQueueCost.',
