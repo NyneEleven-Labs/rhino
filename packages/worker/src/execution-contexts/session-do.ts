@@ -16,7 +16,6 @@ import {
 import { queuedRunState, type QueuedRunState } from './queued-run-state.ts'
 import type { AutomationInternalHandler } from './automation-settings.ts'
 import { fitAuditStrings } from './audit-detail.ts'
-import * as Sentry from '@sentry/cloudflare'
 import { DurableObject } from 'cloudflare:workers'
 import {
 	classifyFrameText,
@@ -81,7 +80,7 @@ import {
 } from './store.ts'
 import { isExecutionContextsEnabledFor } from './flag.ts'
 import { runTiming, type ExecutionContextRunTiming } from './run-timing.ts'
-import { buildSentryOptions } from '#worker/sentry-options.ts'
+import { createTimedWaiter, type TimeoutWaiter } from './waiter-timeout.ts'
 import {
 	type RunRecordHandle,
 	runRecordStaleRunningTtlMsShortLived,
@@ -274,8 +273,6 @@ type RunRow = {
 	started_at: number | null
 }
 
-type Waiter<T> = { resolve: (value: T) => void }
-
 function randomId(prefix: string) {
 	const bytes = new Uint8Array(16)
 	crypto.getRandomValues(bytes)
@@ -406,12 +403,12 @@ function terminalOutcome(state: string): RunHistoryOutcome | null {
 /** How often a live session refreshes execution_contexts.last_seen_at. */
 const lastSeenWriteEveryMs = 60_000
 
-export class ExecutionContextSessionV1Base extends DurableObject<Env> {
+export class ExecutionContextSessionV1 extends DurableObject<Env> {
 	#acceptWaiters = new Map<
 		string,
-		Waiter<{ accepted: boolean; code?: string }>
+		TimeoutWaiter<{ accepted: boolean; code?: string }>
 	>()
-	#resultWaiters = new Map<string, Array<Waiter<boolean>>>()
+	#resultWaiters = new Map<string, Array<TimeoutWaiter<boolean>>>()
 	#frameBudget = new Map<string, { windowStart: number; count: number }>()
 	#signer: Promise<{ kid: string; key: CryptoKey } | null> | null = null
 	#contextKey: Promise<CryptoKey> | null = null
@@ -783,7 +780,7 @@ export class ExecutionContextSessionV1Base extends DurableObject<Env> {
 		return true
 	}
 
-	/** A frame the server cannot send ends the session loudly: log, Sentry, 1011. */
+	/** A frame the server cannot send ends the session loudly: log, 1011. */
 	#failSend(ws: WebSocket, type: string, reason: string, error: unknown) {
 		const ecid = this.#snapshot()?.ecid ?? null
 		if (
@@ -803,12 +800,6 @@ export class ExecutionContextSessionV1Base extends DurableObject<Env> {
 			frameType: type,
 			reason,
 			error: error instanceof Error ? error.message : String(error),
-		})
-		Sentry.withScope((scope) => {
-			scope.setTag('execution_context.operation', 'frame_send')
-			scope.setTag('execution_context.frame_type', type)
-			scope.setContext('execution_context', { ecid, frameType: type, reason })
-			Sentry.captureException(error)
 		})
 		try {
 			ws.close(1011, reason)
@@ -1233,20 +1224,19 @@ export class ExecutionContextSessionV1Base extends DurableObject<Env> {
 			input.runRecord ? JSON.stringify(input.runRecord) : null,
 			now,
 		)
-		const accepted = new Promise<{ accepted: boolean; code?: string }>(
-			(resolve) => {
-				this.#acceptWaiters.set(lease.runId, { resolve })
-				setTimeout(
-					() => {
-						if (this.#acceptWaiters.get(lease.runId)) {
-							this.#acceptWaiters.delete(lease.runId)
-							resolve({ accepted: false, code: 'timeout' })
-						}
-					},
-					Math.max(0, input.request.acceptBy - now),
-				)
+		const { promise: accepted, waiter: acceptWaiter } = createTimedWaiter<{
+			accepted: boolean
+			code?: string
+		}>({
+			timeoutMs: Math.max(0, input.request.acceptBy - now),
+			onTimeout: () => ({ accepted: false, code: 'timeout' }),
+			onCleanup: (entry) => {
+				if (this.#acceptWaiters.get(lease.runId) === entry) {
+					this.#acceptWaiters.delete(lease.runId)
+				}
 			},
-		)
+		})
+		this.#acceptWaiters.set(lease.runId, acceptWaiter)
 		// The caller's base URL is the app origin (kody.codes), but the daemon
 		// only trusts the API origin it connected to.
 		const sent = await this.#send(live.ws, 'run.request', {
@@ -1254,7 +1244,10 @@ export class ExecutionContextSessionV1Base extends DurableObject<Env> {
 			apiUrl: live.attachment.apiOrigin ?? input.request.apiUrl,
 		})
 		if (!sent) {
-			this.#acceptWaiters.delete(lease.runId)
+			if (this.#acceptWaiters.get(lease.runId) === acceptWaiter) {
+				this.#acceptWaiters.delete(lease.runId)
+			}
+			acceptWaiter.cancel()
 			this.#setRunState(lease.runId, 'aborted')
 			record('offline')
 			return { outcome: 'offline' }
@@ -1400,9 +1393,7 @@ export class ExecutionContextSessionV1Base extends DurableObject<Env> {
 				// The drain runs under waitUntil: a throw (e.g. a D1 error) would be
 				// an uncaught rejection that leaves the row without a retry (#4905).
 				const outcome = await this.#dispatchQueued(queued).catch((error) => {
-					Sentry.captureException(error, {
-						tags: { 'execution_context.operation': 'queue_drain' },
-					})
+					reportHandledError('execution-context-queue-drain', error)
 					return 'keep' as const
 				})
 				if (outcome === 'keep') {
@@ -1593,9 +1584,7 @@ export class ExecutionContextSessionV1Base extends DurableObject<Env> {
 				? Math.min(request.limits.timeoutMs, 15 * 60_000)
 				: grant.limits.timeoutMs
 		const deadline = now + queuedTimeoutMs
-		let dispatched: Awaited<
-			ReturnType<ExecutionContextSessionV1Base['dispatch']>
-		>
+		let dispatched: Awaited<ReturnType<ExecutionContextSessionV1['dispatch']>>
 		try {
 			dispatched = await this.dispatch({
 				request: {
@@ -2330,24 +2319,22 @@ export class ExecutionContextSessionV1Base extends DurableObject<Env> {
 		}
 		const first = read()
 		if (first) return first
-		const done = await new Promise<boolean>((resolve) => {
-			const waiters = this.#resultWaiters.get(input.runId) ?? []
-			const waiter = { resolve }
-			waiters.push(waiter)
-			this.#resultWaiters.set(input.runId, waiters)
-			setTimeout(
-				() => {
-					// A caller that stopped waiting no longer settles the run.
-					const left = (this.#resultWaiters.get(input.runId) ?? []).filter(
-						(entry) => entry !== waiter,
-					)
-					if (left.length > 0) this.#resultWaiters.set(input.runId, left)
-					else this.#resultWaiters.delete(input.runId)
-					resolve(false)
-				},
-				Math.max(0, input.waitMs),
-			)
+		const { promise: waitForResult, waiter } = createTimedWaiter<boolean>({
+			timeoutMs: Math.max(0, input.waitMs),
+			onTimeout: () => false,
+			onCleanup: (entry) => {
+				// A caller that stopped waiting no longer settles the run.
+				const left = (this.#resultWaiters.get(input.runId) ?? []).filter(
+					(current) => current !== entry,
+				)
+				if (left.length > 0) this.#resultWaiters.set(input.runId, left)
+				else this.#resultWaiters.delete(input.runId)
+			},
 		})
+		const waiters = this.#resultWaiters.get(input.runId) ?? []
+		waiters.push(waiter)
+		this.#resultWaiters.set(input.runId, waiters)
+		const done = await waitForResult
 		void done
 		return read() ?? { state: 'pending' }
 	}
@@ -2521,7 +2508,7 @@ export class ExecutionContextSessionV1Base extends DurableObject<Env> {
 		return { ok: true }
 	}
 
-	#controlWaiters = new Map<string, Waiter<DaemonControlResult>>()
+	#controlWaiters = new Map<string, TimeoutWaiter<DaemonControlResult>>()
 
 	#onControlResult(body: Record<string, unknown>) {
 		const id = typeof body.id === 'string' ? body.id : ''
@@ -2587,23 +2574,30 @@ export class ExecutionContextSessionV1Base extends DurableObject<Env> {
 		if (!live) return { ok: false, code: 'context_offline' }
 		if (!live.attachment.control) return { ok: false, code: 'daemon_outdated' }
 		const id = randomId('ctl_')
-		const result = new Promise<DaemonControlResult>((resolve) => {
-			this.#controlWaiters.set(id, { resolve })
-			setTimeout(
-				() => {
-					if (this.#controlWaiters.delete(id))
-						resolve({ ok: false, code: 'daemon_timeout' })
+		const { promise: result, waiter: controlWaiter } =
+			createTimedWaiter<DaemonControlResult>({
+				timeoutMs: Math.max(
+					1_000,
+					Math.min(input.timeoutMs ?? controlTimeoutMs, 60_000),
+				),
+				onTimeout: () => ({ ok: false, code: 'daemon_timeout' }),
+				onCleanup: (entry) => {
+					if (this.#controlWaiters.get(id) === entry) {
+						this.#controlWaiters.delete(id)
+					}
 				},
-				Math.max(1_000, Math.min(input.timeoutMs ?? controlTimeoutMs, 60_000)),
-			)
-		})
+			})
+		this.#controlWaiters.set(id, controlWaiter)
 		const sent = await this.#send(live.ws, 'control.request', {
 			id,
 			op: input.op,
 			args: input.args ?? {},
 		})
 		if (!sent) {
-			this.#controlWaiters.delete(id)
+			if (this.#controlWaiters.get(id) === controlWaiter) {
+				this.#controlWaiters.delete(id)
+			}
+			controlWaiter.cancel()
 			return { ok: false, code: 'context_offline' }
 		}
 		return await result
@@ -3036,12 +3030,3 @@ export class ExecutionContextSessionV1Base extends DurableObject<Env> {
 }
 
 export const executionContextRunLogLines = ecpMaxRunLogLines
-
-export const ExecutionContextSessionV1 =
-	Sentry.instrumentDurableObjectWithSentry(
-		(env: Env) => buildSentryOptions(env),
-		ExecutionContextSessionV1Base,
-	)
-export type ExecutionContextSessionV1 = InstanceType<
-	typeof ExecutionContextSessionV1
->
