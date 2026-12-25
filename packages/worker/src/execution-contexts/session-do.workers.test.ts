@@ -1645,3 +1645,103 @@ test('shell commands are listed newest first for one org, without named commands
 	expect(first.rows).toHaveLength(1)
 	expect(first.more).toBe(true)
 })
+
+test('early-resolved dispatch, awaitResult, and control settle immediately with long timeouts', async () => {
+	const ecid = 'ec_early_waiters'
+	const { stub, next, send, ws } = await connect(ecid, {
+		capabilities: { features: ['daemon-control'] },
+	})
+	const longAcceptBy = Date.now() + 5 * 60_000
+	const dispatching = stub.dispatch({
+		request: { ...runRequest('run_early'), acceptBy: longAcceptBy },
+		lease: lease(ecid, 'run_early'),
+		runRecord: null,
+		position: 1,
+	})
+	const offer = await next('run.request')
+	await send('run.accept', { runId: 'run_early' }, { re: offer.seq })
+	expect(await dispatching).toEqual({ outcome: 'committed' })
+	await next('run.commit')
+
+	const waiting = stub.awaitResult({ runId: 'run_early', waitMs: 15 * 60_000 })
+	await send('run.result', {
+		runId: 'run_early',
+		isError: false,
+		content: [{ type: 'text', text: 'ok' }],
+		structuredContent: { result: 'ok' },
+	})
+	await next('run.result.ack')
+	expect(await waiting).toMatchObject({
+		state: 'succeeded',
+		result: { structuredContent: { result: 'ok' } },
+	})
+
+	const controlling = stub.control({ op: 'status', timeoutMs: 60_000 })
+	const ctlReq = await next('control.request')
+	await send(
+		'control.result',
+		{ id: ctlReq.body.id, ok: true, data: { alive: true } },
+		{ re: ctlReq.seq },
+	)
+	expect(await controlling).toEqual({ ok: true, data: { alive: true } })
+	ws.close()
+}, 60_000)
+
+test('failed sends in dispatch and control cancel their waiters and report offline', async () => {
+	consoleError.mockImplementation(() => {})
+
+	const dispatchEcid = 'ec_failed_send_dispatch'
+	const dispatchSession = await connect(dispatchEcid)
+	await runInDurableObject(dispatchSession.stub, (_instance, state) => {
+		state.storage.sql.exec(`DELETE FROM meta WHERE key = 'snapshot'`)
+	})
+	expect(
+		await dispatchSession.stub.dispatch({
+			request: {
+				...runRequest('run_send_fail'),
+				acceptBy: Date.now() + 5 * 60_000,
+			},
+			lease: lease(dispatchEcid, 'run_send_fail'),
+			runRecord: null,
+			position: 1,
+		}),
+	).toEqual({ outcome: 'offline' })
+	await runInDurableObject(dispatchSession.stub, (_instance, state) => {
+		expect(
+			state.storage.sql
+				.exec<{ state: string }>(
+					`SELECT state FROM runs WHERE run_id = 'run_send_fail'`,
+				)
+				.one().state,
+		).toBe('aborted')
+	})
+
+	const controlEcid = 'ec_failed_send_control'
+	const controlSession = await connect(controlEcid, {
+		capabilities: { features: ['daemon-control'] },
+	})
+	await runInDurableObject(controlSession.stub, (_instance, state) => {
+		state.storage.sql.exec(`DELETE FROM meta WHERE key = 'snapshot'`)
+	})
+	expect(
+		await controlSession.stub.control({ op: 'status', timeoutMs: 60_000 }),
+	).toEqual({
+		ok: false,
+		code: 'context_offline',
+	})
+
+	expect(consoleError).toHaveBeenCalledWith(
+		'execution_context_frame_send_failed',
+		expect.objectContaining({
+			frameType: 'run.request',
+			reason: 'server keys unavailable',
+		}),
+	)
+	expect(consoleError).toHaveBeenCalledWith(
+		'execution_context_frame_send_failed',
+		expect.objectContaining({
+			frameType: 'control.request',
+			reason: 'server keys unavailable',
+		}),
+	)
+}, 60_000)
