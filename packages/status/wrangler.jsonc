@@ -12,9 +12,9 @@
 			"invocation_logs": true,
 		},
 	},
-	// One probe pass per minute; incidents open after three consecutive failures.
+	// One probe pass every five minutes; incidents open after three consecutive failures.
 	"triggers": {
-		"crons": ["* * * * *"],
+		"crons": ["*/5 * * * *"],
 	},
 	// Deliberately independent from the main worker: the status page must stay
 	// up when main-app deploys break or the app D1 database is down, so it
