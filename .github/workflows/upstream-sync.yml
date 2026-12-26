@@ -1,0 +1,75 @@
+name: Upstream Sync (kody-hq/kody)
+
+run-name: Upstream Sync (dry_run=${{ inputs.dry_run }}, request_id=${{ inputs.request_id || 'manual' }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview merge without pushing or creating PRs/issues
+        type: boolean
+        required: false
+        default: true
+      request_id:
+        description: Optional caller correlation id
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: Sync upstream kody-hq/kody
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Require UPSTREAM_SYNC_TOKEN
+        env:
+          HAS_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" != "true" ]; then
+            echo "::error::Missing required repository secret UPSTREAM_SYNC_TOKEN"
+            exit 1
+          fi
+
+      - name: Check out NyneEleven-Labs/rhino main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+          persist-credentials: true
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run deterministic upstream sync
+        id: sync
+        env:
+          UPSTREAM_SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+          DISCORD_WEBHOOK_PR_READY: ${{ secrets.DISCORD_WEBHOOK_PR_READY }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: node .github/upstream-sync/run.mjs
+
+      - name: Notify Discord on workflow failure
+        if: failure() && steps.sync.outputs.notified_failure != 'true'
+        env:
+          DISCORD_WEBHOOK_PR_READY: ${{ secrets.DISCORD_WEBHOOK_PR_READY }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          REQUEST_ID: ${{ inputs.request_id }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: node .github/upstream-sync/run.mjs --notify-failure
