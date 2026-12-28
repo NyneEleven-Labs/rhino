@@ -25,8 +25,8 @@ on:
 
 concurrency:
   group: >-
-    gemini-review-${{ github.event.pull_request.number || github.event.issue.number ||
-    inputs.pr_number }}
+    gemini-review-${{ github.event.pull_request.number ||
+    github.event.issue.number || inputs.pr_number }}
   cancel-in-progress: true
 
 defaults:
@@ -67,7 +67,9 @@ jobs:
           EVENT_NAME: '${{ github.event_name }}'
           GH_TOKEN: '${{ github.token }}'
           REPOSITORY: '${{ github.repository }}'
-          PR_NUMBER_EVENT: '${{ github.event.pull_request.number || github.event.issue.number }}'
+          PR_NUMBER_EVENT:
+            '${{ github.event.pull_request.number || github.event.issue.number
+            }}'
           PR_NUMBER_INPUT: '${{ inputs.pr_number }}'
         run: |-
           set -euo pipefail
@@ -146,7 +148,9 @@ jobs:
         with:
           gemini_api_key: '${{ secrets.GEMINI_API_KEY }}'
           gemini_cli_version: "${{ vars.GEMINI_CLI_VERSION || 'latest' }}"
-          gemini_debug: '${{ fromJSON(vars.GEMINI_DEBUG || vars.ACTIONS_STEP_DEBUG || false) }}'
+          gemini_debug:
+            '${{ fromJSON(vars.GEMINI_DEBUG || vars.ACTIONS_STEP_DEBUG || false)
+            }}'
           gemini_model: "${{ vars.GEMINI_MODEL || 'pro' }}"
           workflow_name: 'gemini-review'
           github_pr_number: '${{ steps.target.outputs.pr_number }}'
