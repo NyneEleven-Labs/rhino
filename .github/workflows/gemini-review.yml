@@ -62,7 +62,7 @@ jobs:
       pull-requests: 'write'
     steps:
       - name: 'Resolve PR target'
-        id: 'target'
+        id: target
         env:
           EVENT_NAME: '${{ github.event_name }}'
           GH_TOKEN: '${{ github.token }}'
@@ -138,7 +138,7 @@ jobs:
             }' > .gemini/context.json
 
       - name: 'Run Gemini PR review'
-        id: 'gemini_pr_review'
+        id: gemini_pr_review
         uses: 'google-github-actions/run-gemini-cli@9cf9fde495d46c76c738de06b5dcbc322260e65b' # main (2026-12-18)
         env:
           GEMINI_CLI_TRUST_WORKSPACE: 'true'
