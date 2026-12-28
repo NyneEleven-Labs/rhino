@@ -32,8 +32,8 @@ recurring papercut with a clear owner and a reproducible gap. Skip one-off
 confusion and session-only nits. Only file friction that can actually be fixed
 by a PR inside `<target>`; skip host OS, container, or agent sandbox
 restrictions that no repo change can resolve. Fix an obvious low-risk gap in the
-current change when it is already in scope, and mention the fix. File only what is left
-over.
+current change when it is already in scope, and mention the fix. File only what
+is left over.
 
 Search open issues in `<target>` first. Comment on a match instead of opening a
 duplicate.
