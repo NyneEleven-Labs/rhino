@@ -29,9 +29,11 @@ or `NyneEleven-Labs/rhino-factory`).
 When to file, and when not to, still follows
 [friction-log.md](../../../docs/contributing/friction-log.md). File a durable,
 recurring papercut with a clear owner and a reproducible gap. Skip one-off
-confusion and session-only nits. Fix an obvious low-risk gap in the current
-change when it is already in scope, and mention the fix. File only what is left
-over.
+confusion and session-only nits. Only file friction that can actually be fixed
+by a PR inside `<target>`; skip host OS, container, or agent sandbox
+restrictions that no repo change can resolve. Fix an obvious low-risk gap in the
+current change when it is already in scope, and mention the fix. File only what
+is left over.
 
 Search open issues in `<target>` first. Comment on a match instead of opening a
 duplicate.
