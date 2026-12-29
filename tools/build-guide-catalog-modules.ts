@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto'
 import {
 	access,
 	mkdir,
-	open,
 	readdir,
 	readFile,
 	rename,
@@ -23,6 +22,7 @@ import {
 	rewriteRelativeGuideLinks,
 	type GuideSourceDir,
 } from '#worker/guides/rewrite-relative-links.ts'
+import { fsyncDir } from './fsync-dir.ts'
 import { isExecutedDirectly } from './node-runtime.ts'
 
 /**
@@ -328,15 +328,6 @@ async function generatedOutputsExist(
 	}
 }
 
-async function fsyncGeneratedDir(generatedDir: string) {
-	const handle = await open(generatedDir, 'r')
-	try {
-		await handle.sync()
-	} finally {
-		await handle.close()
-	}
-}
-
 /**
  * Idempotent and cross-process safe: skips regeneration when the stamp
  * already matches (checked once up front, then again after acquiring the
@@ -394,7 +385,7 @@ export async function ensureGuideCatalogModules(
 		// Flush before `wrangler dev` starts watching `src/` (guide catalog
 		// stays under the additional-module watch root; bundler wasm does
 		// not — see tools/build-worker-bundler-modules.ts / Friction #1789).
-		await fsyncGeneratedDir(outputDir)
+		await fsyncDir(outputDir)
 	} finally {
 		await release()
 	}
