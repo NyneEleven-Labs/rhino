@@ -789,7 +789,7 @@ const noRawFormControlRule = {
 				if (node.name.type !== 'JSXIdentifier') return
 				const tag = node.name.name
 				if (tag !== 'input' && tag !== 'select' && tag !== 'textarea') return
-				const filename = context.filename
+				const filename = normalizeFilePath(context.filename)
 				if (!/\/packages\/worker\/(start|client)\//.test(filename)) return
 				if (/\.test\.tsx?$/.test(filename)) return
 				if (formControlComponentFiles.some((file) => filename.endsWith(file))) {
@@ -836,7 +836,7 @@ const noRawDialogRule = {
 				if (node.name.type !== 'JSXIdentifier' || node.name.name !== 'dialog') {
 					return
 				}
-				const filename = context.filename
+				const filename = normalizeFilePath(context.filename)
 				if (!/\/packages\/worker\/(start|client)\//.test(filename)) return
 				if (/\.test\.tsx?$/.test(filename)) return
 				context.report({ node, messageId: 'useDialog' })
@@ -861,7 +861,7 @@ const noBareEffectRule = {
 	createOnce(context) {
 		const effectNames = new Set(['useEffect', 'useLayoutEffect'])
 		function allowed() {
-			const filename = context.filename
+			const filename = normalizeFilePath(context.filename)
 			return (
 				filename.endsWith('/start/lib/primitives.ts') ||
 				/\.test\.tsx?$/.test(filename)
@@ -912,7 +912,7 @@ const noRawTableRule = {
 				if (node.name.type !== 'JSXIdentifier' || node.name.name !== 'table') {
 					return
 				}
-				const filename = context.filename
+				const filename = normalizeFilePath(context.filename)
 				if (!/\/packages\/worker\/(start|client)\//.test(filename)) return
 				if (/\.test\.tsx?$/.test(filename)) return
 				context.report({ node, messageId: 'useTable' })
@@ -955,7 +955,7 @@ const noRawOverlayRule = {
 	},
 	createOnce(context) {
 		function check(node, owner, what) {
-			const filename = context.filename
+			const filename = normalizeFilePath(context.filename)
 			if (!/\/packages\/worker\/(start|client)\//.test(filename)) return
 			if (/\.test\.tsx?$/.test(filename)) return
 			if (filename.endsWith(`/start/components/${owner}.tsx`)) return
@@ -1020,7 +1020,8 @@ const noRawButtonStyleRule = {
 				if (node.name.type !== 'JSXIdentifier') return
 				const tag = node.name.name
 				if (!buttonLikeTags.has(tag)) return
-				if (context.filename.endsWith('/start/components/button.tsx')) return
+				const filename = normalizeFilePath(context.filename)
+				if (filename.endsWith('/start/components/button.tsx')) return
 				for (const attribute of node.attributes) {
 					if (
 						attribute.type !== 'JSXAttribute' ||
@@ -1051,9 +1052,10 @@ const RAW_LENGTH_PATTERN = /(-?\d*\.?\d+)(rem|em|px)\b/g
 const HAIRLINE_PX = 2
 
 function isStartOrClientSource(filename) {
+	const normalized = normalizeFilePath(filename)
 	return (
-		/\/packages\/worker\/(start|client)\//.test(filename) &&
-		!/\.test\.tsx?$/.test(filename)
+		/\/packages\/worker\/(start|client)\//.test(normalized) &&
+		!/\.test\.tsx?$/.test(normalized)
 	)
 }
 
@@ -1150,7 +1152,7 @@ const preferSharedButtonRule = {
 				if (node.name.type !== 'JSXIdentifier' || node.name.name !== 'button') {
 					return
 				}
-				const filename = context.filename
+				const filename = normalizeFilePath(context.filename)
 				if (!isStartOrClientSource(filename)) return
 				if (filename.endsWith('/start/components/button.tsx')) return
 				context.report({ node, messageId: 'useButton' })
