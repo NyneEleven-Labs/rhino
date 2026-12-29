@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto'
 import {
 	access,
 	mkdir,
-	open,
 	readdir,
 	readFile,
 	rename,
@@ -23,6 +22,7 @@ import {
 	rewriteRelativeGuideLinks,
 	type GuideSourceDir,
 } from '#worker/guides/rewrite-relative-links.ts'
+import { fsyncDir } from './fsync-dir.ts'
 import { isExecutedDirectly } from './node-runtime.ts'
 
 /**
@@ -328,49 +328,6 @@ async function generatedOutputsExist(
 	}
 }
 
-type DirectoryHandle = {
-	sync: () => Promise<void>
-	close: () => Promise<void>
-}
-
-const nonSyncableDirErrorCodes = new Set(['EPERM', 'EINVAL'])
-
-function getErrorCode(error: unknown): string | undefined {
-	if (error && typeof error === 'object' && 'code' in error) {
-		return typeof error.code === 'string' ? error.code : undefined
-	}
-	return undefined
-}
-
-export async function fsyncGeneratedDir(
-	generatedDir: string,
-	options: {
-		platform?: NodeJS.Platform
-		openDir?: (dir: string, flags: 'r') => Promise<DirectoryHandle>
-	} = {},
-) {
-	const platform = options.platform ?? process.platform
-	const openDir = options.openDir ?? open
-	const handle = await openDir(generatedDir, 'r')
-	try {
-		await handle.sync()
-	} catch (error) {
-		// Windows NTFS rejects FlushFileBuffers on read-only directory handles
-		// with EPERM (or EINVAL on some filesystems).
-		const code = getErrorCode(error)
-		if (
-			platform === 'win32' &&
-			code !== undefined &&
-			nonSyncableDirErrorCodes.has(code)
-		) {
-			return
-		}
-		throw error
-	} finally {
-		await handle.close()
-	}
-}
-
 /**
  * Idempotent and cross-process safe: skips regeneration when the stamp
  * already matches (checked once up front, then again after acquiring the
@@ -428,7 +385,7 @@ export async function ensureGuideCatalogModules(
 		// Flush before `wrangler dev` starts watching `src/` (guide catalog
 		// stays under the additional-module watch root; bundler wasm does
 		// not — see tools/build-worker-bundler-modules.ts / Friction #1789).
-		await fsyncGeneratedDir(outputDir)
+		await fsyncDir(outputDir)
 	} finally {
 		await release()
 	}

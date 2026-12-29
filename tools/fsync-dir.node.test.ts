@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { fsyncGeneratedDir } from './build-guide-catalog-modules.ts'
+import { fsyncDir } from './fsync-dir.ts'
 
 function codedError(code: string): Error & { code: string } {
 	return Object.assign(new Error(code), { code })
@@ -21,11 +21,11 @@ function makeFakeOpenDir(syncError?: Error) {
 	}
 }
 
-test('fsyncGeneratedDir ignores EPERM and EINVAL on win32 and closes handle', async () => {
+test('fsyncDir ignores EPERM and EINVAL on win32 and closes handle', async () => {
 	for (const code of ['EPERM', 'EINVAL'] as const) {
 		const fake = makeFakeOpenDir(codedError(code))
 		await expect(
-			fsyncGeneratedDir('C:\\repo\\generated', {
+			fsyncDir('C:\\repo\\generated', {
 				platform: 'win32',
 				openDir: fake.openDir,
 			}),
@@ -34,10 +34,10 @@ test('fsyncGeneratedDir ignores EPERM and EINVAL on win32 and closes handle', as
 	}
 })
 
-test('fsyncGeneratedDir rethrows other errors on win32 and EPERM/EINVAL on POSIX', async () => {
+test('fsyncDir rethrows other errors on win32 and EPERM/EINVAL on POSIX', async () => {
 	const eio = makeFakeOpenDir(codedError('EIO'))
 	await expect(
-		fsyncGeneratedDir('C:\\repo\\generated', {
+		fsyncDir('C:\\repo\\generated', {
 			platform: 'win32',
 			openDir: eio.openDir,
 		}),
@@ -47,7 +47,7 @@ test('fsyncGeneratedDir rethrows other errors on win32 and EPERM/EINVAL on POSIX
 	for (const code of ['EPERM', 'EINVAL'] as const) {
 		const posix = makeFakeOpenDir(codedError(code))
 		await expect(
-			fsyncGeneratedDir('/repo/generated', {
+			fsyncDir('/repo/generated', {
 				platform: 'linux',
 				openDir: posix.openDir,
 			}),

@@ -4,7 +4,6 @@ import {
 	copyFile,
 	link,
 	mkdir,
-	open,
 	readFile,
 	rm,
 	stat,
@@ -13,6 +12,7 @@ import {
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build, type Plugin } from 'esbuild'
+import { fsyncDir } from './fsync-dir.ts'
 import { isExecutedDirectly } from './node-runtime.ts'
 
 /**
@@ -492,7 +492,7 @@ export async function ensureWorkerBundlerModules() {
 		force: true,
 	})
 	await materializeWranglerVisibleModules()
-	await fsyncGeneratedDir()
+	await fsyncDir(workerBundlerGeneratedDir)
 }
 
 /**
@@ -573,15 +573,6 @@ async function buildIsomorphicGitModule() {
 		plugins: [isomorphicGitExternalsPlugin],
 		logLevel: 'silent',
 	})
-}
-
-async function fsyncGeneratedDir() {
-	const handle = await open(workerBundlerGeneratedDir, 'r')
-	try {
-		await handle.sync()
-	} finally {
-		await handle.close()
-	}
 }
 
 if (isExecutedDirectly(import.meta.url)) {
