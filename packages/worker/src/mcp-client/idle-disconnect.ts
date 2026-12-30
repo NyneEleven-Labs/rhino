@@ -1,4 +1,4 @@
-export const mcpClientHubIdleDisconnectMs = 2 * 60_000
+export const mcpClientHubIdleDisconnectMs = 30_000
 
 export type McpHubIdleAlarmDecision =
 	| { action: 'noop' }
