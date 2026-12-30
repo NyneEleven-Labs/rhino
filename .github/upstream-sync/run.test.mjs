@@ -7,8 +7,10 @@ import test from 'node:test'
 import {
 	CONFLICT_LIST_CAP,
 	RHINO_MD_PATH,
+	cliMain,
 	computeRiskSignals,
 	extractSyncPoint,
+	isOpenSyncIssue,
 	parseDivergencePaths,
 	rewriteSyncPointParagraph,
 	runUpstreamSyncWorkflow,
@@ -912,5 +914,522 @@ test('dry-run makes zero writes (zero pushes, zero GitHub writes, zero Discord p
 		} finally {
 			fx.cleanup()
 		}
+	}
+})
+
+test('extractSyncPoint scopes strictly to ## Upstream sync point and matches backticked Last synced line', () => {
+	const singleLineTwoShas = `# Rhino fork
+
+## Upstream sync point
+
+Last synced to \`kody-hq/kody\` \`${SHA_SYNC}\` (previous \`${SHA_OLD}\`).
+
+## Minimal divergence
+`
+	assert.equal(extractSyncPoint(singleLineTwoShas), SHA_SYNC)
+
+	const shaOnlyInLaterSection = `# Rhino fork
+
+## Upstream sync point
+
+Not synced yet.
+
+## Other section
+
+Reference commit \`${SHA_SYNC}\` lives outside Upstream sync point.
+`
+	assert.equal(extractSyncPoint(shaOnlyInLaterSection), null)
+
+	const missingHeading = `# Rhino fork
+
+Last synced to \`kody-hq/kody\` \`${SHA_SYNC}\`.
+`
+	assert.equal(extractSyncPoint(missingHeading), null)
+})
+
+test('sync_sha_missing aborts cleanly without pushing and notifies Discord only in live mode', async () => {
+	const fx = setupFixtureRepos({ includeRhinoMd: false })
+	try {
+		commitFile(
+			fx.upstreamSeed,
+			'src/new.ts',
+			'export const n = 1\n',
+			'feat: upstream commit',
+		)
+		git(fx.upstreamSeed, 'push', 'origin', 'main')
+
+		const beforeRefs = git(fx.originBare, 'show-ref')
+		const ghDry = makeFakeGitHub()
+		const discordDry = makeFakeDiscord()
+		const dryRes = await runUpstreamSyncWorkflow({
+			cwd: fx.rhinoWork,
+			upstreamUrl: fx.upstreamBare,
+			dryRun: true,
+			token: 'tok',
+			discordWebhookUrl: 'https://discord.test/hook',
+			runUrl: 'https://github.com/NyneEleven-Labs/rhino/actions/runs/77',
+			githubFetch: ghDry.githubFetch,
+			discordFetch: discordDry.discordFetch,
+		})
+		assert.equal(dryRes.outcome, 'sync_sha_missing')
+		assert.equal(dryRes.notifiedFailure, false)
+		assert.equal(discordDry.posts.length, 0)
+
+		const ghLive = makeFakeGitHub()
+		const discordLive = makeFakeDiscord()
+		const liveRes = await runUpstreamSyncWorkflow({
+			cwd: fx.rhinoWork,
+			upstreamUrl: fx.upstreamBare,
+			dryRun: false,
+			token: 'tok',
+			discordWebhookUrl: 'https://discord.test/hook',
+			runUrl: 'https://github.com/NyneEleven-Labs/rhino/actions/runs/77',
+			githubFetch: ghLive.githubFetch,
+			discordFetch: discordLive.discordFetch,
+		})
+		assert.equal(liveRes.outcome, 'sync_sha_missing')
+		assert.equal(liveRes.pushed, false)
+		assert.equal(liveRes.notifiedFailure, true)
+		assert.equal(git(fx.originBare, 'show-ref'), beforeRefs)
+		assert.equal(ghLive.writeRequests().length, 0)
+		assert.equal(discordLive.posts.length, 1)
+		assert.match(discordLive.posts[0].body.content, /actions\/runs\/77/)
+	} finally {
+		fx.cleanup()
+	}
+})
+
+test('non-conflict git merge failure throws with git stderr, restores clean state, and opens no conflict issue', async () => {
+	const fx = setupFixtureRepos()
+	try {
+		commitFile(
+			fx.upstreamSeed,
+			'src/clean.ts',
+			'export const x = 1\n',
+			'feat: clean upstream change',
+		)
+		git(fx.upstreamSeed, 'push', 'origin', 'main')
+
+		const beforeRefs = git(fx.originBare, 'show-ref')
+		const beforeHead = git(fx.rhinoWork, 'rev-parse', 'HEAD')
+		const gh = makeFakeGitHub()
+		const discord = makeFakeDiscord()
+
+		const gitTry = (args) => {
+			if (args.includes('merge') && args.includes('--no-ff')) {
+				return {
+					ok: false,
+					status: 128,
+					stdout: '',
+					stderr: 'fatal: refusing to merge unrelated histories',
+				}
+			}
+			try {
+				const stdout = execFileSync(
+					'git',
+					['-c', 'core.fsmonitor=false', ...args],
+					{ cwd: fx.rhinoWork, encoding: 'utf8' },
+				)
+				return { ok: true, status: 0, stdout, stderr: '' }
+			} catch (err) {
+				return {
+					ok: false,
+					status: typeof err?.status === 'number' ? err.status : 1,
+					stdout: String(err?.stdout ?? ''),
+					stderr: String(err?.stderr ?? err?.message ?? ''),
+				}
+			}
+		}
+
+		await assert.rejects(
+			() =>
+				runUpstreamSyncWorkflow({
+					cwd: fx.rhinoWork,
+					upstreamUrl: fx.upstreamBare,
+					dryRun: false,
+					token: 'tok',
+					discordWebhookUrl: 'https://discord.test/hook',
+					githubFetch: gh.githubFetch,
+					discordFetch: discord.discordFetch,
+					gitTry,
+				}),
+			/git merge failed without conflict paths \(exit 128\): fatal: refusing to merge unrelated histories/,
+		)
+		assert.equal(git(fx.originBare, 'show-ref'), beforeRefs)
+		assert.equal(git(fx.rhinoWork, 'rev-parse', 'HEAD'), beforeHead)
+		assert.equal(git(fx.rhinoWork, 'status', '--porcelain'), '')
+		assert.equal(gh.writeRequests().length, 0)
+		assert.equal(discord.posts.length, 0)
+	} finally {
+		fx.cleanup()
+	}
+})
+
+test('conflict (live) includes big-plan label when repository defines big-plan', async () => {
+	const fx = setupFixtureRepos({ divergenceFileContent: 'rhino-side\n' })
+	try {
+		commitFile(
+			fx.upstreamSeed,
+			'.github/workflows/automerge.yml',
+			'upstream-side\n',
+			'conflict upstream',
+		)
+		git(fx.upstreamSeed, 'push', 'origin', 'main')
+
+		const gh = makeFakeGitHub({ bigPlanExists: true })
+		const discord = makeFakeDiscord()
+		const res = await runUpstreamSyncWorkflow({
+			cwd: fx.rhinoWork,
+			upstreamUrl: fx.upstreamBare,
+			dryRun: false,
+			token: 'tok',
+			discordWebhookUrl: 'https://discord.test/hook',
+			githubFetch: gh.githubFetch,
+			discordFetch: discord.discordFetch,
+		})
+
+		assert.equal(res.outcome, 'conflicts_issue_opened')
+		assert.deepEqual(res.labels, ['t3', 'spec-ready', 'hold', 'big-plan'])
+		assert.deepEqual(
+			gh.issues[0].labels.map((l) => l.name),
+			['t3', 'spec-ready', 'hold', 'big-plan'],
+		)
+	} finally {
+		fx.cleanup()
+	}
+})
+
+test('isOpenSyncIssue ignores pull request objects returned by GitHub /issues endpoint', async () => {
+	assert.equal(
+		isOpenSyncIssue({
+			number: 77,
+			state: 'open',
+			pull_request: { url: 'https://api.github.com/repos/o/r/pulls/77' },
+			body: `<!-- upstream-sync: sha=${SHA_SYNC} -->`,
+		}),
+		false,
+	)
+
+	const fx = setupFixtureRepos()
+	try {
+		const upHead = commitFile(
+			fx.upstreamSeed,
+			'src/from-upstream.ts',
+			'export const v = 2\n',
+			'feat: upstream change',
+		)
+		git(fx.upstreamSeed, 'push', 'origin', 'main')
+
+		const gh = makeFakeGitHub({
+			openIssues: [
+				{
+					number: 77,
+					state: 'open',
+					pull_request: { url: 'https://api.github.com/repos/o/r/pulls/77' },
+					title: 'Unrelated PR carrying marker',
+					body: `<!-- upstream-sync: sha=${upHead} -->`,
+				},
+			],
+		})
+		const res = await runUpstreamSyncWorkflow({
+			cwd: fx.rhinoWork,
+			upstreamUrl: fx.upstreamBare,
+			dryRun: true,
+			token: 'tok',
+			githubFetch: gh.githubFetch,
+		})
+		assert.equal(res.outcome, 'dry_run_clean')
+	} finally {
+		fx.cleanup()
+	}
+})
+
+test('dry-run preserves local git identity config and live merge commits without mutating .git/config', async () => {
+	const fx = setupFixtureRepos()
+	try {
+		const upHead = commitFile(
+			fx.upstreamSeed,
+			'src/identity-check.ts',
+			'export const id = 1\n',
+			'feat: identity check',
+		)
+		git(fx.upstreamSeed, 'push', 'origin', 'main')
+
+		git(fx.rhinoWork, 'config', 'user.name', 'local-dev')
+		git(
+			fx.rhinoWork,
+			'config',
+			'user.email',
+			'local-dev@users.noreply.github.com',
+		)
+
+		const ghDry = makeFakeGitHub()
+		const dryRes = await runUpstreamSyncWorkflow({
+			cwd: fx.rhinoWork,
+			upstreamUrl: fx.upstreamBare,
+			dryRun: true,
+			token: 'tok',
+			githubFetch: ghDry.githubFetch,
+		})
+		assert.equal(dryRes.outcome, 'dry_run_clean')
+		assert.equal(
+			git(fx.rhinoWork, 'config', '--local', 'user.name'),
+			'local-dev',
+		)
+		assert.equal(
+			git(fx.rhinoWork, 'config', '--local', 'user.email'),
+			'local-dev@users.noreply.github.com',
+		)
+
+		const ghLive = makeFakeGitHub({ mergeableSequence: [true] })
+		const discord = makeFakeDiscord()
+		const liveRes = await runUpstreamSyncWorkflow({
+			cwd: fx.rhinoWork,
+			upstreamUrl: fx.upstreamBare,
+			dryRun: false,
+			token: 'tok',
+			discordWebhookUrl: 'https://discord.test/hook',
+			githubFetch: ghLive.githubFetch,
+			discordFetch: discord.discordFetch,
+		})
+		assert.equal(liveRes.outcome, 'pr_opened')
+		assert.equal(
+			git(fx.rhinoWork, 'config', '--local', 'user.name'),
+			'local-dev',
+		)
+		assert.equal(
+			git(fx.rhinoWork, 'config', '--local', 'user.email'),
+			'local-dev@users.noreply.github.com',
+		)
+		const branchName = `sync/upstream-kody-${upHead.slice(0, 9)}`
+		const authors = git(
+			fx.originBare,
+			'log',
+			'--format=%an <%ae>',
+			'-n',
+			'2',
+			`refs/heads/${branchName}`,
+		).split('\n')
+		assert.deepEqual(authors, [
+			'cameron-nye <cameron-nye@users.noreply.github.com>',
+			'cameron-nye <cameron-nye@users.noreply.github.com>',
+		])
+	} finally {
+		fx.cleanup()
+	}
+})
+
+test('branch reuse previews in dry-run and aborts when remote branch is stale behind origin/main', async () => {
+	const fx = setupFixtureRepos()
+	try {
+		const upHead = commitFile(
+			fx.upstreamSeed,
+			'src/reused-check.ts',
+			'export const r = 1\n',
+			'feat: reused check',
+		)
+		git(fx.upstreamSeed, 'push', 'origin', 'main')
+		const branchName = `sync/upstream-kody-${upHead.slice(0, 9)}`
+
+		git(fx.rhinoWork, 'checkout', '-b', branchName)
+		commitFile(
+			fx.rhinoWork,
+			'src/preexisting.txt',
+			'ready\n',
+			'preexisting sync branch commit',
+		)
+		git(fx.rhinoWork, 'push', 'origin', branchName)
+		git(fx.rhinoWork, 'checkout', 'main')
+		git(fx.rhinoWork, 'branch', '-D', branchName)
+
+		// Dry-run while branch is still based on origin/main -> dry_run_reuse_branch
+		const ghDryReuse = makeFakeGitHub()
+		const discordDryReuse = makeFakeDiscord()
+		const dryReuseRes = await runUpstreamSyncWorkflow({
+			cwd: fx.rhinoWork,
+			upstreamUrl: fx.upstreamBare,
+			dryRun: true,
+			token: 'tok',
+			discordWebhookUrl: 'https://discord.test/hook',
+			githubFetch: ghDryReuse.githubFetch,
+			discordFetch: discordDryReuse.discordFetch,
+		})
+		assert.equal(dryReuseRes.outcome, 'dry_run_reuse_branch')
+		assert.equal(ghDryReuse.writeRequests().length, 0)
+		assert.equal(discordDryReuse.posts.length, 0)
+
+		// Advance origin/main so the leftover remote branch is now stale.
+		commitFile(
+			fx.rhinoWork,
+			'src/main-moved.ts',
+			'export const moved = true\n',
+			'feat: main advanced after closed PR',
+		)
+		git(fx.rhinoWork, 'push', 'origin', 'main')
+
+		const beforeRefs = git(fx.originBare, 'show-ref')
+		const ghStaleDry = makeFakeGitHub()
+		const discordStaleDry = makeFakeDiscord()
+		const staleDryRes = await runUpstreamSyncWorkflow({
+			cwd: fx.rhinoWork,
+			upstreamUrl: fx.upstreamBare,
+			dryRun: true,
+			token: 'tok',
+			discordWebhookUrl: 'https://discord.test/hook',
+			githubFetch: ghStaleDry.githubFetch,
+			discordFetch: discordStaleDry.discordFetch,
+		})
+		assert.equal(staleDryRes.outcome, 'stale_remote_branch')
+		assert.equal(staleDryRes.notifiedFailure, false)
+		assert.equal(discordStaleDry.posts.length, 0)
+
+		const ghStaleLive = makeFakeGitHub()
+		const discordStaleLive = makeFakeDiscord()
+		const staleLiveRes = await runUpstreamSyncWorkflow({
+			cwd: fx.rhinoWork,
+			upstreamUrl: fx.upstreamBare,
+			dryRun: false,
+			token: 'tok',
+			discordWebhookUrl: 'https://discord.test/hook',
+			runUrl: 'https://github.com/NyneEleven-Labs/rhino/actions/runs/88',
+			githubFetch: ghStaleLive.githubFetch,
+			discordFetch: discordStaleLive.discordFetch,
+		})
+		assert.equal(staleLiveRes.outcome, 'stale_remote_branch')
+		assert.equal(staleLiveRes.pushed, false)
+		assert.equal(staleLiveRes.notifiedFailure, true)
+		assert.equal(git(fx.originBare, 'show-ref'), beforeRefs)
+		assert.equal(ghStaleLive.pulls.length, 0)
+		assert.equal(ghStaleLive.writeRequests().length, 0)
+		assert.equal(discordStaleLive.posts.length, 1)
+		assert.match(discordStaleLive.posts[0].body.content, /stale remote branch/i)
+		assert.match(discordStaleLive.posts[0].body.content, /actions\/runs\/88/)
+	} finally {
+		fx.cleanup()
+	}
+})
+
+test('pollMergeability returns null on timeout without posting a conflict comment', async () => {
+	const fx = setupFixtureRepos()
+	try {
+		commitFile(
+			fx.upstreamSeed,
+			'src/timeout.ts',
+			'export const t = 1\n',
+			'feat: timeout check',
+		)
+		git(fx.upstreamSeed, 'push', 'origin', 'main')
+
+		const gh = makeFakeGitHub({ mergeableSequence: [null] })
+		const discord = makeFakeDiscord()
+		const res = await runUpstreamSyncWorkflow({
+			cwd: fx.rhinoWork,
+			upstreamUrl: fx.upstreamBare,
+			dryRun: false,
+			token: 'tok',
+			discordWebhookUrl: 'https://discord.test/hook',
+			githubFetch: gh.githubFetch,
+			discordFetch: discord.discordFetch,
+			mergeablePollTimeoutMs: 0,
+			mergeablePollIntervalMs: 1,
+			sleep: async () => {},
+		})
+
+		assert.equal(res.outcome, 'pr_opened')
+		assert.equal(res.mergeable, null)
+		assert.equal(gh.prComments.length, 0)
+		assert.equal(discord.posts.length, 1)
+		assert.doesNotMatch(discord.posts[0].body.content, /mergeable: false/)
+	} finally {
+		fx.cleanup()
+	}
+})
+
+test('cliMain handles --notify-failure, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY, and failure exit codes', async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rhino-sync-cli-'))
+	try {
+		// 1. --notify-failure respects DRY_RUN default (true) and posts when DRY_RUN=false
+		const discordDry = makeFakeDiscord()
+		const codeNotifyDry = await cliMain(['--notify-failure'], {
+			env: {
+				DISCORD_WEBHOOK_PR_READY: 'https://discord.test/hook',
+				GITHUB_REPOSITORY: 'NyneEleven-Labs/rhino',
+				GITHUB_RUN_ID: '900',
+			},
+			discordFetch: discordDry.discordFetch,
+		})
+		assert.equal(codeNotifyDry, 0)
+		assert.equal(discordDry.posts.length, 0)
+
+		const discordLive = makeFakeDiscord()
+		const codeNotifyLive = await cliMain(['--notify-failure'], {
+			env: {
+				DRY_RUN: 'false',
+				DISCORD_WEBHOOK_PR_READY: 'https://discord.test/hook',
+				GITHUB_REPOSITORY: 'NyneEleven-Labs/rhino',
+				GITHUB_SERVER_URL: 'https://github.com',
+				GITHUB_RUN_ID: '901',
+			},
+			discordFetch: discordLive.discordFetch,
+		})
+		assert.equal(codeNotifyLive, 0)
+		assert.equal(discordLive.posts.length, 1)
+		assert.match(discordLive.posts[0].body.content, /workflow failed/i)
+		assert.match(discordLive.posts[0].body.content, /actions\/runs\/901/)
+
+		// 2. GITHUB_OUTPUT, GITHUB_STEP_SUMMARY, and exit code 1 on failure outcomes
+		for (const outcome of [
+			'squash_detected',
+			'sync_sha_missing',
+			'stale_remote_branch',
+		]) {
+			const outFile = path.join(tmpDir, `${outcome}.out`)
+			const summaryFile = path.join(tmpDir, `${outcome}.summary`)
+			const logged = []
+			const exitCode = await cliMain([], {
+				env: {
+					DRY_RUN: 'false',
+					GITHUB_OUTPUT: outFile,
+					GITHUB_STEP_SUMMARY: summaryFile,
+				},
+				log: (line) => logged.push(line),
+				runWorkflow: async () => ({
+					outcome,
+					reason: `failed: ${outcome}`,
+					dryRun: false,
+					notifiedFailure: true,
+				}),
+			})
+			assert.equal(exitCode, 1)
+			assert.equal(fs.readFileSync(outFile, 'utf8'), 'notified_failure=true\n')
+			const summary = fs.readFileSync(summaryFile, 'utf8')
+			assert.ok(summary.includes(`- Outcome: \`${outcome}\``))
+			assert.equal(logged.length, 1)
+		}
+
+		// 3. Exit code 0 on clean outcomes without writing notified_failure
+		const okOutFile = path.join(tmpDir, 'ok.out')
+		const okSummaryFile = path.join(tmpDir, 'ok.summary')
+		const okExitCode = await cliMain([], {
+			env: {
+				DRY_RUN: 'true',
+				GITHUB_OUTPUT: okOutFile,
+				GITHUB_STEP_SUMMARY: okSummaryFile,
+			},
+			log: () => {},
+			runWorkflow: async () => ({
+				outcome: 'noop',
+				reason: 'up_to_date',
+				dryRun: true,
+				notifiedFailure: false,
+			}),
+		})
+		assert.equal(okExitCode, 0)
+		assert.equal(fs.existsSync(okOutFile), false)
+		assert.ok(
+			fs.readFileSync(okSummaryFile, 'utf8').includes('- Outcome: `noop`'),
+		)
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true })
 	}
 })

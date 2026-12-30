@@ -28,19 +28,29 @@ export const DEFAULT_MERGEABLE_POLL_INTERVAL_MS = 3_000
 export const MARKER_RE = /<!--\s*upstream-sync:\s*sha=([0-9a-f]{40})\s*-->/i
 
 const SYNC_TITLE_RE = /sync.?upstream.?kody|^merge\(kody-hq\/kody\):/i
+const GIT_IDENTITY_ARGS = [
+	'-c',
+	'user.name=cameron-nye',
+	'-c',
+	'user.email=cameron-nye@users.noreply.github.com',
+]
 
 /** Extract the 40-hex upstream sync SHA from `docs/contributing/rhino.md`. */
 export function extractSyncPoint(markdown) {
 	const text = String(markdown || '').replace(/\r\n/g, '\n')
 	const headingMatch = text.match(/^##\s+Upstream sync point\s*$/im)
+	if (!headingMatch || headingMatch.index === undefined) return null
+
+	const afterHeading = text.slice(headingMatch.index + headingMatch[0].length)
+	const nextSection = afterHeading.match(/\n##\s+/)
 	const scoped =
-		headingMatch && headingMatch.index !== undefined
-			? text.slice(headingMatch.index)
-			: text
+		nextSection && nextSection.index !== undefined
+			? afterHeading.slice(0, nextSection.index)
+			: afterHeading
 
 	const patterns = [
-		/Last synced[^\n`]*`([0-9a-f]{40})`/i,
-		/kody-hq\/kody[^\n`]*`([0-9a-f]{40})`/i,
+		/Last synced[^\n]*?`([0-9a-f]{40})`/i,
+		/kody-hq\/kody[^\n]*?`([0-9a-f]{40})`/i,
 		/`([0-9a-f]{40})`/,
 		/\b([0-9a-f]{40})\b/,
 	]
@@ -48,8 +58,7 @@ export function extractSyncPoint(markdown) {
 		const m = scoped.match(re)
 		if (m?.[1]) return m[1]
 	}
-	const fallback = text.match(/\b([0-9a-f]{40})\b/)
-	return fallback?.[1] ?? null
+	return null
 }
 
 /** Parse first-column paths from `## Divergence list` table in `docs/contributing/rhino.md`. */
@@ -447,50 +456,42 @@ function buildRunUrl({
 	return `${String(serverUrl).replace(/\/+$/, '')}/${repo}/actions/runs/${runId}`
 }
 
-function restoreCleanMain(gitTry, cwd, initialBranch, baseSha, tempBranch) {
+function restoreCleanMain(gitTry, initialBranch, baseSha, tempBranch) {
 	if (
 		initialBranch &&
 		initialBranch !== 'HEAD' &&
 		initialBranch !== tempBranch
 	) {
-		gitTry(cwd, ['checkout', '-f', initialBranch])
+		gitTry(['checkout', '-f', initialBranch])
 	} else {
-		gitTry(cwd, ['checkout', '--detach', baseSha])
+		gitTry(['checkout', '--detach', baseSha])
 	}
-	gitTry(cwd, ['reset', '--hard', baseSha])
+	gitTry(['reset', '--hard', baseSha])
 	if (tempBranch) {
-		gitTry(cwd, ['branch', '-D', tempBranch])
+		gitTry(['branch', '-D', tempBranch])
 	}
 }
 
-function isCommitAncestor(gitTry, cwd, ancestor, descendant) {
-	const exists = gitTry(cwd, ['cat-file', '-e', `${ancestor}^{commit}`])
+function isCommitAncestor(gitTry, ancestor, descendant) {
+	const exists = gitTry(['cat-file', '-e', `${ancestor}^{commit}`])
 	if (!exists.ok) return false
-	const res = gitTry(cwd, ['merge-base', '--is-ancestor', ancestor, descendant])
+	const res = gitTry(['merge-base', '--is-ancestor', ancestor, descendant])
 	return res.ok
 }
 
-function readCommitMeta(gitTry, cwd, sha) {
-	const res = gitTry(cwd, ['show', '-s', '--format=%cs%n%s', sha])
+function readCommitMeta(gitTry, sha) {
+	const res = gitTry(['show', '-s', '--format=%cs%n%s', sha])
 	if (!res.ok) return { date: '', subject: '' }
 	const [date = '', ...rest] = res.stdout.trimEnd().split(/\r?\n/)
 	return { date: date.trim(), subject: rest.join(' ').trim() }
 }
 
-function computeUpstreamDiffStats(gitTry, cwd, rangeStart, rangeEnd) {
-	const countRes = gitTry(cwd, [
-		'rev-list',
-		'--count',
-		`${rangeStart}..${rangeEnd}`,
-	])
+function computeUpstreamDiffStats(gitTry, rangeStart, rangeEnd) {
+	const countRes = gitTry(['rev-list', '--count', `${rangeStart}..${rangeEnd}`])
 	const commitCount = countRes.ok
 		? Number.parseInt(countRes.stdout.trim(), 10) || 0
 		: 0
-	const filesRes = gitTry(cwd, [
-		'diff',
-		'--name-only',
-		`${rangeStart}..${rangeEnd}`,
-	])
+	const filesRes = gitTry(['diff', '--name-only', `${rangeStart}..${rangeEnd}`])
 	const changedFiles = filesRes.ok
 		? filesRes.stdout
 				.split(/\r?\n/)
@@ -535,10 +536,7 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 		fetchFn: githubFetch,
 	})
 
-	// Step 1: Ensure git identity and upstream remote, then fetch upstream main.
-	gitExec(['config', 'user.name', 'cameron-nye'])
-	gitExec(['config', 'user.email', 'cameron-nye@users.noreply.github.com'])
-
+	// Step 1: Ensure upstream remote and fetch upstream main.
 	const hasUpstream = gitTry(['remote', 'get-url', 'upstream'])
 	if (hasUpstream.ok) {
 		if (hasUpstream.stdout.trim() !== upstreamUrl) {
@@ -559,7 +557,7 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 		: ''
 
 	// Step 2: Up-to-date check.
-	if (isCommitAncestor((_, args) => gitTry(args), cwd, upSha, baseSha)) {
+	if (isCommitAncestor(gitTry, upSha, baseSha)) {
 		return {
 			outcome: 'noop',
 			reason: 'up_to_date',
@@ -600,7 +598,7 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 		}
 	}
 
-	if (!isCommitAncestor((_, args) => gitTry(args), cwd, syncSha, baseSha)) {
+	if (!isCommitAncestor(gitTry, syncSha, baseSha)) {
 		const msg = `Squash detected or stale sync point: ${syncSha} from ${RHINO_MD_PATH} is not an ancestor of origin/main (${baseSha}). Aborting without merging.`
 		let notifiedFailure = false
 		if (!dryRun) {
@@ -658,17 +656,11 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 	}
 
 	const divergencePaths = parseDivergencePaths(rhinoMdText)
-	const rangeStart = isCommitAncestor(
-		(_, args) => gitTry(args),
-		cwd,
-		syncSha,
-		upSha,
-	)
+	const rangeStart = isCommitAncestor(gitTry, syncSha, upSha)
 		? syncSha
 		: gitExec(['merge-base', baseSha, upSha]).trim()
 	const { commitCount, changedFiles } = computeUpstreamDiffStats(
-		(_, args) => gitTry(args),
-		cwd,
+		gitTry,
 		rangeStart,
 		upSha,
 	)
@@ -679,6 +671,53 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 	const remoteBranchExists = Boolean(lsRemote.ok && lsRemote.stdout.trim())
 
 	if (remoteBranchExists) {
+		const fetchRemoteBranch = gitTry([
+			'fetch',
+			'--no-tags',
+			'origin',
+			`refs/heads/${branchName}`,
+		])
+		const remoteBranchShaRes = fetchRemoteBranch.ok
+			? gitTry(['rev-parse', 'FETCH_HEAD'])
+			: { ok: false, stdout: '' }
+		const remoteBranchSha = remoteBranchShaRes.ok
+			? remoteBranchShaRes.stdout.trim()
+			: ''
+		const remoteBranchBasedOnMain =
+			Boolean(remoteBranchSha) &&
+			isCommitAncestor(gitTry, baseSha, remoteBranchSha)
+
+		if (!remoteBranchBasedOnMain) {
+			const msg = `Remote branch ${branchName} (${remoteBranchSha ? remoteBranchSha.slice(0, 9) : 'unreadable'}) is not based on current origin/main (${baseSha.slice(0, 9)}). Delete the stale remote branch before re-running.`
+			let notifiedFailure = false
+			if (!dryRun) {
+				const notice = [
+					`⚠️ **Upstream sync aborted (stale remote branch)** (${repo})`,
+					msg,
+					...(runUrl ? [`Run: ${runUrl}`] : []),
+				].join('\n')
+				notifiedFailure = (
+					await postDiscordNotice(discordWebhookUrl, notice, discordFetch)
+				).posted
+			}
+			return {
+				outcome: 'stale_remote_branch',
+				reason: msg,
+				dryRun,
+				requestId,
+				branchName,
+				remoteBranchSha: remoteBranchSha || null,
+				syncPoint: syncSha,
+				upstreamHead: upSha,
+				baseHead: baseSha,
+				commitCount,
+				changedFileCount: changedFiles.length,
+				riskSignals,
+				pushed: false,
+				notifiedFailure,
+			}
+		}
+
 		if (dryRun) {
 			return {
 				outcome: 'dry_run_reuse_branch',
@@ -759,6 +798,7 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 	// Step 5b & 6: Create branch from origin/main and perform `git merge --no-ff`.
 	gitExec(['checkout', '-B', branchName, baseSha])
 	const mergeRes = gitTry([
+		...GIT_IDENTITY_ARGS,
 		'merge',
 		'--no-ff',
 		'--no-edit',
@@ -768,8 +808,8 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 	])
 
 	if (mergeRes.ok) {
-		const newMeta = readCommitMeta((_, args) => gitTry(args), cwd, upSha)
-		const oldMeta = readCommitMeta((_, args) => gitTry(args), cwd, syncSha)
+		const newMeta = readCommitMeta(gitTry, upSha)
+		const oldMeta = readCommitMeta(gitTry, syncSha)
 		const fullRhinoMdPath = path.join(cwd, RHINO_MD_PATH)
 		const currentRhinoMd = fs.existsSync(fullRhinoMdPath)
 			? fs.readFileSync(fullRhinoMdPath, 'utf8')
@@ -784,13 +824,7 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 		})
 
 		if (dryRun) {
-			restoreCleanMain(
-				(_, args) => gitTry(args),
-				cwd,
-				initialBranch,
-				baseSha,
-				branchName,
-			)
+			restoreCleanMain(gitTry, initialBranch, baseSha, branchName)
 			return {
 				outcome: 'dry_run_clean',
 				reason: `Dry-run: clean merge preview (${commitCount} commits, ${changedFiles.length} files); zero writes.`,
@@ -815,6 +849,7 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 		const diffCached = gitTry(['diff', '--cached', '--quiet'])
 		if (!diffCached.ok) {
 			gitExec([
+				...GIT_IDENTITY_ARGS,
 				'commit',
 				'-m',
 				`docs(rhino): record upstream sync point at ${up9}`,
@@ -896,13 +931,17 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 			].sort()
 		: []
 	gitTry(['merge', '--abort'])
-	restoreCleanMain(
-		(_, args) => gitTry(args),
-		cwd,
-		initialBranch,
-		baseSha,
-		branchName,
-	)
+	restoreCleanMain(gitTry, initialBranch, baseSha, branchName)
+
+	if (conflicts.length === 0) {
+		const detail = [mergeRes.stderr, mergeRes.stdout]
+			.map((s) => String(s || '').trim())
+			.filter(Boolean)
+			.join('\n')
+		throw new Error(
+			`git merge failed without conflict paths (exit ${mergeRes.status})${detail ? `: ${detail}` : ''}`,
+		)
+	}
 
 	if (dryRun) {
 		return {
@@ -1021,14 +1060,14 @@ function buildPrDiscordMessage({
 	].join('\n')
 }
 
-function writeGithubOutput(key, value) {
-	const outFile = process.env.GITHUB_OUTPUT
+function writeGithubOutput(key, value, env = process.env) {
+	const outFile = env.GITHUB_OUTPUT
 	if (!outFile) return
 	fs.appendFileSync(outFile, `${key}=${value}\n`, 'utf8')
 }
 
-function writeSummary(result) {
-	const summaryPath = process.env.GITHUB_STEP_SUMMARY
+function writeSummary(result, env = process.env) {
+	const summaryPath = env.GITHUB_STEP_SUMMARY
 	if (!summaryPath) return
 	const lines = [
 		`## Upstream Sync (${result.dryRun ? 'dry-run' : 'live'})`,
@@ -1053,17 +1092,26 @@ function writeSummary(result) {
 	fs.appendFileSync(summaryPath, lines.join('\n') + '\n', 'utf8')
 }
 
-async function cliMain(argv) {
-	const repo = process.env.GITHUB_REPOSITORY || DEFAULT_REPO
+export async function cliMain(
+	argv,
+	{
+		env = process.env,
+		cwd = process.cwd(),
+		runWorkflow = runUpstreamSyncWorkflow,
+		discordFetch = fetch,
+		log = (line) => console.log(line),
+	} = {},
+) {
+	const repo = env.GITHUB_REPOSITORY || DEFAULT_REPO
 	const dryRun =
-		String(process.env.DRY_RUN ?? 'true')
+		String(env.DRY_RUN ?? 'true')
 			.trim()
 			.toLowerCase() !== 'false'
-	const discordWebhookUrl = process.env.DISCORD_WEBHOOK_PR_READY || ''
+	const discordWebhookUrl = env.DISCORD_WEBHOOK_PR_READY || ''
 	const runUrl = buildRunUrl({
-		serverUrl: process.env.GITHUB_SERVER_URL || 'https://github.com',
+		serverUrl: env.GITHUB_SERVER_URL || 'https://github.com',
 		repo,
-		runId: process.env.GITHUB_RUN_ID || '',
+		runId: env.GITHUB_RUN_ID || '',
 	})
 
 	if (argv.includes('--notify-failure')) {
@@ -1072,34 +1120,36 @@ async function cliMain(argv) {
 				`❌ **Upstream sync workflow failed** (${repo})`,
 				...(runUrl ? [`Run: ${runUrl}`] : []),
 			].join('\n')
-			await postDiscordNotice(discordWebhookUrl, notice)
+			await postDiscordNotice(discordWebhookUrl, notice, discordFetch)
 		}
-		return
+		return 0
 	}
 
-	const result = await runUpstreamSyncWorkflow({
-		cwd: process.cwd(),
+	const result = await runWorkflow({
+		cwd,
 		repo,
-		token: process.env.UPSTREAM_SYNC_TOKEN || '',
+		token: env.UPSTREAM_SYNC_TOKEN || '',
 		dryRun,
-		requestId: process.env.REQUEST_ID || '',
+		requestId: env.REQUEST_ID || '',
 		discordWebhookUrl,
-		serverUrl: process.env.GITHUB_SERVER_URL || 'https://github.com',
-		runId: process.env.GITHUB_RUN_ID || '',
+		serverUrl: env.GITHUB_SERVER_URL || 'https://github.com',
+		runId: env.GITHUB_RUN_ID || '',
 	})
 
 	if (result.notifiedFailure) {
-		writeGithubOutput('notified_failure', 'true')
+		writeGithubOutput('notified_failure', 'true', env)
 	}
-	writeSummary(result)
-	console.log(JSON.stringify(result, null, 2))
+	writeSummary(result, env)
+	log(JSON.stringify(result, null, 2))
 
 	if (
 		result.outcome === 'squash_detected' ||
-		result.outcome === 'sync_sha_missing'
+		result.outcome === 'sync_sha_missing' ||
+		result.outcome === 'stale_remote_branch'
 	) {
-		process.exitCode = 1
+		return 1
 	}
+	return 0
 }
 
 const isEntrypoint =
@@ -1107,8 +1157,14 @@ const isEntrypoint =
 	path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))
 
 if (isEntrypoint) {
-	cliMain(process.argv.slice(2)).catch((err) => {
-		console.error(err instanceof Error ? err.stack || err.message : String(err))
-		process.exitCode = 1
-	})
+	cliMain(process.argv.slice(2))
+		.then((exitCode) => {
+			if (exitCode) process.exitCode = exitCode
+		})
+		.catch((err) => {
+			console.error(
+				err instanceof Error ? err.stack || err.message : String(err),
+			)
+			process.exitCode = 1
+		})
 }
