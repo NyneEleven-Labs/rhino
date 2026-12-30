@@ -16,10 +16,7 @@ import {
 	testEnv,
 } from '../scripts/run-tests.mjs'
 
-const cliRoot = path.resolve(
-	path.dirname(fileURLToPath(import.meta.url)),
-	'..',
-)
+const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 test('package.json test scripts use the cross-platform node launcher', () => {
 	const pkg = JSON.parse(
@@ -59,6 +56,15 @@ test('resolveTestArgs discovers sorted test/*.test.ts files by default', () => {
 			path.join('test', 'alpha.test.ts'),
 			path.join('test', 'zeta.test.ts'),
 		])
+		assert.deepEqual(
+			resolveTestArgs(['--test-name-pattern', 'foo'], tempRoot),
+			[
+				'--test-name-pattern',
+				'foo',
+				path.join('test', 'alpha.test.ts'),
+				path.join('test', 'zeta.test.ts'),
+			],
+		)
 		assert.deepEqual(resolveTestArgs(['test/only.test.ts'], tempRoot), [
 			'test/only.test.ts',
 		])

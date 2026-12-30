@@ -21,7 +21,9 @@ export const testEnv = {
 }
 
 export function resolveTestArgs(args, root = packageRoot) {
-	if (args.some((arg) => !arg.startsWith('-'))) return args
+	if (args.some((arg) => !arg.startsWith('-') && arg.endsWith('.ts'))) {
+		return args
+	}
 	const testDir = path.join(root, 'test')
 	const files = readdirSync(testDir)
 		.filter((name) => !name.startsWith('.') && name.endsWith('.test.ts'))
