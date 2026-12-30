@@ -60,6 +60,7 @@ jobs:
       contents: 'read'
       issues: 'read'
       pull-requests: 'write'
+      statuses: 'write'
     steps:
       - name: 'Resolve PR target'
         id: target
@@ -71,6 +72,10 @@ jobs:
             '${{ github.event.pull_request.number || github.event.issue.number
             }}'
           PR_NUMBER_INPUT: '${{ inputs.pr_number }}'
+          PR_HEAD_SHA_EVENT: '${{ github.event.pull_request.head.sha }}'
+          RUN_URL:
+            '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{
+            github.run_id }}'
         run: |-
           set -euo pipefail
 
@@ -85,17 +90,42 @@ jobs:
             exit 1
           fi
 
-          # For non-PR events, check out the PR head only when it belongs to this repo (never untrusted forks).
-          CHECKOUT_REF=""
-          if [[ "${EVENT_NAME}" != "pull_request" ]]; then
-            IS_FORK="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.repo.fork // true')"
-            if [[ "${IS_FORK}" == "false" ]]; then
-              CHECKOUT_REF="refs/pull/${PR_NUMBER}/head"
-            fi
+          PR_JSON="$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}")"
+          IS_FORK="$(jq -r '.head.repo.fork // true' <<<"${PR_JSON}")"
+          HEAD_SHA="$(jq -r '.head.sha // ""' <<<"${PR_JSON}")"
+          if [[ "${EVENT_NAME}" == "pull_request" && -n "${PR_HEAD_SHA_EVENT}" ]]; then
+            HEAD_SHA="${PR_HEAD_SHA_EVENT}"
           fi
 
-          echo "pr_number=${PR_NUMBER}" >> "${GITHUB_OUTPUT}"
-          echo "checkout_ref=${CHECKOUT_REF}" >> "${GITHUB_OUTPUT}"
+          if [[ ! "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid PR head SHA: ${HEAD_SHA}"
+            exit 1
+          fi
+
+          # For non-PR events, check out the PR head only when it belongs to this repo (never untrusted forks).
+          CHECKOUT_REF=""
+          if [[ "${EVENT_NAME}" != "pull_request" && "${IS_FORK}" == "false" ]]; then
+            CHECKOUT_REF="refs/pull/${PR_NUMBER}/head"
+          fi
+
+          BEFORE_REVIEW_ID="$(
+            gh api --paginate "repos/${REPOSITORY}/pulls/${PR_NUMBER}/reviews" \
+              --jq '.[].id' | sort -n | tail -n1 || true
+          )"
+          BEFORE_REVIEW_ID="${BEFORE_REVIEW_ID:-0}"
+
+          gh api "repos/${REPOSITORY}/statuses/${HEAD_SHA}" \
+            -f state="pending" \
+            -f context="gemini-review/verdict" \
+            -f description="Gemini PR review running" \
+            -f target_url="${RUN_URL}" > /dev/null
+
+          {
+            echo "pr_number=${PR_NUMBER}"
+            echo "checkout_ref=${CHECKOUT_REF}"
+            echo "head_sha=${HEAD_SHA}"
+            echo "before_review_id=${BEFORE_REVIEW_ID}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: 'Checkout repository'
         uses: 'actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8' # v6
@@ -230,10 +260,100 @@ jobs:
               - Call `mcp_github_pull_request_review_write` directly with `method: "create"`, `event: "COMMENT"`, and your structured summary in `body`.
 
             ## Summary Body Format
-            Use this concise markdown structure:
+            Use this concise markdown structure, and always end with exactly ONE verdict marker on the final line:
 
             ## 📋 Review Summary
             2-3 sentence assessment of what the PR changes and whether any `🔴 Critical` or `🟠 High` blockers were found.
 
             ## 🔍 Key Findings & Notes
             - Concise bullets of high-level observations, linked-issue coverage, or follow-ups not already covered inline (avoid repeating inline comments).
+
+            <!-- gemini-review-verdict: pass -->
+
+            Verdict marker rules (strict, machine-parsed):
+            - Emit `<!-- gemini-review-verdict: fail -->` if you reported ANY `🔴 Critical` or `🟠 High` finding (inline or in Key Findings & Notes).
+            - Emit `<!-- gemini-review-verdict: pass -->` ONLY if you reported zero `🔴 Critical` and zero `🟠 High` findings.
+            - Never include more than one `gemini-review-verdict` marker in the summary body.
+
+      - name: 'Enforce review verdict'
+        if: always() && steps.target.outputs.head_sha != ''
+        env:
+          GH_TOKEN: '${{ github.token }}'
+          REPOSITORY: '${{ github.repository }}'
+          PR_NUMBER: '${{ steps.target.outputs.pr_number }}'
+          HEAD_SHA: '${{ steps.target.outputs.head_sha }}'
+          BEFORE_REVIEW_ID: '${{ steps.target.outputs.before_review_id }}'
+          GEMINI_OUTCOME: '${{ steps.gemini_pr_review.outcome }}'
+          RUN_URL:
+            '${{ github.server_url }}/${{ github.repository }}/actions/runs/${{
+            github.run_id }}'
+        run: |-
+          set -euo pipefail
+
+          post_status() {
+            local state="$1"
+            local desc="$2"
+            gh api "repos/${REPOSITORY}/statuses/${HEAD_SHA}" \
+              -f state="${state}" \
+              -f context="gemini-review/verdict" \
+              -f description="${desc}" \
+              -f target_url="${RUN_URL}" > /dev/null
+          }
+
+          if [[ "${GEMINI_OUTCOME}" != "success" ]]; then
+            post_status "failure" "Gemini review step failed or did not complete"
+            echo "::error::Gemini review step outcome was '${GEMINI_OUTCOME}'."
+            exit 1
+          fi
+
+          REVIEW_JSON="$(
+            gh api --paginate "repos/${REPOSITORY}/pulls/${PR_NUMBER}/reviews" \
+              | jq -s --argjson before "${BEFORE_REVIEW_ID}" '
+                add
+                | map(select(.id > $before and .user.login == "github-actions[bot]" and .state == "COMMENTED"))
+                | sort_by(.id)
+                | last // empty
+              '
+          )"
+
+          if [[ -z "${REVIEW_JSON}" ]]; then
+            post_status "failure" "No review was submitted by this run"
+            echo "::error::No github-actions[bot] review found after id ${BEFORE_REVIEW_ID}."
+            exit 1
+          fi
+
+          REVIEW_ID="$(jq -r '.id' <<<"${REVIEW_JSON}")"
+          REVIEW_BODY="$(jq -r '.body // ""' <<<"${REVIEW_JSON}")"
+
+          BLOCKING_INLINE_COUNT="$(
+            gh api --paginate "repos/${REPOSITORY}/pulls/${PR_NUMBER}/reviews/${REVIEW_ID}/comments" \
+              | jq -s '
+                add
+                | map(select((.body // "") | sub("^[\\s*_`>]+"; "") | (startswith("🔴") or startswith("🟠"))))
+                | length
+              '
+          )"
+
+          PASS_COUNT="$(printf '%s\n' "${REVIEW_BODY}" | tr -d '\r' | grep -cE '^<!-- gemini-review-verdict: pass -->$' || true)"
+          FAIL_COUNT="$(printf '%s\n' "${REVIEW_BODY}" | tr -d '\r' | grep -cE '^<!-- gemini-review-verdict: fail -->$' || true)"
+
+          if (( BLOCKING_INLINE_COUNT > 0 )); then
+            post_status "failure" "Blocked: ${BLOCKING_INLINE_COUNT} Critical/High inline finding(s)"
+            echo "::error::Review ${REVIEW_ID} has ${BLOCKING_INLINE_COUNT} Critical/High inline finding(s)."
+            exit 1
+          fi
+
+          if (( FAIL_COUNT > 0 )); then
+            post_status "failure" "Blocked: Critical/High blocker(s) found"
+            echo "::error::Review ${REVIEW_ID} reported gemini-review-verdict: fail."
+            exit 1
+          fi
+
+          if (( PASS_COUNT != 1 )); then
+            post_status "failure" "Blocked: missing or ambiguous review verdict marker"
+            echo "::error::Expected exactly 1 pass verdict marker in review ${REVIEW_ID}, found pass=${PASS_COUNT} fail=${FAIL_COUNT}."
+            exit 1
+          fi
+
+          post_status "success" "No Critical/High blockers found"
+          echo "Review ${REVIEW_ID} passed (no Critical/High findings)."
