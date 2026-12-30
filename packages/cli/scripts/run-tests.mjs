@@ -4,7 +4,7 @@
 // `npm run cli:validate` and `npm run test:windows` work under Windows cmd.exe
 // as well as POSIX shells without adding a dependency.
 import { spawnSync } from 'node:child_process'
-import { readdirSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -45,8 +45,11 @@ export function buildTestCommandArgs(files) {
 
 function isExecutedDirectly() {
 	const entry = process.argv[1]
-	if (!entry) return false
-	return pathToFileURL(path.resolve(entry)).href === import.meta.url
+	if (!entry || !existsSync(entry)) return false
+	return (
+		pathToFileURL(realpathSync(entry)).href ===
+		pathToFileURL(realpathSync(fileURLToPath(import.meta.url))).href
+	)
 }
 
 if (isExecutedDirectly()) {
