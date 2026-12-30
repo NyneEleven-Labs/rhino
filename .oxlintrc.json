@@ -37,6 +37,14 @@
 			"rules": {
 				"vitest/no-import-node-test": "off"
 			}
+		},
+		{
+			"files": [".github/upstream-sync/**/*.mjs"],
+			"env": { "node": true },
+			"globals": { "fetch": "readonly", "Response": "readonly" },
+			"rules": {
+				"vitest/no-import-node-test": "off"
+			}
 		}
 	]
 }
