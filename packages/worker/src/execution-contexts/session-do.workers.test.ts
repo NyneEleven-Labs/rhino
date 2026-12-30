@@ -6,6 +6,7 @@ import {
 } from 'cloudflare:test'
 import { beforeAll, expect, test } from 'vitest'
 import {
+	ecpCommitGraceMs,
 	ecpDeadlineCancelGraceMs,
 	ecpDefaultGrant,
 	ecpHttpSignaturePrefix,
@@ -1744,4 +1745,549 @@ test('failed sends in dispatch and control cancel their waiters and report offli
 			reason: 'server keys unavailable',
 		}),
 	)
+}, 60_000)
+
+test('hot SQL queries in alarm, dispatch, and pruneHistory use secondary indexes without full table scans', async () => {
+	const ecid = 'ec_query_plans'
+	const stub = env.EXECUTION_CONTEXT_SESSION.get(
+		env.EXECUTION_CONTEXT_SESSION.idFromName(ecid),
+	)
+	await stub.issueConnectTicket({
+		snapshot: snapshot(ecid),
+		nonce: crypto.randomUUID(),
+	})
+
+	const plans = await runInDurableObject(stub, (_instance, state) => {
+		const sql = state.storage.sql
+		const now = Date.now()
+		sql.exec(
+			`INSERT INTO runs (run_id, state, lease_json, deadline, accept_by, started_at, created_at, ready_sid, ready_at)
+			 VALUES ('r1', 'committed', '{}', ?, ?, ?, ?, 'ses_1', NULL),
+			        ('r2', 'dispatched', '{}', ?, ?, NULL, ?, NULL, NULL),
+			        ('r3', 'succeeded', '{}', ?, ?, ?, ?, NULL, NULL)`,
+			now + 60_000,
+			now + 30_000,
+			now,
+			now,
+			now + 60_000,
+			now + 30_000,
+			now,
+			now,
+			now,
+			now,
+			now,
+		)
+		sql.exec(
+			`INSERT INTO history (run_id, attempt, requester_user_id, run_org_id, dispatched_at, position)
+			 VALUES ('r1', 1, 'u1', 'org_test', ?, 1)`,
+			now,
+		)
+		sql.exec(`INSERT INTO audit (at, event) VALUES (?, 'test')`, now)
+		sql.exec(
+			`INSERT INTO queued (run_id, request_json, lease_json, requires_json, position, expires_at, created_at)
+			 VALUES ('q1', '{}', '{}', '[]', 1, ?, ?)`,
+			now + 60_000,
+			now,
+		)
+
+		const explain = (query: string, ...bindings: Array<unknown>) =>
+			sql
+				.exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, ...bindings)
+				.toArray()
+				.map((row) => row.detail)
+
+		return {
+			activeRunCount: explain(
+				`SELECT COUNT(*) AS n FROM runs WHERE state IN ('dispatched', 'committed')`,
+			),
+			recentTickets: explain(
+				`SELECT COUNT(*) AS n FROM tickets WHERE expires_at > ?`,
+				now,
+			),
+			deleteTickets: explain(`DELETE FROM tickets WHERE expires_at <= ?`, now),
+			deleteNonces: explain(`DELETE FROM nonces WHERE expires_at <= ?`, now),
+			alarmStaleRuns: explain(
+				`SELECT run_id, state, lease_json, deadline, accept_by, run_record_json,
+				   result_json, cancel_reason, started_at
+				 FROM runs WHERE state = 'committed' AND deadline <= ?`,
+				now - ecpLostAfterDeadlineMs,
+			),
+			alarmOverdueRuns: explain(
+				`SELECT run_id FROM runs WHERE state = 'committed' AND deadline <= ?`,
+				now - ecpDeadlineCancelGraceMs,
+			),
+			alarmUnreadyRuns: explain(
+				`SELECT run_id, state, lease_json, deadline, accept_by, run_record_json,
+				   result_json, cancel_reason, started_at
+				 FROM runs
+				 WHERE state = 'committed' AND ready_sid IS NOT NULL
+				   AND ready_at IS NULL AND started_at <= ?`,
+				now - ecpRunReadyWindowMs,
+			),
+			wsCloseUnreadyRuns: explain(
+				`SELECT run_id, state, lease_json, deadline, accept_by, run_record_json,
+				   result_json, cancel_reason, started_at
+				 FROM runs
+				 WHERE state = 'committed' AND ready_sid IS NOT NULL
+				   AND ready_at IS NULL AND ready_sid = ?`,
+				'ses_1',
+			),
+			alarmAbortDispatched: explain(
+				`UPDATE runs SET state = 'aborted', ended_at = ?
+				 WHERE state IN ('dispatched') AND accept_by <= ?`,
+				now,
+				now - ecpCommitGraceMs,
+			),
+			alarmExpireQueued: explain(
+				`DELETE FROM queued WHERE expires_at <= ?
+				 RETURNING run_id, run_record_json, created_at`,
+				now,
+			),
+			alarmQueuedMin: explain(`SELECT MIN(expires_at) AS at FROM queued`),
+			alarmNextDeadline: explain(
+				`SELECT MIN(deadline) AS deadline FROM runs WHERE state = 'committed'`,
+			),
+			alarmNextUnready: explain(
+				`SELECT MIN(started_at) AS at FROM runs
+				 WHERE state = 'committed' AND ready_sid IS NOT NULL AND ready_at IS NULL`,
+			),
+			pruneHistoryByAge: explain(
+				`DELETE FROM history WHERE dispatched_at < ?`,
+				now,
+			),
+			pruneAuditByAge: explain(`DELETE FROM audit WHERE at < ?`, now),
+			pruneHistoryCutoff: explain(
+				`SELECT dispatched_at, rowid FROM history
+				 ORDER BY dispatched_at DESC, rowid DESC
+				 LIMIT 1 OFFSET ?`,
+				1000,
+			),
+			pruneHistoryOlderThanCutoff: explain(
+				`DELETE FROM history WHERE dispatched_at < ?`,
+				now,
+			),
+			pruneHistoryTiedCutoff: explain(
+				`DELETE FROM history WHERE dispatched_at = ? AND rowid <= ?`,
+				now,
+				1,
+			),
+			pruneRunsByAge: explain(
+				`DELETE FROM runs WHERE created_at < ? AND state NOT IN ('dispatched', 'committed')`,
+				now,
+			),
+		}
+	})
+
+	for (const [name, details] of Object.entries(plans)) {
+		const joined = details.join(' | ')
+		expect(
+			joined,
+			`${name} should use indexes without full scans, temp sorts, or list subqueries`,
+		).not.toMatch(
+			/\b(SCAN (runs|audit|tickets|nonces|queued)|USE TEMP B-TREE|LIST SUBQUERY)\b/,
+		)
+	}
+
+	expect(plans.activeRunCount.join(' | ')).toMatch(
+		/SEARCH runs USING COVERING INDEX runs_state_/,
+	)
+	expect(plans.recentTickets.join(' | ')).toMatch(
+		/SEARCH tickets USING (?:COVERING )?INDEX tickets_expires_at/,
+	)
+	expect(plans.deleteTickets.join(' | ')).toMatch(
+		/SEARCH tickets USING (?:COVERING )?INDEX tickets_expires_at/,
+	)
+	expect(plans.deleteNonces.join(' | ')).toMatch(
+		/SEARCH nonces USING (?:COVERING )?INDEX nonces_expires_at/,
+	)
+	expect(plans.alarmStaleRuns.join(' | ')).toMatch(
+		/SEARCH runs USING (?:COVERING )?INDEX runs_state_deadline/,
+	)
+	expect(plans.alarmOverdueRuns.join(' | ')).toMatch(
+		/SEARCH runs USING (?:COVERING )?INDEX runs_state_deadline/,
+	)
+	expect(plans.alarmUnreadyRuns.join(' | ')).toMatch(
+		/SEARCH runs USING (?:COVERING )?INDEX runs_unready/,
+	)
+	expect(plans.wsCloseUnreadyRuns.join(' | ')).toMatch(
+		/SEARCH runs USING (?:COVERING )?INDEX runs_unready/,
+	)
+	expect(plans.alarmAbortDispatched.join(' | ')).toMatch(
+		/SEARCH runs USING (?:COVERING )?INDEX runs_state_accept_by/,
+	)
+	expect(plans.alarmExpireQueued.join(' | ')).toMatch(
+		/SEARCH queued USING (?:COVERING )?INDEX queued_expires_at/,
+	)
+	expect(plans.alarmQueuedMin.join(' | ')).toMatch(
+		/SEARCH queued USING COVERING INDEX queued_expires_at/,
+	)
+	expect(plans.alarmNextDeadline.join(' | ')).toMatch(
+		/SEARCH runs USING COVERING INDEX runs_state_deadline/,
+	)
+	expect(plans.alarmNextUnready.join(' | ')).toMatch(
+		/SEARCH runs USING (?:COVERING )?INDEX runs_unready/,
+	)
+	expect(plans.pruneHistoryByAge.join(' | ')).toMatch(
+		/SEARCH history USING (?:COVERING )?INDEX history_dispatched/,
+	)
+	expect(plans.pruneAuditByAge.join(' | ')).toMatch(
+		/SEARCH audit USING (?:COVERING )?INDEX audit_at/,
+	)
+	expect(plans.pruneHistoryCutoff.join(' | ')).toContain(
+		'COVERING INDEX history_dispatched',
+	)
+	expect(plans.pruneHistoryOlderThanCutoff.join(' | ')).toMatch(
+		/SEARCH history USING (?:COVERING )?INDEX history_dispatched/,
+	)
+	expect(plans.pruneHistoryTiedCutoff.join(' | ')).toMatch(
+		/SEARCH history USING (?:COVERING )?INDEX history_dispatched/,
+	)
+	expect(plans.pruneRunsByAge.join(' | ')).toMatch(
+		/SEARCH runs USING (?:COVERING )?INDEX runs_created_at/,
+	)
+})
+
+test('pruneHistory is throttled to once per hour across alarm and read RPCs and runs again after one hour', async () => {
+	const ecid = 'ec_prune_throttle'
+	const stub = env.EXECUTION_CONTEXT_SESSION.get(
+		env.EXECUTION_CONTEXT_SESSION.idFromName(ecid),
+	)
+	await stub.issueConnectTicket({
+		snapshot: snapshot(ecid),
+		nonce: crypto.randomUUID(),
+	})
+
+	const thirtyOneDaysMs = 31 * 24 * 60 * 60 * 1000
+	const oneHourMs = 60 * 60 * 1000
+	const insertExpired = (suffix: string) =>
+		runInDurableObject(stub, (_instance, state) => {
+			const oldTs = Date.now() - thirtyOneDaysMs
+			state.storage.sql.exec(
+				`INSERT INTO history (run_id, attempt, requester_user_id, run_org_id, dispatched_at, position)
+				 VALUES (?, 1, 'user_requester', 'org_test', ?, 1)`,
+				`old_hist_${suffix}`,
+				oldTs,
+			)
+			state.storage.sql.exec(
+				`INSERT INTO audit (at, event, org_id) VALUES (?, ?, 'org_test')`,
+				oldTs,
+				`old_audit_${suffix}`,
+			)
+			state.storage.sql.exec(
+				`INSERT INTO runs (run_id, state, lease_json, deadline, accept_by, created_at)
+				 VALUES (?, 'succeeded', '{}', ?, ?, ?),
+				        (?, 'committed', '{}', ?, ?, ?)`,
+				`old_done_${suffix}`,
+				oldTs,
+				oldTs,
+				oldTs,
+				`old_active_${suffix}`,
+				Date.now() + 60_000,
+				Date.now() + 30_000,
+				oldTs,
+			)
+		})
+
+	const counts = () =>
+		runInDurableObject(stub, (_instance, state) => ({
+			history: state.storage.sql
+				.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM history`)
+				.one().n,
+			audit: state.storage.sql
+				.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM audit`)
+				.one().n,
+			doneRuns: state.storage.sql
+				.exec<{ n: number }>(
+					`SELECT COUNT(*) AS n FROM runs WHERE state = 'succeeded'`,
+				)
+				.one().n,
+			activeRuns: state.storage.sql
+				.exec<{ n: number }>(
+					`SELECT COUNT(*) AS n FROM runs WHERE state = 'committed'`,
+				)
+				.one().n,
+			lastPrunedAt:
+				state.storage.sql
+					.exec<{ value: string }>(
+						`SELECT value FROM meta WHERE key = 'history_last_pruned_at'`,
+					)
+					.toArray()[0]?.value ?? null,
+		}))
+
+	await insertExpired('first')
+	await stub.listHistory({})
+	const afterFirst = await counts()
+	expect(afterFirst).toMatchObject({
+		history: 0,
+		audit: 0,
+		doneRuns: 0,
+		activeRuns: 1,
+	})
+	expect(Number(afterFirst.lastPrunedAt)).toBeGreaterThan(0)
+
+	// Within the 1-hour throttle window, alarm and read RPCs skip pruning.
+	await insertExpired('second')
+	await runInDurableObject(stub, async (instance) => {
+		await instance.alarm()
+	})
+	await stub.listHistory({})
+	await stub.listAudit({ orgId: 'org_test' })
+	await stub.listShellCommands({ orgId: 'org_test', limit: 10 })
+	await stub.getStartedRun({
+		runId: 'old_hist_second',
+		requesterUserId: 'user_requester',
+		orgId: 'org_test',
+	})
+	expect(await counts()).toMatchObject({
+		history: 1,
+		audit: 1,
+		doneRuns: 1,
+		activeRuns: 2,
+		lastPrunedAt: afterFirst.lastPrunedAt,
+	})
+
+	// Once 1 hour has elapsed, pruning runs again and advances the timestamp.
+	const oneHourAgo = Date.now() - oneHourMs
+	await runInDurableObject(stub, (instance, state) => {
+		state.storage.sql.exec(
+			`UPDATE meta SET value = ? WHERE key = 'history_last_pruned_at'`,
+			String(oneHourAgo),
+		)
+		return instance.alarm()
+	})
+	const afterHour = await counts()
+	expect(afterHour).toMatchObject({
+		history: 0,
+		audit: 0,
+		doneRuns: 0,
+		activeRuns: 2,
+	})
+	expect(Number(afterHour.lastPrunedAt)).toBeGreaterThan(oneHourAgo)
+})
+
+test('pruneHistory enforces the 1,000-row history cap with deterministic tie-breaking on duplicate dispatched_at', async () => {
+	const ecid = 'ec_history_cap'
+	const stub = env.EXECUTION_CONTEXT_SESSION.get(
+		env.EXECUTION_CONTEXT_SESSION.idFromName(ecid),
+	)
+	await stub.issueConnectTicket({
+		snapshot: snapshot(ecid),
+		nonce: crypto.randomUUID(),
+	})
+
+	const base = Date.now() - 10_000
+	await runInDurableObject(stub, (_instance, state) => {
+		const sql = state.storage.sql
+		// 2 older rows strictly below the tie timestamp
+		sql.exec(
+			`INSERT INTO history (run_id, attempt, requester_user_id, run_org_id, dispatched_at, position)
+			 VALUES ('older_1', 1, 'u1', 'org_test', ?, 1),
+			        ('older_2', 1, 'u1', 'org_test', ?, 1)`,
+			base - 1000,
+			base - 500,
+		)
+		// 6 rows sharing the exact same dispatched_at boundary timestamp
+		for (let i = 1; i <= 6; i += 1) {
+			sql.exec(
+				`INSERT INTO history (run_id, attempt, requester_user_id, run_org_id, dispatched_at, position)
+				 VALUES (?, 1, 'u1', 'org_test', ?, 1)`,
+				`tie_${i}`,
+				base,
+			)
+		}
+		// 997 newer rows above the tie timestamp -> 1,005 total rows
+		for (let i = 1; i <= 997; i += 1) {
+			sql.exec(
+				`INSERT INTO history (run_id, attempt, requester_user_id, run_org_id, dispatched_at, position)
+				 VALUES (?, 1, 'u1', 'org_test', ?, 1)`,
+				`newer_${i}`,
+				base + i,
+			)
+		}
+	})
+
+	await stub.listHistory({ limit: 1 })
+
+	const result = await runInDurableObject(stub, (_instance, state) => {
+		const sql = state.storage.sql
+		const total = sql
+			.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM history`)
+			.one().n
+		const remainingTies = sql
+			.exec<{ run_id: string }>(
+				`SELECT run_id FROM history WHERE run_id LIKE 'tie_%' ORDER BY rowid ASC`,
+			)
+			.toArray()
+			.map((row) => row.run_id)
+		const remainingOlder = sql
+			.exec<{ run_id: string }>(
+				`SELECT run_id FROM history WHERE run_id LIKE 'older_%'`,
+			)
+			.toArray()
+		const remainingNewer = sql
+			.exec<{ n: number }>(
+				`SELECT COUNT(*) AS n FROM history WHERE run_id LIKE 'newer_%'`,
+			)
+			.one().n
+		return { total, remainingTies, remainingOlder, remainingNewer }
+	})
+
+	expect(result.total).toBe(1000)
+	expect(result.remainingOlder).toEqual([])
+	expect(result.remainingTies).toEqual(['tie_4', 'tie_5', 'tie_6'])
+	expect(result.remainingNewer).toBe(997)
+
+	// Re-running prune when at exactly 1,000 rows deletes nothing.
+	await runInDurableObject(stub, (instance, state) => {
+		state.storage.sql.exec(
+			`DELETE FROM meta WHERE key = 'history_last_pruned_at'`,
+		)
+		return instance.alarm()
+	})
+	await runInDurableObject(stub, (_instance, state) => {
+		expect(
+			state.storage.sql
+				.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM history`)
+				.one().n,
+		).toBe(1000)
+	})
+})
+
+test('alarm deadline, accept_by, and started_at transitions honor exact grace boundaries', async () => {
+	// 1. Offline context: lost-after-deadline, accept_by abort, and unready window.
+	const offlineEcid = 'ec_alarm_boundaries_offline'
+	const offlineStub = env.EXECUTION_CONTEXT_SESSION.get(
+		env.EXECUTION_CONTEXT_SESSION.idFromName(offlineEcid),
+	)
+	await offlineStub.issueConnectTicket({
+		snapshot: snapshot(offlineEcid),
+		nonce: crypto.randomUUID(),
+	})
+
+	await runInDurableObject(offlineStub, async (instance, state) => {
+		const now = Date.now()
+		const insertRun = (
+			runId: string,
+			rowState: string,
+			deadline: number,
+			acceptBy: number,
+			startedAt: number | null,
+			readySid: string | null = null,
+		) => {
+			state.storage.sql.exec(
+				`INSERT INTO runs (run_id, state, lease_json, deadline, accept_by, started_at, created_at, ready_sid, ready_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+				runId,
+				rowState,
+				JSON.stringify(lease(offlineEcid, runId)),
+				deadline,
+				acceptBy,
+				startedAt,
+				now,
+				readySid,
+			)
+		}
+		insertRun(
+			'run_lost_due',
+			'committed',
+			now - ecpLostAfterDeadlineMs - 10,
+			now,
+			now - 60_000,
+		)
+		insertRun(
+			'run_lost_future',
+			'committed',
+			now - ecpLostAfterDeadlineMs + 60_000,
+			now,
+			now - 60_000,
+		)
+		insertRun(
+			'run_accept_due',
+			'dispatched',
+			now + 60_000,
+			now - ecpCommitGraceMs - 10,
+			null,
+		)
+		insertRun(
+			'run_accept_future',
+			'dispatched',
+			now + 60_000,
+			now - ecpCommitGraceMs + 60_000,
+			null,
+		)
+		insertRun(
+			'run_unready_due',
+			'committed',
+			now + 60_000,
+			now,
+			now - ecpRunReadyWindowMs - 10,
+			'ses_offline',
+		)
+		insertRun(
+			'run_unready_future',
+			'committed',
+			now + 60_000,
+			now,
+			now - ecpRunReadyWindowMs + 60_000,
+			'ses_offline',
+		)
+
+		await instance.alarm()
+
+		const states = Object.fromEntries(
+			state.storage.sql
+				.exec<{ run_id: string; state: string }>(
+					`SELECT run_id, state FROM runs`,
+				)
+				.toArray()
+				.map((row) => [row.run_id, row.state]),
+		)
+		expect(states).toEqual({
+			run_lost_due: 'lost',
+			run_lost_future: 'committed',
+			run_accept_due: 'aborted',
+			run_accept_future: 'dispatched',
+			run_unready_due: 'lost',
+			run_unready_future: 'committed',
+		})
+	})
+
+	// 2. Online context: deadline cancel grace cancels due runs and leaves others committed.
+	const onlineEcid = 'ec_alarm_boundaries_online'
+	const { stub: onlineStub, next, send, ws } = await connect(onlineEcid)
+	for (const runId of ['run_cancel_due', 'run_cancel_future']) {
+		const dispatching = onlineStub.dispatch({
+			request: runRequest(runId),
+			lease: lease(onlineEcid, runId),
+			runRecord: null,
+			position: 1,
+		})
+		const req = await next('run.request')
+		await send('run.accept', { runId }, { re: req.seq })
+		expect((await dispatching).outcome).toBe('committed')
+		await next('run.commit')
+	}
+	await runInDurableObject(onlineStub, async (instance, state) => {
+		const now = Date.now()
+		state.storage.sql.exec(
+			`UPDATE runs SET deadline = ? WHERE run_id = 'run_cancel_due'`,
+			now - ecpDeadlineCancelGraceMs - 10,
+		)
+		state.storage.sql.exec(
+			`UPDATE runs SET deadline = ? WHERE run_id = 'run_cancel_future'`,
+			now - ecpDeadlineCancelGraceMs + 60_000,
+		)
+		await instance.alarm()
+	})
+	expect((await next('run.cancel')).body).toMatchObject({
+		runId: 'run_cancel_due',
+		reason: 'deadline',
+	})
+	expect(
+		await onlineStub.awaitResult({ runId: 'run_cancel_due', waitMs: 0 }),
+	).toEqual({ state: 'cancelled', reason: 'deadline' })
+	expect(
+		await onlineStub.awaitResult({ runId: 'run_cancel_future', waitMs: 0 }),
+	).toEqual({ state: 'pending' })
+	ws.close()
 }, 60_000)

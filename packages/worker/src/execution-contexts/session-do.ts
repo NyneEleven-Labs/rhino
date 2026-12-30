@@ -91,6 +91,8 @@ export const executionContextsUnavailableCode = 'execution_contexts_unavailable'
 const ticketLifetimeMs = 30_000
 const historyRetentionMs = 30 * 24 * 60 * 60 * 1000
 const historyMaxRows = 1_000
+const historyPruneIntervalMs = 60 * 60 * 1000
+const historyLastPrunedMetaKey = 'history_last_pruned_at'
 const maxRunResultBytes = 1024 * 1024
 const queuedRetryMs = 30_000
 const queuedAcceptWindowMs = 10_000
@@ -487,9 +489,6 @@ export class ExecutionContextSessionV1 extends DurableObject<Env> {
 				// Column already present.
 			}
 		}
-		sql.exec(
-			`CREATE INDEX IF NOT EXISTS history_dispatched ON history (dispatched_at)`,
-		)
 		sql.exec(`CREATE TABLE IF NOT EXISTS queued (
 			run_id TEXT PRIMARY KEY,
 			request_json TEXT NOT NULL,
@@ -513,6 +512,29 @@ export class ExecutionContextSessionV1 extends DurableObject<Env> {
 			org_id TEXT,
 			detail_json TEXT
 		)`)
+		sql.exec(
+			`CREATE INDEX IF NOT EXISTS history_dispatched ON history (dispatched_at)`,
+		)
+		sql.exec(
+			`CREATE INDEX IF NOT EXISTS runs_state_deadline ON runs (state, deadline)`,
+		)
+		sql.exec(
+			`CREATE INDEX IF NOT EXISTS runs_state_accept_by ON runs (state, accept_by)`,
+		)
+		sql.exec(`CREATE INDEX IF NOT EXISTS runs_created_at ON runs (created_at)`)
+		sql.exec(
+			`CREATE INDEX IF NOT EXISTS runs_unready ON runs (state, started_at) WHERE ready_sid IS NOT NULL AND ready_at IS NULL`,
+		)
+		sql.exec(`CREATE INDEX IF NOT EXISTS audit_at ON audit (at)`)
+		sql.exec(
+			`CREATE INDEX IF NOT EXISTS tickets_expires_at ON tickets (expires_at)`,
+		)
+		sql.exec(
+			`CREATE INDEX IF NOT EXISTS nonces_expires_at ON nonces (expires_at)`,
+		)
+		sql.exec(
+			`CREATE INDEX IF NOT EXISTS queued_expires_at ON queued (expires_at)`,
+		)
 	}
 
 	// ---------- snapshot and keys ----------
@@ -1763,12 +1785,11 @@ export class ExecutionContextSessionV1 extends DurableObject<Env> {
 		const marked = this.ctx.storage.sql.exec(
 			`UPDATE runs SET ready_at = ?
 			 WHERE run_id = ? AND state = 'committed' AND ready_sid = ?
-			   AND ready_at IS NULL AND started_at + ? > ?`,
+			   AND ready_at IS NULL AND started_at > ?`,
 			now,
 			runId,
 			sid,
-			ecpRunReadyWindowMs,
-			now,
+			now - ecpRunReadyWindowMs,
 		).rowsWritten
 		await this.#send(ws, marked > 0 ? 'run.start' : 'run.abort', { runId }, seq)
 		if (marked > 0) return
@@ -2916,6 +2937,25 @@ export class ExecutionContextSessionV1 extends DurableObject<Env> {
 	}
 
 	#pruneHistory(now: number) {
+		const lastPrunedRow = this.ctx.storage.sql
+			.exec<{ value: string }>(
+				`SELECT value FROM meta WHERE key = ?`,
+				historyLastPrunedMetaKey,
+			)
+			.toArray()[0]
+		const lastPrunedAt = lastPrunedRow ? Number(lastPrunedRow.value) : NaN
+		if (
+			Number.isFinite(lastPrunedAt) &&
+			now - lastPrunedAt < historyPruneIntervalMs
+		) {
+			return
+		}
+		this.ctx.storage.sql.exec(
+			`INSERT INTO meta (key, value) VALUES (?, ?)
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+			historyLastPrunedMetaKey,
+			String(now),
+		)
 		this.ctx.storage.sql.exec(
 			`DELETE FROM history WHERE dispatched_at < ?`,
 			now - historyRetentionMs,
@@ -2924,11 +2964,25 @@ export class ExecutionContextSessionV1 extends DurableObject<Env> {
 			`DELETE FROM audit WHERE at < ?`,
 			now - historyRetentionMs,
 		)
-		this.ctx.storage.sql.exec(
-			`DELETE FROM history WHERE rowid NOT IN (
-			   SELECT rowid FROM history ORDER BY dispatched_at DESC LIMIT ?)`,
-			historyMaxRows,
-		)
+		const cutoff = this.ctx.storage.sql
+			.exec<{ dispatched_at: number; rowid: number }>(
+				`SELECT dispatched_at, rowid FROM history
+				 ORDER BY dispatched_at DESC, rowid DESC
+				 LIMIT 1 OFFSET ?`,
+				historyMaxRows,
+			)
+			.toArray()[0]
+		if (cutoff) {
+			this.ctx.storage.sql.exec(
+				`DELETE FROM history WHERE dispatched_at < ?`,
+				cutoff.dispatched_at,
+			)
+			this.ctx.storage.sql.exec(
+				`DELETE FROM history WHERE dispatched_at = ? AND rowid <= ?`,
+				cutoff.dispatched_at,
+				cutoff.rowid,
+			)
+		}
 		this.ctx.storage.sql.exec(
 			`DELETE FROM runs WHERE created_at < ? AND state NOT IN ('dispatched', 'committed')`,
 			now - historyRetentionMs,
@@ -2948,16 +3002,14 @@ export class ExecutionContextSessionV1 extends DurableObject<Env> {
 			.exec<RunRow>(
 				`SELECT run_id, state, lease_json, deadline, accept_by, run_record_json,
 				   result_json, cancel_reason, started_at
-				 FROM runs WHERE state = 'committed' AND deadline + ? <= ?`,
-				ecpLostAfterDeadlineMs,
-				now,
+				 FROM runs WHERE state = 'committed' AND deadline <= ?`,
+				now - ecpLostAfterDeadlineMs,
 			)
 			.toArray()
 		const overdue = this.ctx.storage.sql
 			.exec<{ run_id: string }>(
-				`SELECT run_id FROM runs WHERE state = 'committed' AND deadline + ? <= ?`,
-				ecpDeadlineCancelGraceMs,
-				now,
+				`SELECT run_id FROM runs WHERE state = 'committed' AND deadline <= ?`,
+				now - ecpDeadlineCancelGraceMs,
 			)
 			.toArray()
 		if (this.#liveSocket()) {
@@ -2975,9 +3027,8 @@ export class ExecutionContextSessionV1 extends DurableObject<Env> {
 			await Promise.all(records)
 		}
 		const unready = this.#unreadyRuns(
-			'started_at + ? <= ?',
-			ecpRunReadyWindowMs,
-			now,
+			'started_at <= ?',
+			now - ecpRunReadyWindowMs,
 		)
 		for (const run of [...stale, ...unready]) {
 			await this.#loseRun(run)
@@ -2985,10 +3036,9 @@ export class ExecutionContextSessionV1 extends DurableObject<Env> {
 		nextState(runDispatchState, 'dispatched', { type: 'ABORT' })
 		this.ctx.storage.sql.exec(
 			`UPDATE runs SET state = 'aborted', ended_at = ?
-			 WHERE state IN ${abortDispatchGuard} AND accept_by + ? <= ?`,
+			 WHERE state IN ${abortDispatchGuard} AND accept_by <= ?`,
 			now,
-			ecpCommitGraceMs,
-			now,
+			now - ecpCommitGraceMs,
 		)
 		this.#pruneHistory(now)
 		await this.#expireQueued(now)
