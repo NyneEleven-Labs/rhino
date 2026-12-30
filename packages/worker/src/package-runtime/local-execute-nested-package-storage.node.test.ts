@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { dirname } from 'node:path'
+import { dirname, parse } from 'node:path'
 import { ownerIdFromStored } from '@kody-internal/shared/owner-person-ids.ts'
 import { build, type Plugin } from 'esbuild'
 import { expect, test, vi } from 'vitest'
@@ -204,7 +204,7 @@ async function bundleVirtualFiles(input: {
 		format: 'esm',
 		platform: 'neutral',
 		write: false,
-		absWorkingDir: '/',
+		absWorkingDir: parse(process.cwd()).root,
 		outfile: 'bundle.js',
 		plugins: [
 			...(input.__dangerouslyUseEsBuildPluginsDoNotUseOrYouWillBeFired ?? []),

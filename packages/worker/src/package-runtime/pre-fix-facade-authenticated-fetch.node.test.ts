@@ -166,7 +166,7 @@ async function bundlePreFix(files: Record<string, string>) {
 		format: 'esm',
 		platform: 'neutral',
 		write: false,
-		absWorkingDir: '/',
+		absWorkingDir: path.parse(process.cwd()).root,
 		outfile: 'bundle.js',
 		plugins: [
 			createKodyRuntimeExternalsPlugin() as unknown as Plugin,
