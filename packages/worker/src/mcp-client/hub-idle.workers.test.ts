@@ -105,7 +105,7 @@ test('empty hub does not arm an idle alarm, while a hub with servers arms and co
 
 	// A follow-up operational RPC within the window coalesces without rewriting
 	// the alarm.
-	vi.setSystemTime(t0 + 30_000)
+	vi.setSystemTime(t0 + 10_000)
 	const peeked = await activeStub.peekServers()
 	expect(peeked.servers[0]).toMatchObject({
 		serverId,
@@ -130,7 +130,7 @@ test('alarm before idle window reschedules, alarm after idle window disconnects 
 	expect(await readAlarm(stub)).toBe(t0 + mcpClientHubIdleDisconnectMs)
 
 	// Record newer operational activity, then fire the original alarm early.
-	const tActivity = t0 + 45_000
+	const tActivity = t0 + 15_000
 	vi.setSystemTime(tActivity)
 	await stub.peekServers()
 
@@ -139,13 +139,17 @@ test('alarm before idle window reschedules, alarm after idle window disconnects 
 	await fireAlarmNow(stub)
 
 	// Must reschedule to lastActivityAt + idleTimeoutMs and keep the hub warm.
-	expect(await readAlarm(stub)).toBe(tActivity + mcpClientHubIdleDisconnectMs)
+	const rescheduledAlarmAt = tActivity + mcpClientHubIdleDisconnectMs
+	expect(await readAlarm(stub)).toBe(rescheduledAlarmAt)
+	// Warm readSnapshot() must not extend or rewrite the pending idle alarm.
+	vi.setSystemTime(tEarlyAlarm + 5_000)
 	const warmRead = await stub.readSnapshot()
 	expect(warmRead.servers[0]).toMatchObject({
 		serverId,
 		state: 'authenticating',
 		authorizationPending: true,
 	})
+	expect(await readAlarm(stub)).toBe(rescheduledAlarmAt)
 
 	// Advance past the idle window and fire the alarm.
 	const tIdle = tActivity + mcpClientHubIdleDisconnectMs
@@ -219,6 +223,8 @@ test('alarm on a cold DO is a no-op that never restores connections or arms an a
 	// No alarm scheduled and no read snapshot written (hub stayed cold).
 	expect(await readAlarm(stub)).toBeNull()
 	expect(await stub.readSnapshot()).toEqual({ servers: [] })
+	expect(await readAlarm(stub)).toBeNull()
+	await stub.saveReadSnapshot()
 	expect(await readAlarm(stub)).toBeNull()
 })
 

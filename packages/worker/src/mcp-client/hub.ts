@@ -480,11 +480,11 @@ class McpClientHubBase extends DurableObject<Env> {
 	}
 
 	private async syncIdleDisconnectAlarm(): Promise<void> {
+		if (!this.operationallyRestored && !this.restored) return
 		if (!this.hasRegisteredServers()) {
 			await this.clearIdleDisconnectAlarm()
 			return
 		}
-		if (!this.operationallyRestored && !this.restored) return
 		const nextAt = nextMcpHubIdleAlarmAt({
 			now: Date.now(),
 			idleTimeoutMs: mcpClientHubIdleDisconnectMs,

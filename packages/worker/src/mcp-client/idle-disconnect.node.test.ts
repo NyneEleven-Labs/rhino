@@ -8,8 +8,8 @@ import {
 describe('evaluateMcpHubIdleAlarm', () => {
 	const baseTime = 1_700_000_000_000
 
-	test('default idle window is 2 minutes', () => {
-		expect(mcpClientHubIdleDisconnectMs).toBe(2 * 60_000)
+	test('default idle window is 30 seconds', () => {
+		expect(mcpClientHubIdleDisconnectMs).toBe(30_000)
 	})
 
 	test('returns noop when no servers are registered', () => {
@@ -71,7 +71,7 @@ describe('evaluateMcpHubIdleAlarm', () => {
 	})
 
 	test('reschedules to lastActivityAt + idleTimeoutMs when activity is recent', () => {
-		const lastActivityAt = baseTime + 45_000
+		const lastActivityAt = baseTime + 15_000
 		const now = baseTime + mcpClientHubIdleDisconnectMs
 		expect(
 			evaluateMcpHubIdleAlarm({
@@ -155,7 +155,7 @@ describe('nextMcpHubIdleAlarmAt', () => {
 			nextMcpHubIdleAlarmAt({
 				now,
 				idleTimeoutMs: mcpClientHubIdleDisconnectMs,
-				scheduledAlarmAt: now + 30_000,
+				scheduledAlarmAt: now + 10_000,
 			}),
 		).toBeNull()
 
