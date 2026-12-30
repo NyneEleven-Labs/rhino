@@ -33,9 +33,10 @@ const SYNC_TITLE_RE = /sync.?upstream.?kody|^merge\(kody-hq\/kody\):/i
 export function extractSyncPoint(markdown) {
 	const text = String(markdown || '').replace(/\r\n/g, '\n')
 	const headingMatch = text.match(/^##\s+Upstream sync point\s*$/im)
-	const scoped = headingMatch && headingMatch.index !== undefined
-		? text.slice(headingMatch.index)
-		: text
+	const scoped =
+		headingMatch && headingMatch.index !== undefined
+			? text.slice(headingMatch.index)
+			: text
 
 	const patterns = [
 		/Last synced[^\n`]*`([0-9a-f]{40})`/i,
@@ -59,9 +60,10 @@ export function parseDivergencePaths(markdown) {
 
 	const afterHeading = text.slice(heading.index + heading[0].length)
 	const nextSection = afterHeading.match(/\n##\s+/)
-	const sectionBody = nextSection && nextSection.index !== undefined
-		? afterHeading.slice(0, nextSection.index)
-		: afterHeading
+	const sectionBody =
+		nextSection && nextSection.index !== undefined
+			? afterHeading.slice(0, nextSection.index)
+			: afterHeading
 
 	const paths = new Set()
 	for (const line of sectionBody.split('\n')) {
@@ -95,7 +97,9 @@ export function rewriteSyncPointParagraph(
 	const text = String(markdown || '').replace(/\r\n/g, '\n')
 	const headingMatch = text.match(/^##\s+Upstream sync point\s*$/im)
 	if (!headingMatch || headingMatch.index === undefined) {
-		throw new Error('Could not find "## Upstream sync point" heading in docs/contributing/rhino.md')
+		throw new Error(
+			'Could not find "## Upstream sync point" heading in docs/contributing/rhino.md',
+		)
 	}
 
 	const headingEnd = headingMatch.index + headingMatch[0].length
@@ -107,7 +111,9 @@ export function rewriteSyncPointParagraph(
 		paraStartIdx += 1
 	}
 	if (paraStartIdx >= lines.length || /^##\s+/.test(lines[paraStartIdx])) {
-		throw new Error('Could not find sync point paragraph under "## Upstream sync point"')
+		throw new Error(
+			'Could not find sync point paragraph under "## Upstream sync point"',
+		)
 	}
 
 	let paraEndIdx = paraStartIdx
@@ -143,7 +149,9 @@ export function rewriteSyncPointParagraph(
 
 /** Compute deterministic risk signals for PR and conflict-issue bodies. */
 export function computeRiskSignals(changedFiles, divergencePaths) {
-	const uniqueSorted = [...new Set(changedFiles.map((f) => String(f).replace(/\\/g, '/')))].sort()
+	const uniqueSorted = [
+		...new Set(changedFiles.map((f) => String(f).replace(/\\/g, '/'))),
+	].sort()
 	const divergenceMatches = []
 	const infraWorkflowEnvPaths = []
 	let packageLockChanged = false
@@ -221,7 +229,9 @@ export function buildSyncPrBody({
 		`- Upstream range: [\`${oldBase9}...${upstreamHead9}\`](${compareUrl})`,
 		`- Upstream commits: **${commitCount}**`,
 		`- Upstream files changed: **${changedFileCount}**`,
-		...(reusedBranch ? ['- Reused existing remote sync branch from an earlier run.'] : []),
+		...(reusedBranch
+			? ['- Reused existing remote sync branch from an earlier run.']
+			: []),
 		'',
 		'## Risk signals (computed)',
 		`- Divergence-list files touched upstream: **${riskSignals.divergenceMatches.length}**`,
@@ -252,7 +262,9 @@ export function buildConflictIssueBody({
 
 	const conflictLines = shownConflicts.map((p) => `- \`${p}\``)
 	if (remaining > 0) {
-		conflictLines.push(`- _... and ${remaining} more conflicted files (total: ${conflicts.length})_`)
+		conflictLines.push(
+			`- _... and ${remaining} more conflicted files (total: ${conflicts.length})_`,
+		)
 	}
 
 	return [
@@ -318,7 +330,12 @@ function defaultSleep(ms) {
 	return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function makeGitHubClient({ repo, token, apiUrl = 'https://api.github.com', fetchFn = fetch }) {
+function makeGitHubClient({
+	repo,
+	token,
+	apiUrl = 'https://api.github.com',
+	fetchFn = fetch,
+}) {
 	const base = apiUrl.replace(/\/+$/, '')
 
 	async function request(method, apiPath, body) {
@@ -350,7 +367,9 @@ function makeGitHubClient({ repo, token, apiUrl = 'https://api.github.com', fetc
 	async function requireOk(method, apiPath, body) {
 		const res = await request(method, apiPath, body)
 		if (!res.ok) {
-			throw new Error(`GitHub ${method} ${apiPath} -> ${res.status}: ${res.rawText.slice(0, 300)}`)
+			throw new Error(
+				`GitHub ${method} ${apiPath} -> ${res.status}: ${res.rawText.slice(0, 300)}`,
+			)
 		}
 		return res.data
 	}
@@ -359,7 +378,10 @@ function makeGitHubClient({ repo, token, apiUrl = 'https://api.github.com', fetc
 		const items = []
 		for (let page = 1; page <= 20; page += 1) {
 			const sep = apiPath.includes('?') ? '&' : '?'
-			const batch = await requireOk('GET', `${apiPath}${sep}per_page=100&page=${page}`)
+			const batch = await requireOk(
+				'GET',
+				`${apiPath}${sep}per_page=100&page=${page}`,
+			)
 			if (!Array.isArray(batch)) break
 			items.push(...batch)
 			if (batch.length < 100) break
@@ -368,10 +390,15 @@ function makeGitHubClient({ repo, token, apiUrl = 'https://api.github.com', fetc
 	}
 
 	async function labelExists(label) {
-		const res = await request('GET', `/repos/${repo}/labels/${encodeURIComponent(label)}`)
+		const res = await request(
+			'GET',
+			`/repos/${repo}/labels/${encodeURIComponent(label)}`,
+		)
 		if (res.status === 200) return true
 		if (res.status === 404) return false
-		throw new Error(`GitHub GET label ${label} -> ${res.status}: ${res.rawText.slice(0, 200)}`)
+		throw new Error(
+			`GitHub GET label ${label} -> ${res.status}: ${res.rawText.slice(0, 200)}`,
+		)
 	}
 
 	return { request, requireOk, paginate, labelExists }
@@ -379,11 +406,17 @@ function makeGitHubClient({ repo, token, apiUrl = 'https://api.github.com', fetc
 
 export async function postDiscordNotice(webhookUrl, content, fetchFn = fetch) {
 	const url = String(webhookUrl || '').trim()
-	if (!url.startsWith('https://')) {
+	let parsed
+	try {
+		parsed = new URL(url)
+	} catch {
+		return { posted: false, reason: 'missing_or_invalid_webhook' }
+	}
+	if (parsed.protocol !== 'https:') {
 		return { posted: false, reason: 'missing_or_invalid_webhook' }
 	}
 	try {
-		const res = await fetchFn(url, {
+		const res = await fetchFn(parsed.href, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({
@@ -398,18 +431,28 @@ export async function postDiscordNotice(webhookUrl, content, fetchFn = fetch) {
 		console.warn(`Discord webhook returned HTTP ${res.status}`)
 		return { posted: false, status: res.status, reason: 'http_error' }
 	} catch (err) {
-		console.warn(`Discord webhook error: ${err instanceof Error ? err.message : String(err)}`)
+		console.warn(
+			`Discord webhook error: ${err instanceof Error ? err.message : String(err)}`,
+		)
 		return { posted: false, reason: 'network_error' }
 	}
 }
 
-function buildRunUrl({ serverUrl = 'https://github.com', repo = DEFAULT_REPO, runId = '' }) {
+function buildRunUrl({
+	serverUrl = 'https://github.com',
+	repo = DEFAULT_REPO,
+	runId = '',
+}) {
 	if (!runId) return ''
 	return `${String(serverUrl).replace(/\/+$/, '')}/${repo}/actions/runs/${runId}`
 }
 
 function restoreCleanMain(gitTry, cwd, initialBranch, baseSha, tempBranch) {
-	if (initialBranch && initialBranch !== 'HEAD' && initialBranch !== tempBranch) {
+	if (
+		initialBranch &&
+		initialBranch !== 'HEAD' &&
+		initialBranch !== tempBranch
+	) {
 		gitTry(cwd, ['checkout', '-f', initialBranch])
 	} else {
 		gitTry(cwd, ['checkout', '--detach', baseSha])
@@ -435,11 +478,24 @@ function readCommitMeta(gitTry, cwd, sha) {
 }
 
 function computeUpstreamDiffStats(gitTry, cwd, rangeStart, rangeEnd) {
-	const countRes = gitTry(cwd, ['rev-list', '--count', `${rangeStart}..${rangeEnd}`])
-	const commitCount = countRes.ok ? Number.parseInt(countRes.stdout.trim(), 10) || 0 : 0
-	const filesRes = gitTry(cwd, ['diff', '--name-only', `${rangeStart}..${rangeEnd}`])
+	const countRes = gitTry(cwd, [
+		'rev-list',
+		'--count',
+		`${rangeStart}..${rangeEnd}`,
+	])
+	const commitCount = countRes.ok
+		? Number.parseInt(countRes.stdout.trim(), 10) || 0
+		: 0
+	const filesRes = gitTry(cwd, [
+		'diff',
+		'--name-only',
+		`${rangeStart}..${rangeEnd}`,
+	])
 	const changedFiles = filesRes.ok
-		? filesRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+		? filesRes.stdout
+				.split(/\r?\n/)
+				.map((s) => s.trim())
+				.filter(Boolean)
 		: []
 	return { commitCount, changedFiles }
 }
@@ -455,13 +511,17 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 	const dryRun = opts.dryRun !== false
 	const requestId = String(opts.requestId || '').trim()
 	const discordWebhookUrl = opts.discordWebhookUrl || ''
-	const runUrl = opts.runUrl || buildRunUrl({
-		serverUrl: opts.serverUrl,
-		repo,
-		runId: opts.runId,
-	})
-	const pollTimeoutMs = opts.mergeablePollTimeoutMs ?? DEFAULT_MERGEABLE_POLL_TIMEOUT_MS
-	const pollIntervalMs = opts.mergeablePollIntervalMs ?? DEFAULT_MERGEABLE_POLL_INTERVAL_MS
+	const runUrl =
+		opts.runUrl ||
+		buildRunUrl({
+			serverUrl: opts.serverUrl,
+			repo,
+			runId: opts.runId,
+		})
+	const pollTimeoutMs =
+		opts.mergeablePollTimeoutMs ?? DEFAULT_MERGEABLE_POLL_TIMEOUT_MS
+	const pollIntervalMs =
+		opts.mergeablePollIntervalMs ?? DEFAULT_MERGEABLE_POLL_INTERVAL_MS
 	const sleep = opts.sleep || defaultSleep
 	const githubFetch = opts.githubFetch || fetch
 	const discordFetch = opts.discordFetch || fetch
@@ -494,7 +554,9 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 	const baseSha = gitExec(['rev-parse', 'origin/main']).trim()
 	const branchName = `${SYNC_BRANCH_PREFIX}${up9}`
 	const initialBranchRes = gitTry(['rev-parse', '--abbrev-ref', 'HEAD'])
-	const initialBranch = initialBranchRes.ok ? initialBranchRes.stdout.trim() : ''
+	const initialBranch = initialBranchRes.ok
+		? initialBranchRes.stdout.trim()
+		: ''
 
 	// Step 2: Up-to-date check.
 	if (isCommitAncestor((_, args) => gitTry(args), cwd, upSha, baseSha)) {
@@ -522,7 +584,9 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 				`⚠️ **Upstream sync aborted** (${repo}): ${msg}`,
 				...(runUrl ? [`Run: ${runUrl}`] : []),
 			].join('\n')
-			notifiedFailure = (await postDiscordNotice(discordWebhookUrl, notice, discordFetch)).posted
+			notifiedFailure = (
+				await postDiscordNotice(discordWebhookUrl, notice, discordFetch)
+			).posted
 		}
 		return {
 			outcome: 'sync_sha_missing',
@@ -545,7 +609,9 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 				msg,
 				...(runUrl ? [`Run: ${runUrl}`] : []),
 			].join('\n')
-			notifiedFailure = (await postDiscordNotice(discordWebhookUrl, notice, discordFetch)).posted
+			notifiedFailure = (
+				await postDiscordNotice(discordWebhookUrl, notice, discordFetch)
+			).posted
 		}
 		return {
 			outcome: 'squash_detected',
@@ -592,7 +658,12 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 	}
 
 	const divergencePaths = parseDivergencePaths(rhinoMdText)
-	const rangeStart = isCommitAncestor((_, args) => gitTry(args), cwd, syncSha, upSha)
+	const rangeStart = isCommitAncestor(
+		(_, args) => gitTry(args),
+		cwd,
+		syncSha,
+		upSha,
+	)
 		? syncSha
 		: gitExec(['merge-base', baseSha, upSha]).trim()
 	const { commitCount, changedFiles } = computeUpstreamDiffStats(
@@ -659,7 +730,11 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 			riskSignals,
 			mergeable,
 		})
-		const discordRes = await postDiscordNotice(discordWebhookUrl, notice, discordFetch)
+		const discordRes = await postDiscordNotice(
+			discordWebhookUrl,
+			notice,
+			discordFetch,
+		)
 		return {
 			outcome: 'pr_opened',
 			reusedBranch: true,
@@ -709,7 +784,13 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 		})
 
 		if (dryRun) {
-			restoreCleanMain((_, args) => gitTry(args), cwd, initialBranch, baseSha, branchName)
+			restoreCleanMain(
+				(_, args) => gitTry(args),
+				cwd,
+				initialBranch,
+				baseSha,
+				branchName,
+			)
 			return {
 				outcome: 'dry_run_clean',
 				reason: `Dry-run: clean merge preview (${commitCount} commits, ${changedFiles.length} files); zero writes.`,
@@ -733,7 +814,11 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 		gitExec(['add', RHINO_MD_PATH])
 		const diffCached = gitTry(['diff', '--cached', '--quiet'])
 		if (!diffCached.ok) {
-			gitExec(['commit', '-m', `docs(rhino): record upstream sync point at ${up9}`])
+			gitExec([
+				'commit',
+				'-m',
+				`docs(rhino): record upstream sync point at ${up9}`,
+			])
 		}
 		gitExec(['push', 'origin', branchName])
 
@@ -771,7 +856,11 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 			riskSignals,
 			mergeable,
 		})
-		const discordRes = await postDiscordNotice(discordWebhookUrl, notice, discordFetch)
+		const discordRes = await postDiscordNotice(
+			discordWebhookUrl,
+			notice,
+			discordFetch,
+		)
 
 		return {
 			outcome: 'pr_opened',
@@ -797,10 +886,23 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 	// Conflicts path: collect conflicted files, abort merge, push nothing, file held conflict issue.
 	const conflictsRes = gitTry(['diff', '--name-only', '--diff-filter=U'])
 	const conflicts = conflictsRes.ok
-		? [...new Set(conflictsRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean))].sort()
+		? [
+				...new Set(
+					conflictsRes.stdout
+						.split(/\r?\n/)
+						.map((s) => s.trim())
+						.filter(Boolean),
+				),
+			].sort()
 		: []
 	gitTry(['merge', '--abort'])
-	restoreCleanMain((_, args) => gitTry(args), cwd, initialBranch, baseSha, branchName)
+	restoreCleanMain(
+		(_, args) => gitTry(args),
+		cwd,
+		initialBranch,
+		baseSha,
+		branchName,
+	)
 
 	if (dryRun) {
 		return {
@@ -823,7 +925,12 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 	}
 
 	const hasBigPlan = await gh.labelExists('big-plan')
-	const labels = ['t3', 'spec-ready', 'hold', ...(hasBigPlan ? ['big-plan'] : [])]
+	const labels = [
+		't3',
+		'spec-ready',
+		'hold',
+		...(hasBigPlan ? ['big-plan'] : []),
+	]
 	const issueBody = buildConflictIssueBody({
 		oldBase: syncSha,
 		upstreamHead: upSha,
@@ -841,7 +948,11 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 		`🔀 **Upstream sync conflicts** (${repo}): ${conflicts.length} conflicted file(s) at \`${up9}\` — filed #${issue.number} (held)`,
 		issue.html_url,
 	].join('\n')
-	const discordRes = await postDiscordNotice(discordWebhookUrl, conflictNotice, discordFetch)
+	const discordRes = await postDiscordNotice(
+		discordWebhookUrl,
+		conflictNotice,
+		discordFetch,
+	)
 
 	return {
 		outcome: 'conflicts_issue_opened',
@@ -865,7 +976,14 @@ export async function runUpstreamSyncWorkflow(opts = {}) {
 	}
 }
 
-async function pollMergeability({ gh, repo, prNumber, timeoutMs, intervalMs, sleep }) {
+async function pollMergeability({
+	gh,
+	repo,
+	prNumber,
+	timeoutMs,
+	intervalMs,
+	sleep,
+}) {
 	const deadline = Date.now() + Math.max(0, timeoutMs)
 	let latest = await gh.requireOk('GET', `/repos/${repo}/pulls/${prNumber}`)
 	while (latest?.mergeable === null && Date.now() < deadline) {
@@ -876,7 +994,9 @@ async function pollMergeability({ gh, repo, prNumber, timeoutMs, intervalMs, sle
 		await gh.requireOk('POST', `/repos/${repo}/issues/${prNumber}/comments`, {
 			body: 'Heads up: `main` moved while opening this PR (`mergeable: false`). Please resolve conflicts manually and merge with a **merge commit** (never squash).',
 		})
-		const labelNames = (latest.labels || []).map((l) => (typeof l === 'string' ? l : l.name))
+		const labelNames = (latest.labels || []).map((l) =>
+			typeof l === 'string' ? l : l.name,
+		)
 		if (!labelNames.includes('needs-cameron')) {
 			await gh.requireOk('POST', `/repos/${repo}/issues/${prNumber}/labels`, {
 				labels: ['needs-cameron'],
@@ -886,8 +1006,15 @@ async function pollMergeability({ gh, repo, prNumber, timeoutMs, intervalMs, sle
 	return latest?.mergeable ?? null
 }
 
-function buildPrDiscordMessage({ repo, pr, commitCount, riskSignals, mergeable }) {
-	const suffix = mergeable === false ? ' ⚠️ `mergeable: false` (main moved)' : ''
+function buildPrDiscordMessage({
+	repo,
+	pr,
+	commitCount,
+	riskSignals,
+	mergeable,
+}) {
+	const suffix =
+		mergeable === false ? ' ⚠️ `mergeable: false` (main moved)' : ''
 	return [
 		`🔄 **Upstream sync PR ready** (${repo}): #${pr.number} — ${commitCount} commits (${riskSignals.divergenceMatches.length} divergence matches, ${riskSignals.infraWorkflowEnvPaths.length} workflow/env/wrangler paths)${suffix}`,
 		pr.html_url,
@@ -908,8 +1035,12 @@ function writeSummary(result) {
 		`- Outcome: \`${result.outcome}\``,
 		...(result.reason ? [`- Reason: ${result.reason}`] : []),
 		...(result.syncPoint ? [`- Sync point: \`${result.syncPoint}\``] : []),
-		...(result.upstreamHead ? [`- Upstream HEAD: \`${result.upstreamHead}\``] : []),
-		...(typeof result.commitCount === 'number' ? [`- Commits: **${result.commitCount}**`] : []),
+		...(result.upstreamHead
+			? [`- Upstream HEAD: \`${result.upstreamHead}\``]
+			: []),
+		...(typeof result.commitCount === 'number'
+			? [`- Commits: **${result.commitCount}**`]
+			: []),
 		...(typeof result.changedFileCount === 'number'
 			? [`- Changed files: **${result.changedFileCount}**`]
 			: []),
@@ -924,7 +1055,10 @@ function writeSummary(result) {
 
 async function cliMain(argv) {
 	const repo = process.env.GITHUB_REPOSITORY || DEFAULT_REPO
-	const dryRun = String(process.env.DRY_RUN ?? 'true').trim().toLowerCase() !== 'false'
+	const dryRun =
+		String(process.env.DRY_RUN ?? 'true')
+			.trim()
+			.toLowerCase() !== 'false'
 	const discordWebhookUrl = process.env.DISCORD_WEBHOOK_PR_READY || ''
 	const runUrl = buildRunUrl({
 		serverUrl: process.env.GITHUB_SERVER_URL || 'https://github.com',
@@ -960,7 +1094,10 @@ async function cliMain(argv) {
 	writeSummary(result)
 	console.log(JSON.stringify(result, null, 2))
 
-	if (result.outcome === 'squash_detected' || result.outcome === 'sync_sha_missing') {
+	if (
+		result.outcome === 'squash_detected' ||
+		result.outcome === 'sync_sha_missing'
+	) {
 		process.exitCode = 1
 	}
 }

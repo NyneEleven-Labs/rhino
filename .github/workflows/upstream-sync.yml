@@ -1,6 +1,8 @@
 name: Upstream Sync (kody-hq/kody)
 
-run-name: Upstream Sync (dry_run=${{ inputs.dry_run }}, request_id=${{ inputs.request_id || 'manual' }})
+run-name:
+  Upstream Sync (dry_run=${{ inputs.dry_run }}, request_id=${{ inputs.request_id
+  || 'manual' }})
 
 on:
   workflow_dispatch:
@@ -14,7 +16,7 @@ on:
         description: Optional caller correlation id
         type: string
         required: false
-        default: ""
+        default: ''
 
 concurrency:
   group: upstream-sync
@@ -46,10 +48,10 @@ jobs:
           token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
           persist-credentials: true
 
-      - name: Set up Node 22
+      - name: Set up Node 26
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: 26
 
       - name: Run deterministic upstream sync
         id: sync

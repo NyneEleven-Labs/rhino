@@ -68,7 +68,13 @@ function git(cwd, ...args) {
 	}).trim()
 }
 
-function commitFile(repoDir, relPath, content, message, dateIso = '2026-12-01T12:00:00Z') {
+function commitFile(
+	repoDir,
+	relPath,
+	content,
+	message,
+	dateIso = '2026-12-01T12:00:00Z',
+) {
 	const full = path.join(repoDir, relPath)
 	fs.mkdirSync(path.dirname(full), { recursive: true })
 	fs.writeFileSync(full, content, 'utf8')
@@ -85,7 +91,10 @@ function commitFile(repoDir, relPath, content, message, dateIso = '2026-12-01T12
 	return git(repoDir, 'rev-parse', 'HEAD')
 }
 
-function setupFixtureRepos({ divergenceFileContent = 'fork customized\n', includeRhinoMd = true } = {}) {
+function setupFixtureRepos({
+	divergenceFileContent = 'fork customized\n',
+	includeRhinoMd = true,
+} = {}) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rhino-upstream-sync-'))
 	const upstreamBare = path.join(root, 'upstream.git')
 	const originBare = path.join(root, 'origin.git')
@@ -99,7 +108,13 @@ function setupFixtureRepos({ divergenceFileContent = 'fork customized\n', includ
 	git(root, 'clone', upstreamBare, upstreamSeed)
 	git(upstreamSeed, 'config', 'user.name', 'kody-bot')
 	git(upstreamSeed, 'config', 'user.email', 'kody@example.com')
-	commitFile(upstreamSeed, 'README.md', 'Kody base\n', 'base commit', '2026-11-15T12:00:00Z')
+	commitFile(
+		upstreamSeed,
+		'README.md',
+		'Kody base\n',
+		'base commit',
+		'2026-11-15T12:00:00Z',
+	)
 	commitFile(
 		upstreamSeed,
 		'packages/worker/src/mcp-auth-cache.node.test.ts',
@@ -163,31 +178,44 @@ function makeFakeGitHub({
 	const githubFetch = async (urlStr, init = {}) => {
 		const url = new URL(urlStr)
 		const method = (init.method || 'GET').toUpperCase()
-		const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined
+		const body =
+			typeof init.body === 'string' ? JSON.parse(init.body) : undefined
 		requests.push({ method, path: url.pathname + url.search, body })
 
 		if (method === 'GET' && url.pathname.endsWith('/pulls')) {
-			return new Response(JSON.stringify(pulls.filter((p) => (p.state || 'open') === 'open')), {
-				status: 200,
-			})
+			return new Response(
+				JSON.stringify(pulls.filter((p) => (p.state || 'open') === 'open')),
+				{
+					status: 200,
+				},
+			)
 		}
 		if (method === 'GET' && /\/pulls\/\d+$/.test(url.pathname)) {
 			const num = Number(url.pathname.split('/').pop())
 			const found = pulls.find((p) => p.number === num)
-			const mergeable = mergeableSequence[Math.min(pollIdx, mergeableSequence.length - 1)]
+			const mergeable =
+				mergeableSequence[Math.min(pollIdx, mergeableSequence.length - 1)]
 			pollIdx += 1
-			return new Response(JSON.stringify({ ...(found || { number: num }), mergeable }), {
-				status: 200,
-			})
+			return new Response(
+				JSON.stringify({ ...(found || { number: num }), mergeable }),
+				{
+					status: 200,
+				},
+			)
 		}
 		if (method === 'GET' && url.pathname.endsWith('/issues')) {
-			return new Response(JSON.stringify(issues.filter((i) => (i.state || 'open') === 'open')), {
-				status: 200,
-			})
+			return new Response(
+				JSON.stringify(issues.filter((i) => (i.state || 'open') === 'open')),
+				{
+					status: 200,
+				},
+			)
 		}
 		if (method === 'GET' && url.pathname.endsWith('/labels/big-plan')) {
 			return new Response(
-				JSON.stringify(bigPlanExists ? { name: 'big-plan' } : { message: 'Not Found' }),
+				JSON.stringify(
+					bigPlanExists ? { name: 'big-plan' } : { message: 'Not Found' },
+				),
 				{ status: bigPlanExists ? 200 : 404 },
 			)
 		}
@@ -229,24 +257,41 @@ function makeFakeGitHub({
 					if (!pr.labels.some((l) => l.name === name)) pr.labels.push({ name })
 				}
 			}
-			return new Response(JSON.stringify(body.labels.map((name) => ({ name }))), { status: 200 })
+			return new Response(
+				JSON.stringify(body.labels.map((name) => ({ name }))),
+				{ status: 200 },
+			)
 		}
 		if (method === 'POST' && /\/issues\/\d+\/comments$/.test(url.pathname)) {
 			const num = Number(url.pathname.split('/').slice(-2, -1)[0])
 			prComments.push({ number: num, body: body.body })
-			return new Response(JSON.stringify({ id: prComments.length, body: body.body }), {
-				status: 201,
-			})
+			return new Response(
+				JSON.stringify({ id: prComments.length, body: body.body }),
+				{
+					status: 201,
+				},
+			)
 		}
 
-		return new Response(JSON.stringify({ message: `Unhandled ${method} ${url.pathname}` }), {
-			status: 404,
-		})
+		return new Response(
+			JSON.stringify({ message: `Unhandled ${method} ${url.pathname}` }),
+			{
+				status: 404,
+			},
+		)
 	}
 
 	const writeRequests = () => requests.filter((r) => r.method !== 'GET')
 
-	return { githubFetch, requests, writeRequests, pulls, issues, prComments, addedLabels }
+	return {
+		githubFetch,
+		requests,
+		writeRequests,
+		pulls,
+		issues,
+		prComments,
+		addedLabels,
+	}
 }
 
 function makeFakeDiscord() {
@@ -267,7 +312,11 @@ test('pure helpers: extractSyncPoint, parseDivergencePaths, rewriteSyncPointPara
 		'docs/contributing/rhino.md',
 		'packages/worker/src/mcp-auth-cache.node.test.ts',
 	])
-	assert.equal(paths.has('needs-cameron'), false, 'must ignore unrelated tables after Divergence list')
+	assert.equal(
+		paths.has('needs-cameron'),
+		false,
+		'must ignore unrelated tables after Divergence list',
+	)
 
 	const newSha = 'a'.repeat(40)
 	const updated = rewriteSyncPointParagraph(REAL_RHINO_MD_SNIPPET, {
@@ -280,8 +329,12 @@ test('pure helpers: extractSyncPoint, parseDivergencePaths, rewriteSyncPointPara
 	})
 	assert.equal(extractSyncPoint(updated), newSha)
 	assert.ok(updated.includes(`\`${SHA_SYNC}\` (2026-12-01`))
-	assert.ok(updated.includes("Upstream now keeps the soft-deleted org fixture"))
-	assert.ok(updated.includes('| `.github/workflows/automerge.yml` | Automerge config. |'))
+	assert.ok(updated.includes('Upstream now keeps the soft-deleted org fixture'))
+	assert.ok(
+		updated.includes(
+			'| `.github/workflows/automerge.yml` | Automerge config. |',
+		),
+	)
 
 	const risks = computeRiskSignals(
 		[
@@ -331,9 +384,27 @@ test('up-to-date noop performs zero pushes, zero API writes, and zero Discord po
 test('clean merge (live): creates --no-ff merge commit + single rhino.md commit, opens non-draft PR, polls mergeable, and posts Discord', async () => {
 	const fx = setupFixtureRepos()
 	try {
-		commitFile(fx.upstreamSeed, 'src/feature.ts', 'export const v = 1\n', 'feat: add feature', '2026-12-10T12:00:00Z')
-		commitFile(fx.upstreamSeed, '.github/workflows/ci.yml', 'name: ci\n', 'ci: update workflow', '2026-12-11T12:00:00Z')
-		const upHead = commitFile(fx.upstreamSeed, 'package-lock.json', '{"lockfileVersion":3}\n', 'chore: lockfile', '2026-12-12T12:00:00Z')
+		commitFile(
+			fx.upstreamSeed,
+			'src/feature.ts',
+			'export const v = 1\n',
+			'feat: add feature',
+			'2026-12-10T12:00:00Z',
+		)
+		commitFile(
+			fx.upstreamSeed,
+			'.github/workflows/ci.yml',
+			'name: ci\n',
+			'ci: update workflow',
+			'2026-12-11T12:00:00Z',
+		)
+		const upHead = commitFile(
+			fx.upstreamSeed,
+			'package-lock.json',
+			'{"lockfileVersion":3}\n',
+			'chore: lockfile',
+			'2026-12-12T12:00:00Z',
+		)
 		git(fx.upstreamSeed, 'push', 'origin', 'main')
 
 		const gh = makeFakeGitHub({ mergeableSequence: [null, true] })
@@ -364,20 +435,40 @@ test('clean merge (live): creates --no-ff merge commit + single rhino.md commit,
 		// Verify remote branch has rhino.md commit -> 2-parent merge commit
 		const remoteHeads = git(fx.originBare, 'show-ref', '--heads')
 		assert.ok(remoteHeads.includes(`refs/heads/${branchName}`))
-		const logLines = git(fx.originBare, 'log', '--format=%P|%s', '-n', '2', `refs/heads/${branchName}`).split('\n')
-		assert.match(logLines[0], /^[^ ]+\|docs\(rhino\): record upstream sync point/)
+		const logLines = git(
+			fx.originBare,
+			'log',
+			'--format=%P|%s',
+			'-n',
+			'2',
+			`refs/heads/${branchName}`,
+		).split('\n')
+		assert.match(
+			logLines[0],
+			/^[^ ]+\|docs\(rhino\): record upstream sync point/,
+		)
 		const mergeParents = logLines[1].split('|')[0].split(' ')
-		assert.equal(mergeParents.length, 2, 'merge commit must have 2 parents (never squash)')
+		assert.equal(
+			mergeParents.length,
+			2,
+			'merge commit must have 2 parents (never squash)',
+		)
 
 		const pr = gh.pulls[0]
 		assert.equal(pr.draft, false)
-		assert.equal(pr.title, `merge(kody-hq/kody): sync upstream main at ${upHead.slice(0, 9)}`)
+		assert.equal(
+			pr.title,
+			`merge(kody-hq/kody): sync upstream main at ${upHead.slice(0, 9)}`,
+		)
 		assert.ok(pr.body.includes(`<!-- upstream-sync: sha=${upHead} -->`))
 		assert.ok(pr.body.includes(`compare/${fx.syncSha}...${upHead}`))
 		assert.ok(pr.body.includes('.github/workflows/ci.yml'))
 		assert.ok(pr.body.includes('`package-lock.json` changed: **yes**'))
 		assert.ok(pr.body.includes('Merge with a merge commit, never squash'))
-		assert.deepEqual(gh.addedLabels[0].labels, ['needs-cameron', 'no-automerge'])
+		assert.deepEqual(gh.addedLabels[0].labels, [
+			'needs-cameron',
+			'no-automerge',
+		])
 		assert.equal(gh.prComments.length, 0)
 		assert.equal(discord.posts.length, 1)
 		assert.match(discord.posts[0].body.content, /Upstream sync PR ready/)
@@ -390,7 +481,13 @@ test('clean merge (live): creates --no-ff merge commit + single rhino.md commit,
 test('clean merge where main moved (mergeable=false): posts one comment, ensures needs-cameron, notifies Discord, and files no conflict issue', async () => {
 	const fx = setupFixtureRepos()
 	try {
-		commitFile(fx.upstreamSeed, 'src/clean.ts', 'export const ok = true\n', 'feat: clean change', '2026-12-10T12:00:00Z')
+		commitFile(
+			fx.upstreamSeed,
+			'src/clean.ts',
+			'export const ok = true\n',
+			'feat: clean change',
+			'2026-12-10T12:00:00Z',
+		)
 		git(fx.upstreamSeed, 'push', 'origin', 'main')
 
 		const gh = makeFakeGitHub({ mergeableSequence: [null, false] })
@@ -428,9 +525,17 @@ test('conflict (live): aborts merge cleanly, pushes nothing, caps conflict list 
 		for (let i = 0; i < totalConflicts; i += 1) {
 			const rel = `conflicts/file-${String(i).padStart(3, '0')}.txt`
 			fs.mkdirSync(path.join(fx.rhinoWork, 'conflicts'), { recursive: true })
-			fs.writeFileSync(path.join(fx.rhinoWork, rel), `rhino version ${i}\n`, 'utf8')
+			fs.writeFileSync(
+				path.join(fx.rhinoWork, rel),
+				`rhino version ${i}\n`,
+				'utf8',
+			)
 			fs.mkdirSync(path.join(fx.upstreamSeed, 'conflicts'), { recursive: true })
-			fs.writeFileSync(path.join(fx.upstreamSeed, rel), `upstream version ${i}\n`, 'utf8')
+			fs.writeFileSync(
+				path.join(fx.upstreamSeed, rel),
+				`upstream version ${i}\n`,
+				'utf8',
+			)
 		}
 		git(fx.rhinoWork, 'add', 'conflicts')
 		git(fx.rhinoWork, 'commit', '-m', 'rhino conflicting files')
@@ -458,8 +563,16 @@ test('conflict (live): aborts merge cleanly, pushes nothing, caps conflict list 
 		assert.equal(res.outcome, 'conflicts_issue_opened')
 		assert.equal(res.pushed, false)
 		assert.equal(res.conflictCount, totalConflicts)
-		assert.equal(git(fx.originBare, 'show-ref'), beforeRefs, 'conflict path must push nothing')
-		assert.equal(git(fx.rhinoWork, 'status', '--porcelain'), '', 'working tree must be clean after abort')
+		assert.equal(
+			git(fx.originBare, 'show-ref'),
+			beforeRefs,
+			'conflict path must push nothing',
+		)
+		assert.equal(
+			git(fx.rhinoWork, 'status', '--porcelain'),
+			'',
+			'working tree must be clean after abort',
+		)
 
 		assert.equal(gh.pulls.length, 0)
 		assert.equal(gh.issues.length, 1)
@@ -474,15 +587,28 @@ test('conflict (live): aborts merge cleanly, pushes nothing, caps conflict list 
 		)
 		assert.ok(issue.body.includes(`<!-- upstream-sync: sha=${upHead} -->`))
 		assert.ok(issue.body.includes(`${totalConflicts} total`))
-		assert.ok(issue.body.includes(`conflicts/file-${String(CONFLICT_LIST_CAP - 1).padStart(3, '0')}.txt`))
+		assert.ok(
+			issue.body.includes(
+				`conflicts/file-${String(CONFLICT_LIST_CAP - 1).padStart(3, '0')}.txt`,
+			),
+		)
 		assert.equal(
-			issue.body.includes(`conflicts/file-${String(CONFLICT_LIST_CAP).padStart(3, '0')}.txt`),
+			issue.body.includes(
+				`conflicts/file-${String(CONFLICT_LIST_CAP).padStart(3, '0')}.txt`,
+			),
 			false,
 			'conflict list in issue body must be capped at 200 files',
 		)
-		assert.ok(issue.body.includes(`and 5 more conflicted files (total: ${totalConflicts})`))
+		assert.ok(
+			issue.body.includes(
+				`and 5 more conflicted files (total: ${totalConflicts})`,
+			),
+		)
 		assert.equal(discord.posts.length, 1)
-		assert.match(discord.posts[0].body.content, new RegExp(`${totalConflicts} conflicted`))
+		assert.match(
+			discord.posts[0].body.content,
+			new RegExp(`${totalConflicts} conflicted`),
+		)
 	} finally {
 		fx.cleanup()
 	}
@@ -491,14 +617,34 @@ test('conflict (live): aborts merge cleanly, pushes nothing, caps conflict list 
 test('dedupe skips on open sync PR or open sync issue marker, while closed-unmerged items do not block', async () => {
 	const fx = setupFixtureRepos()
 	try {
-		const upHead = commitFile(fx.upstreamSeed, 'src/new.ts', 'export const n = 1\n', 'feat: new commit')
+		const upHead = commitFile(
+			fx.upstreamSeed,
+			'src/new.ts',
+			'export const n = 1\n',
+			'feat: new commit',
+		)
 		git(fx.upstreamSeed, 'push', 'origin', 'main')
 
 		// 1. Open PR with sync/upstream-kody-* or cursor/sync-upstream-kody-* blocks
 		for (const pr of [
-			{ number: 61, state: 'open', title: 'Anything', head: { ref: 'cursor/sync-upstream-kody-123' } },
-			{ number: 62, state: 'open', title: 'Anything', head: { ref: 'sync/upstream-kody-456' } },
-			{ number: 63, state: 'open', title: 'Sync upstream kody main', head: { ref: 'manual-branch' } },
+			{
+				number: 61,
+				state: 'open',
+				title: 'Anything',
+				head: { ref: 'cursor/sync-upstream-kody-123' },
+			},
+			{
+				number: 62,
+				state: 'open',
+				title: 'Anything',
+				head: { ref: 'sync/upstream-kody-456' },
+			},
+			{
+				number: 63,
+				state: 'open',
+				title: 'Sync upstream kody main',
+				head: { ref: 'manual-branch' },
+			},
 		]) {
 			const gh = makeFakeGitHub({ openPulls: [pr] })
 			const discord = makeFakeDiscord()
@@ -582,17 +728,31 @@ test('dedupe skips on open sync PR or open sync issue marker, while closed-unmer
 test('branch reuse: existing remote sync/upstream-kody-<sha9> without open PR opens PR without re-merging', async () => {
 	const fx = setupFixtureRepos()
 	try {
-		const upHead = commitFile(fx.upstreamSeed, 'src/reused.ts', 'export const r = 1\n', 'feat: reused')
+		const upHead = commitFile(
+			fx.upstreamSeed,
+			'src/reused.ts',
+			'export const r = 1\n',
+			'feat: reused',
+		)
 		git(fx.upstreamSeed, 'push', 'origin', 'main')
 		const branchName = `sync/upstream-kody-${upHead.slice(0, 9)}`
 
 		// Simulate a prior run that pushed the branch before PR creation failed.
 		git(fx.rhinoWork, 'checkout', '-b', branchName)
-		commitFile(fx.rhinoWork, 'src/preexisting-on-branch.txt', 'ready\n', 'preexisting sync branch commit')
+		commitFile(
+			fx.rhinoWork,
+			'src/preexisting-on-branch.txt',
+			'ready\n',
+			'preexisting sync branch commit',
+		)
 		git(fx.rhinoWork, 'push', 'origin', branchName)
 		git(fx.rhinoWork, 'checkout', 'main')
 		git(fx.rhinoWork, 'branch', '-D', branchName)
-		const shaBefore = git(fx.originBare, 'rev-parse', `refs/heads/${branchName}`)
+		const shaBefore = git(
+			fx.originBare,
+			'rev-parse',
+			`refs/heads/${branchName}`,
+		)
 
 		const gh = makeFakeGitHub({ mergeableSequence: [true] })
 		const discord = makeFakeDiscord()
@@ -612,7 +772,10 @@ test('branch reuse: existing remote sync/upstream-kody-<sha9> without open PR op
 		assert.equal(res.outcome, 'pr_opened')
 		assert.equal(res.reusedBranch, true)
 		assert.equal(res.pushed, false)
-		assert.equal(git(fx.originBare, 'rev-parse', `refs/heads/${branchName}`), shaBefore)
+		assert.equal(
+			git(fx.originBare, 'rev-parse', `refs/heads/${branchName}`),
+			shaBefore,
+		)
 		assert.equal(gh.pulls.length, 1)
 		assert.equal(gh.pulls[0].head.ref, branchName)
 		assert.equal(discord.posts.length, 1)
@@ -626,10 +789,20 @@ test('squash detector aborts without merging or pushing when rhino.md sync SHA i
 	try {
 		const nonAncestorSha = 'deadbeef'.repeat(5)
 		const badMd = REAL_RHINO_MD_SNIPPET.replace(SHA_SYNC, nonAncestorSha)
-		commitFile(fx.rhinoWork, RHINO_MD_PATH, badMd, 'docs: simulated squashed sync sha')
+		commitFile(
+			fx.rhinoWork,
+			RHINO_MD_PATH,
+			badMd,
+			'docs: simulated squashed sync sha',
+		)
 		git(fx.rhinoWork, 'push', 'origin', 'main')
 
-		commitFile(fx.upstreamSeed, 'src/next.ts', 'export const x = 2\n', 'feat: next')
+		commitFile(
+			fx.upstreamSeed,
+			'src/next.ts',
+			'export const x = 2\n',
+			'feat: next',
+		)
 		git(fx.upstreamSeed, 'push', 'origin', 'main')
 
 		const beforeRefs = git(fx.originBare, 'show-ref')
@@ -665,7 +838,12 @@ test('dry-run makes zero writes (zero pushes, zero GitHub writes, zero Discord p
 	{
 		const fx = setupFixtureRepos()
 		try {
-			commitFile(fx.upstreamSeed, 'src/clean.ts', 'export const c = 1\n', 'feat: clean')
+			commitFile(
+				fx.upstreamSeed,
+				'src/clean.ts',
+				'export const c = 1\n',
+				'feat: clean',
+			)
 			git(fx.upstreamSeed, 'push', 'origin', 'main')
 
 			const beforeRefs = git(fx.originBare, 'show-ref')
@@ -699,7 +877,12 @@ test('dry-run makes zero writes (zero pushes, zero GitHub writes, zero Discord p
 	{
 		const fx = setupFixtureRepos({ divergenceFileContent: 'rhino-side\n' })
 		try {
-			commitFile(fx.upstreamSeed, '.github/workflows/automerge.yml', 'upstream-side\n', 'conflict upstream')
+			commitFile(
+				fx.upstreamSeed,
+				'.github/workflows/automerge.yml',
+				'upstream-side\n',
+				'conflict upstream',
+			)
 			git(fx.upstreamSeed, 'push', 'origin', 'main')
 
 			const beforeRefs = git(fx.originBare, 'show-ref')
