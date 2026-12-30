@@ -1,3 +1,7 @@
+# Normalize text files to LF on checkout so Windows core.autocrlf=true does
+# not break format:check or LF/hash assertions in tests.
+* text=auto eol=lf
+
 packages/worker/migrations/*.sql text eol=lf
 # Hashed by check-skills-lock, so Windows checkouts must not add CRLF.
 .agents/skills/** text eol=lf
