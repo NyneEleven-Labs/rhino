@@ -328,18 +328,41 @@ The floor is `0.35.5` for:
 
 The upper bound `<1.0.0` keeps the override within the same major version.
 
-### `ws` → `>=8.23.0 <9.0.0`
+### `ws` → `>=8.23.4 <9.0.0`
 
 Keeps the transitive `ws` copy (via `miniflare` and `@cloudflare/vite-plugin`)
 at or above the current advisory floor. Upstream `miniflare` and
 `@cloudflare/vite-plugin` pin `ws@8.21.0` exactly, so this override cannot be
-removed until they depend on `ws@>=8.23.0`.
+removed until they depend on `ws@>=8.23.4`.
+
+The floor is `8.23.4` for:
+
+- [GHSA-8862-65x6-997w](https://github.com/advisories/GHSA-8862-65x6-997w) — DoS
+  via unaborted decompression after payload limit exceeded (`>=8.0.0, <8.23.4`)
+- [GHSA-25qv-j4h4-x525](https://github.com/advisories/GHSA-25qv-j4h4-x525) — DoS
+  via event loop blocking when parsing WebSocket frames (`>=8.0.0, <8.23.4`)
+
+That range also covers the earlier `8.23.0` floor:
 
 - [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr) —
   memory exhaustion DoS via unbounded automatic pong responses
   (`>=8.0.0, <8.23.0`)
 
 The upper bound `<9.0.0` keeps the override within the same major version.
+
+### `semver` (under `electron-updater`) → `>=7.8.6 <8.0.0`
+
+`electron-updater@6.8.11` declares `semver@~7.7.3`, which caps its nested
+`semver` copy below `7.8.0` and keeps it in the advisory range even though the
+root workspace resolves `semver@7.8.6`. Scoping the override under
+`electron-updater` leaves unrelated `semver@6.x` and `semver@5.x` consumers on
+their own major versions. Remove this override once an `electron-updater`
+release depends on `semver@>=7.8.6`.
+
+- [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6) —
+  node-semver ReDoS in range parsing (`>=7.0.0, <7.8.6`)
+
+The upper bound `<8.0.0` keeps `electron-updater` on the 7.x major version.
 
 ### `fflate` (under `satori`) → `>=0.7.5 <0.8.0`
 
