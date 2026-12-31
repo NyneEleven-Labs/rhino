@@ -105,7 +105,7 @@ test('origin startup profile runs from the Vite snapshot, not the workspace root
 		'/tmp/kody-startup-time/origin-vite/ssr',
 	)
 	expect(resolveStartupTimeCwd('packages/platform-worker')).toMatch(
-		/packages\/platform-worker$/,
+		/packages[\\/]platform-worker$/,
 	)
 })
 

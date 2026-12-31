@@ -18,8 +18,11 @@ async function lint(fileName: string, lines: Array<string>) {
 	await writeFile(fixturePath, [...lines, ''].join('\n'))
 	try {
 		const result = spawnSync(
-			path.join(repoRoot, 'node_modules', 'oxlint', 'bin', 'oxlint'),
-			[fixturePath],
+			process.execPath,
+			[
+				path.join(repoRoot, 'node_modules', 'oxlint', 'bin', 'oxlint'),
+				fixturePath,
+			],
 			{ cwd: repoRoot, encoding: 'utf8' },
 		)
 		return {
