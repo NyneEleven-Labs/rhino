@@ -92,7 +92,29 @@ test('CLI .kodyignore matcher matches the server semantics', () => {
 	assert.equal(negated(''), false)
 })
 
-test('tracked dangling or escaping symlinks are rejected unless .kodyignore excludes them', async () => {
+async function createSymlinkOrSkip(
+	t: { skip: (message: string) => void },
+	target: string,
+	path: string,
+): Promise<boolean> {
+	try {
+		await symlink(target, path)
+		return true
+	} catch (error) {
+		if (
+			process.platform === 'win32' &&
+			(error as NodeJS.ErrnoException | null)?.code === 'EPERM'
+		) {
+			t.skip(
+				'Windows symlinks require Developer Mode or administrator privileges',
+			)
+			return false
+		}
+		throw error
+	}
+}
+
+test('tracked dangling or escaping symlinks are rejected unless .kodyignore excludes them', async (t) => {
 	const root = await mkdtemp(join(tmpdir(), 'kody-symlink-check-'))
 	const outside = await mkdtemp(join(tmpdir(), 'kody-symlink-outside-'))
 	try {
@@ -101,7 +123,12 @@ test('tracked dangling or escaping symlinks are rejected unless .kodyignore excl
 			'.kodyignore': 'video/\n',
 		})
 		await mkdir(join(root, 'video'), { recursive: true })
-		await symlink('../media/clips', join(root, 'video/media'))
+		const linkedMedia = await createSymlinkOrSkip(
+			t,
+			'../media/clips',
+			join(root, 'video/media'),
+		)
+		if (!linkedMedia) return
 		await execFileAsync('git', ['init', '-q', root])
 		await execFileAsync('git', ['add', '.'], { cwd: root })
 
@@ -110,7 +137,12 @@ test('tracked dangling or escaping symlinks are rejected unless .kodyignore excl
 		assert.equal('video/media' in ignoredTree.files, false)
 
 		// Unignored dangling symlink is rejected with a clear message naming the path and target.
-		await symlink('../missing-target', join(root, 'src/dangling'))
+		const linkedDangling = await createSymlinkOrSkip(
+			t,
+			'../missing-target',
+			join(root, 'src/dangling'),
+		)
+		if (!linkedDangling) return
 		await execFileAsync('git', ['add', 'src/dangling'], { cwd: root })
 		await assert.rejects(
 			() => collectPackageCheckFiles(root),
@@ -127,7 +159,12 @@ test('tracked dangling or escaping symlinks are rejected unless .kodyignore excl
 		await rm(join(root, 'src/dangling'))
 		const outsideTarget = join(outside, 'secret.txt')
 		await writeFile(outsideTarget, 'outside\n')
-		await symlink(outsideTarget, join(root, 'src/escaping'))
+		const linkedEscaping = await createSymlinkOrSkip(
+			t,
+			outsideTarget,
+			join(root, 'src/escaping'),
+		)
+		if (!linkedEscaping) return
 		await execFileAsync('git', ['add', '-A'], { cwd: root })
 		await assert.rejects(
 			() => collectPackageCheckFiles(root),
@@ -146,14 +183,19 @@ test('tracked dangling or escaping symlinks are rejected unless .kodyignore excl
 	}
 })
 
-test('a nested package may link to files tracked elsewhere in its repo', async () => {
+test('a nested package may link to files tracked elsewhere in its repo', async (t) => {
 	const repo = await mkdtemp(join(tmpdir(), 'kody-symlink-repo-'))
 	try {
 		const root = join(repo, 'packages/app')
 		await writeTree(root, baseTree)
 		await mkdir(join(repo, 'shared'), { recursive: true })
 		await writeFile(join(repo, 'shared/notes.txt'), 'shared notes\n')
-		await symlink('../../../shared/notes.txt', join(root, 'src/notes.txt'))
+		const linkedNotes = await createSymlinkOrSkip(
+			t,
+			'../../../shared/notes.txt',
+			join(root, 'src/notes.txt'),
+		)
+		if (!linkedNotes) return
 		await execFileAsync('git', ['init', '-q', repo])
 		await execFileAsync('git', ['add', '.'], { cwd: repo })
 		const tree = await collectPackageCheckFiles(root)
