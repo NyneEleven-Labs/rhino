@@ -20,7 +20,7 @@ const allowedLiteralCalls = new Set([
 	'includes:\\',
 ])
 
-const testFilePattern = /\.(?:test|spec)\.[^.]+$/
+const testFilePattern = /\.(?:test|spec)\.[^./]+$/
 
 function receiverName(node) {
 	if (node.type === 'Identifier') return node.name
@@ -64,7 +64,11 @@ export const noStringUrlParsingRule = {
 	createOnce(context) {
 		return {
 			CallExpression(node) {
-				if (testFilePattern.test(context.filename)) return
+				const filename =
+					typeof context.filename === 'string'
+						? context.filename.replaceAll('\\', '/')
+						: ''
+				if (testFilePattern.test(filename)) return
 				const name = stringUrlParsingReceiver(node.callee)
 				if (!name || isAllowedLiteralCall(node)) return
 				context.report({

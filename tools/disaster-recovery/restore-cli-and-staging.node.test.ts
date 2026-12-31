@@ -87,8 +87,12 @@ test('staged SQL remains immutable when the operator path is replaced before Wra
 				await rm(source)
 				await writeFile(source, 'evil!!')
 				expect(await readFile(staged.path)).toEqual(Buffer.from(backupBytes))
-				expect((await stat(path.dirname(staged.path))).mode & 0o777).toBe(0o700)
-				expect((await stat(staged.path)).mode & 0o777).toBe(0o400)
+				if (process.platform !== 'win32') {
+					expect((await stat(path.dirname(staged.path))).mode & 0o777).toBe(
+						0o700,
+					)
+					expect((await stat(staged.path)).mode & 0o777).toBe(0o400)
+				}
 
 				const adapters = createAdapters()
 				adapters.run = vi.fn(async (command) => {

@@ -89,7 +89,9 @@ test('the operator unseal tool round-trips sealed key bytes and fails closed', a
 
 		await unseal(passphrase, inputPath, outputPath)
 		expect(await readFile(outputPath, 'utf8')).toBe(secretValue)
-		expect((await stat(outputPath)).mode & 0o777).toBe(0o600)
+		if (process.platform !== 'win32') {
+			expect((await stat(outputPath)).mode & 0o777).toBe(0o600)
+		}
 		await expect(
 			unseal(passphrase, inputPath, outputPath),
 		).rejects.toMatchObject({ code: 'EEXIST' })
@@ -110,7 +112,11 @@ test('the operator unseal tool round-trips sealed key bytes and fails closed', a
 		})
 
 		const repositoryLink = path.join(directory, 'repository-link')
-		await symlink(process.cwd(), repositoryLink, 'dir')
+		await symlink(
+			process.cwd(),
+			repositoryLink,
+			process.platform === 'win32' ? 'junction' : 'dir',
+		)
 		await expect(
 			unseal(
 				passphrase,

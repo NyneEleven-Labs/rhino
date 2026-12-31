@@ -34,8 +34,13 @@ async function lint(
 	)
 	try {
 		const result = spawnSync(
-			path.join(repoRoot, 'node_modules', 'oxlint', 'bin', 'oxlint'),
-			['-c', configPath, fixturePath],
+			process.execPath,
+			[
+				path.join(repoRoot, 'node_modules', 'oxlint', 'bin', 'oxlint'),
+				'-c',
+				configPath,
+				fixturePath,
+			],
 			{ cwd: repoRoot, encoding: 'utf8' },
 		)
 		const output = `${result.stdout}\n${result.stderr}`

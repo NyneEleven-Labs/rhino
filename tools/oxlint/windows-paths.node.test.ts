@@ -176,3 +176,31 @@ test('start/client oxlint rules normalize Windows backslash paths', () => {
 		),
 	).toEqual([])
 })
+
+test('no-string-url-parsing normalizes Windows backslash paths', () => {
+	const urlCall = {
+		callee: {
+			type: 'MemberExpression',
+			computed: false,
+			object: { type: 'Identifier', name: 'url' },
+			property: { type: 'Identifier', name: 'split' },
+		},
+		arguments: [{ type: 'Literal', value: '?' }],
+	}
+	expect(
+		runVisitor(
+			'no-string-url-parsing',
+			'C:\\repo\\packages\\worker\\src\\example.test.ts',
+			'CallExpression',
+			urlCall,
+		),
+	).toEqual([])
+	expect(
+		runVisitor(
+			'no-string-url-parsing',
+			'C:\\repo\\packages\\worker\\src\\example.test.dir\\script',
+			'CallExpression',
+			urlCall,
+		),
+	).toEqual(['stringUrlParsing'])
+})

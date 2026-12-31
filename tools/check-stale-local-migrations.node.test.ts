@@ -57,8 +57,9 @@ async function createLocalD1Fixture() {
 
 function applyMigrations(fixture: { configPath: string; persistTo: string }) {
 	return spawnSync(
-		path.join(repoRoot, 'node_modules', '.bin', 'wrangler'),
+		process.execPath,
 		[
+			path.join(repoRoot, 'node_modules', 'wrangler', 'bin', 'wrangler.js'),
 			'd1',
 			'migrations',
 			'apply',

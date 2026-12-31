@@ -75,7 +75,11 @@ test('writeSealKeyPair writes the private key and a sibling .pub file', async ()
 		expect(pair.publicKeyPath).toBe(recipientPublicKeyPath(privateKeyPath))
 		const published = await readFile(pair.publicKeyPath, 'utf8')
 		expect(published.trim()).toBe(pair.publicKey)
-		expect((await stat(path.dirname(privateKeyPath))).mode & 0o777).toBe(0o700)
+		if (process.platform !== 'win32') {
+			expect((await stat(path.dirname(privateKeyPath))).mode & 0o777).toBe(
+				0o700,
+			)
+		}
 		const envelope = await sealJson(
 			{ n: 1 },
 			await importRecipientPublicKey(published),
