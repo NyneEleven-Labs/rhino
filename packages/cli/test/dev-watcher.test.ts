@@ -81,7 +81,7 @@ test('track reports mid-build edits that are not in ignoreChanges', async () => 
 	}
 })
 
-test('watcher does not follow symlinks to external directories, dangling targets, or cycles', async () => {
+test('watcher does not follow symlinks to external directories, dangling targets, or cycles', async (t) => {
 	const root = await mkdtemp(join(tmpdir(), 'kody-watcher-symlink-'))
 	const sibling = await mkdtemp(join(tmpdir(), 'kody-watcher-sibling-'))
 	const changes: Array<string> = []
@@ -89,9 +89,23 @@ test('watcher does not follow symlinks to external directories, dangling targets
 		await mkdir(join(root, 'video'), { recursive: true })
 		await writeFile(join(root, 'app.ts'), 'export const a = 1\n')
 		await writeFile(join(sibling, 'note.txt'), 'initial\n')
-		await symlink('../media/clips', join(root, 'video/dangling'))
-		await symlink(sibling, join(root, 'video/sibling'))
-		await symlink(root, join(root, 'video/loop'))
+		const directoryLinkType = process.platform === 'win32' ? 'junction' : 'dir'
+		try {
+			await symlink('../media/clips', join(root, 'video/dangling'))
+		} catch (error) {
+			if (
+				process.platform === 'win32' &&
+				(error as NodeJS.ErrnoException | null)?.code === 'EPERM'
+			) {
+				t.skip(
+					'Windows symlinks require Developer Mode or administrator privileges',
+				)
+				return
+			}
+			throw error
+		}
+		await symlink(sibling, join(root, 'video/sibling'), directoryLinkType)
+		await symlink(root, join(root, 'video/loop'), directoryLinkType)
 		const watcher = createDevWatcher({
 			root,
 			onChange: (path) => {
